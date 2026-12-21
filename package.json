@@ -1,0 +1,17 @@
+{
+  "name": "web-gemini-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency local stdio MCP server for delegating tasks to an open Google Gemini web tab (paired with Gemini-Bridge), with built-in official quota lookup.",
+  "type": "module",
+  "bin": {
+    "web-gemini-mcp": "./server.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT",
+  "scripts": {
+    "start": "node ./server.mjs",
+    "check": "node --check ./server.mjs"
+  }
+}

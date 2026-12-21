@@ -1,0 +1,13 @@
+{
+  "id": "web-gemini-mcp",
+  "name": "web-gemini-mcp",
+  "description": "Zero-dependency stdio MCP server for delegating tasks to an open Google Gemini web tab (paired with Gemini-Bridge), with built-in official GraphQL quota lookup.",
+  "path": "D:\\Gemini work\\web-gemini-mcp",
+  "github_url": null,
+  "created_at": "2026-12-21T14:41:24+08:00",
+  "status": "active",
+  "updated_at": "2026-12-21T14:41:24+08:00",
+  "last_harness": "Antigravity",
+  "last_session": "SeedLine Onboarding & web-gemini-mcp Setup",
+  "last_session_id": null
+}
