@@ -1,10 +1,10 @@
 {
-  "name": "web-gemini-mcp",
+  "name": "agent-commander-mcp",
   "version": "1.0.0",
-  "description": "Zero-dependency local stdio MCP server for delegating tasks to an open Google Gemini web tab (paired with Gemini-Bridge), with built-in official quota lookup.",
+  "description": "Zero-dependency unified stdio MCP server for delegating tasks to multiple AI harnesses (gemini-web, doubao, deepseek, codex) from a single Commander agent.",
   "type": "module",
   "bin": {
-    "web-gemini-mcp": "./server.mjs"
+    "agent-commander-mcp": "./server.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -12,6 +12,6 @@
   "license": "MIT",
   "scripts": {
     "start": "node ./server.mjs",
-    "check": "node --check ./server.mjs"
+    "check": "node --check ./server.mjs && node --check ./adapters/gemini-web.mjs && node --check ./adapters/doubao.mjs && node --check ./adapters/deepseek.mjs && node --check ./adapters/codex.mjs"
   }
 }

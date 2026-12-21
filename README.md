@@ -1,42 +1,46 @@
-# web-gemini-mcp
+# agent-commander-mcp
 
-Zero-dependency local stdio MCP server for delegating engineering tasks to an open **Google Gemini** web tab over Chrome DevTools Protocol (CDP), without dumping full-page accessibility snapshots or relying on any quota-HUD browser extension.
+Zero-dependency unified local stdio MCP server for orchestrating multiple AI harnesses and web/desktop agents from one Commander agent—no full-page snapshots, no extra runtime dependencies.
 
-For local file/command agent capabilities inside web Gemini, pair it with **[Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)**.
+## Supported Workers
 
-## Requirements
+| Worker | Transport | Notes |
+| --- | --- | --- |
+| `gemini-web` | Chrome CDP (`DevToolsActivePort`) | Pairs with [Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) for local file/command execution, plus built-in official GraphQL quota lookup (zero extension dependency). |
+| `doubao` | Doubao Desktop CDP (`9223` default) | Start Doubao with `"D:\Doubao\app\Doubao.exe" --remote-debugging-port=9223` (or set `DOUBAO_WS_URL`). |
+| `deepseek` | Native CLI (`dsh headless`) | Spawns `dsh headless "<prompt>"` in background jobs with live `stdoutTail`/`stderrTail` tracking—no UI scraping needed. |
+| `codex` | Native CLI (`codex exec`) | Auto-activates once `codex` is installed in `PATH` (or `CODEX_BIN` is set). |
 
-- Node.js `>= 22` (uses native `WebSocket`)
-- Google Chrome with remote debugging enabled (`chrome://inspect/#remote-debugging`, exposing `DevToolsActivePort`) and an open, signed-in `https://gemini.google.com/app/...` tab
-- Optional (recommended for local coding tasks): [Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) authorized for your workspace
-
-## Tools
+## MCP Tools
 
 | Tool | Description |
 | --- | --- |
-| `gemini_list_tabs` | List open `gemini.google.com` tabs (`targetId`, `title`, `url`). |
-| `gemini_status` | Return compact JSON status (`state`, `model`, `quotaPercent`, `lowQuota`, `quotaReset`, `weeklyPercent`, `weeklyReset`, `tier`, `lastBridgeOp`, `textboxReady`, `hasDraft`, `canSend`, `responseCount`, `lastResponseTail`). Official quota is queried directly via Gemini's authenticated GraphQL usage endpoint inside the tab. |
-| `gemini_send` | Safely send a prompt when Gemini is idle (refuses while running). Supports `dryRun: true` and submitting an existing draft with `prompt: ""`. |
+| `worker_list` | List all workers with live availability and connection notes. |
+| `worker_status` | Read compact JSON status for any worker (`gemini-web`, `doubao`, `deepseek`, `codex`). |
+| `worker_send` | Safely dispatch a task prompt to any worker (refuses CDP sends while busy; runs CLI workers in background jobs). |
+| `gemini_list_tabs` / `gemini_status` / `gemini_send` | Backward-compatible aliases for `gemini-web`. |
 
 ## Setup
 
-Add to your MCP client configuration (e.g. `~/.gemini/config/mcp_config.json`):
+Add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "web-gemini": {
+    "agent-commander": {
       "command": "node",
-      "args": ["D:\\Gemini work\\web-gemini-mcp\\server.mjs"]
+      "args": ["D:\\Gemini work\\agent-commander-mcp\\server.mjs"]
     }
   }
 }
 ```
 
-### Environment Overrides
+### Environment Variables
 
-- `CHROME_DEVTOOLS_ACTIVE_PORT`: Custom path to Chrome's `DevToolsActivePort` file.
-- `CHROME_WS_URL`: Explicit browser WebSocket endpoint (e.g. `ws://127.0.0.1:9222/devtools/browser/...`).
+- `CHROME_DEVTOOLS_ACTIVE_PORT` / `CHROME_WS_URL`: Override Chrome CDP discovery for `gemini-web`.
+- `DOUBAO_DEVTOOLS_ACTIVE_PORT` / `DOUBAO_CDP_PORT` / `DOUBAO_WS_URL`: Override Doubao desktop CDP discovery (`9223` default).
+- `DSH_BIN`: Override DeepSeek Harness CLI (`dsh`) executable path.
+- `CODEX_BIN`: Override Codex CLI (`codex`) executable path.
 
 ## License
 
