@@ -3,9 +3,138 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CdpClient, evalInTarget, readScript } from "./gemini-web.mjs";
+import { loadConfig } from "./commander-config.mjs";
+import { withOperationLock } from "./commander-leases.mjs";
 
 const DEFAULT_DOUBAO_PORT = 9223;
 const DEFAULT_DOUBAO_EXE = "D:\\Doubao\\app\\Doubao.exe";
+
+export const DOUBAO_ACTIONS = [
+  "workspaces",
+  "create_workspace",
+  "open_workspace",
+  "new_chat",
+  "conversations",
+  "open_conversation",
+  "inspect",
+  "tabs",
+];
+
+export const DOUBAO_ACTION_ALIASES = {
+  projects: "workspaces",
+  create_project: "create_workspace",
+  open_project: "open_workspace",
+};
+
+const DOUBAO_EXCLUDED_URL_PATTERNS = [
+  /doubao-background/i,
+  /doubao-launcher/i,
+  /preheat/i,
+  /drive-iframe/i,
+  /devtools/i,
+  /^about:blank/i,
+];
+
+function isExcludedDoubaoPage(url) {
+  const value = String(url || "");
+  return DOUBAO_EXCLUDED_URL_PATTERNS.some((re) => re.test(value));
+}
+
+/**
+ * Pure target picker for the Doubao desktop CDP target list.
+ * Explicit targetId / urlContains always win (and throw when not found).
+ * Otherwise non-chat helper pages (background, launcher, preheat, drive
+ * iframe, devtools, about:blank) are excluded and real chat/workspace pages
+ * (`doubao-chat`, `doubao.com/chat|workspace|project`) are preferred.
+ */
+export function pickDoubaoTarget(tabs, opts = {}) {
+  const list = (Array.isArray(tabs) ? tabs : []).filter((t) => t && typeof t === "object");
+  const explicitTargetId = opts && opts.targetId !== undefined && opts.targetId !== null ? String(opts.targetId) : "";
+  const urlContains = opts && opts.urlContains !== undefined && opts.urlContains !== null ? String(opts.urlContains) : "";
+
+  if (explicitTargetId) {
+    const exact = list.find((t) => t.targetId === explicitTargetId);
+    if (!exact) throw new Error(`Doubao targetId=${explicitTargetId} not found.`);
+    return exact;
+  }
+  if (urlContains) {
+    const matched = list.find(
+      (t) => String(t.url || "").includes(urlContains) || String(t.title || "").includes(urlContains)
+    );
+    if (!matched) throw new Error(`No Doubao target matching "${urlContains}" found.`);
+    return matched;
+  }
+
+  const eligible = list.filter((t) => !isExcludedDoubaoPage(t.url));
+  const chatScheme = eligible.find((t) => /doubao-chat/i.test(String(t.url || "")));
+  const webChat = eligible.find((t) =>
+    /doubao\.com\/(?:chat|workspace|project)(?:[/?#]|$)/i.test(String(t.url || ""))
+  );
+  const doubaoScheme = eligible.find(
+    (t) =>
+      /^(?:doubao|chrome):\/\//i.test(String(t.url || "")) ||
+      /doubao|豆包/i.test(`${t.url || ""} ${t.title || ""}`)
+  );
+  return chatScheme || webChat || doubaoScheme || eligible[0] || null;
+}
+
+export function normalizeWorkspacePath(value) {
+  let s = String(value || "").trim();
+  if (!s) return "";
+  const windowsLike = /^[A-Za-z]:[\\/]/.test(s) || s.includes("\\");
+  s = s.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (windowsLike) s = s.toLowerCase();
+  return s;
+}
+
+function looksLikeLocalPath(value) {
+  const s = String(value || "").trim();
+  if (!s) return false;
+  return (
+    /^[A-Za-z]:[\\/]/.test(s) ||
+    s.startsWith("\\\\") ||
+    s.startsWith("/") ||
+    s.includes("\\") ||
+    (s.includes("/") && !/\s/.test(s))
+  );
+}
+
+export function compactDoubaoWorkspaces(projects, opts = {}) {
+  const list = Array.isArray(projects) ? projects : [];
+  const rawLimit = Number(opts.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 0;
+  const sliced = limit ? list.slice(0, limit) : list;
+  if (opts.verbose === true) return sliced;
+  return sliced.map((p) => {
+    const folders = Array.isArray(p.folders) ? p.folders : [];
+    const primary = folders.find((f) => f && f.isPrimary) || folders[0] || null;
+    return {
+      id: String(p.projectId ?? p.workspaceId ?? p.id ?? ""),
+      title: String(p.title ?? p.name ?? ""),
+      path: String(
+        p.workspacePath ||
+          (primary && primary.workspace) ||
+          (Array.isArray(p.directories) ? p.directories[0] : "") ||
+          ""
+      ),
+      count: Array.isArray(p.conversationIds)
+        ? p.conversationIds.length
+        : folders.length,
+    };
+  });
+}
+
+export function compactDoubaoConversations(conversations, opts = {}) {
+  const list = Array.isArray(conversations) ? conversations : [];
+  const rawLimit = Number(opts.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 8;
+  const sliced = list.slice(0, limit);
+  if (opts.verbose === true) return sliced;
+  return sliced.map((c) => ({
+    sessionId: String(c.sessionId || ""),
+    title: String(c.title || ""),
+  }));
+}
 
 function resolveDoubaoActivePortPath() {
   if (process.env.DOUBAO_DEVTOOLS_ACTIVE_PORT) {
@@ -15,8 +144,57 @@ function resolveDoubaoActivePortPath() {
   return path.join(localAppData, "Doubao", "User Data", "DevToolsActivePort");
 }
 
+function readDoubaoConfig() {
+  try {
+    const cfg = loadConfig();
+    const d = cfg?.workers?.doubao;
+    return d && typeof d === "object" ? d : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseEnvBool(value) {
+  return !/^(0|false|no|off)$/i.test(String(value).trim());
+}
+
 function getDoubaoCdpPort() {
-  return Number(process.env.DOUBAO_CDP_PORT || DEFAULT_DOUBAO_PORT);
+  const envPort = process.env.DOUBAO_CDP_PORT;
+  if (envPort !== undefined && String(envPort).trim() !== "") {
+    const parsed = Number(envPort);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  const cfgPort = Number(readDoubaoConfig().cdpPort);
+  if (Number.isFinite(cfgPort) && cfgPort > 0) return Math.floor(cfgPort);
+  return DEFAULT_DOUBAO_PORT;
+}
+
+function resolveDoubaoAutoLaunch() {
+  if (process.env.DOUBAO_AUTO_LAUNCH !== undefined && String(process.env.DOUBAO_AUTO_LAUNCH).trim() !== "") {
+    return parseEnvBool(process.env.DOUBAO_AUTO_LAUNCH);
+  }
+  return readDoubaoConfig().autoLaunch !== false;
+}
+
+function resolveDoubaoDefaultNewChat() {
+  const raw =
+    process.env.DOUBAO_NEW_CHAT !== undefined && String(process.env.DOUBAO_NEW_CHAT).trim() !== ""
+      ? process.env.DOUBAO_NEW_CHAT
+      : process.env.DOUBAO_DEFAULT_NEW_CHAT;
+  if (raw !== undefined && String(raw).trim() !== "") {
+    return parseEnvBool(raw);
+  }
+  return readDoubaoConfig().defaultNewChat !== false;
+}
+
+function resolveDoubaoDefaultChatMode() {
+  const envMode = String(
+    process.env.DOUBAO_CHAT_MODE || process.env.DOUBAO_DEFAULT_CHAT_MODE || ""
+  )
+    .trim()
+    .toLowerCase();
+  if (envMode === "task" || envMode === "chat") return envMode;
+  return readDoubaoConfig().defaultChatMode === "chat" ? "chat" : "task";
 }
 
 function isDoubaoRunning() {
@@ -85,7 +263,7 @@ async function resolveDoubaoWsUrl() {
   const existing = await probeDoubaoHttp(port);
   if (existing) return existing;
 
-  const autoLaunch = process.env.DOUBAO_AUTO_LAUNCH !== "0";
+  const autoLaunch = resolveDoubaoAutoLaunch();
   const exePath = process.env.DOUBAO_EXE || DEFAULT_DOUBAO_EXE;
   if (autoLaunch && fs.existsSync(exePath)) {
     if (isDoubaoRunning()) {
@@ -103,10 +281,32 @@ async function resolveDoubaoWsUrl() {
   );
 }
 
-export function createDoubaoAdapter(scriptsDir) {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function summarizeControl(data) {
+  if (!data || typeof data !== "object") return data;
+  return {
+    ok: data.ok !== false,
+    ...(data.error ? { error: data.error } : {}),
+    ...(data.existed !== undefined ? { existed: Boolean(data.existed) } : {}),
+    ...(data.workspaceId !== undefined ? { workspaceId: data.workspaceId } : {}),
+    ...(data.projectId !== undefined ? { projectId: data.projectId } : {}),
+    ...(data.sessionId !== undefined ? { sessionId: data.sessionId } : {}),
+    ...(data.title !== undefined ? { title: data.title } : {}),
+  };
+}
+
+export function createDoubaoAdapter(scriptsDir, deps = {}) {
   const statusScriptPath = path.join(scriptsDir, "check_doubao_status.js");
   const sendScriptPath = path.join(scriptsDir, "send_doubao_prompt.js");
-  const cdp = new CdpClient(() => resolveDoubaoWsUrl());
+  const controlScriptPath = path.join(scriptsDir, "doubao_control.js");
+  const Cdp = deps.CdpClient || CdpClient;
+  const cdp = deps.cdp || new Cdp(() => resolveDoubaoWsUrl());
+  const evaluate = deps.evalInTarget || evalInTarget;
+  const read = deps.readScript || readScript;
+  const wait = deps.sleep || sleep;
+  const runOperationLock =
+    typeof deps.withOperationLock === "function" ? deps.withOperationLock : withOperationLock;
 
   async function listTabs() {
     const result = await cdp.send("Target.getTargets");
@@ -119,21 +319,444 @@ export function createDoubaoAdapter(scriptsDir) {
   async function resolveTarget({ targetId, urlContains } = {}) {
     const tabs = await listTabs();
     if (tabs.length === 0) throw new Error("No open page target found in Doubao desktop client.");
-    if (targetId) {
-      const exact = tabs.find((t) => t.targetId === targetId);
-      if (!exact) throw new Error(`Doubao targetId=${targetId} not found.`);
-      return exact;
+    const picked = pickDoubaoTarget(tabs, { targetId, urlContains });
+    if (!picked) {
+      throw new Error(
+        "No Doubao chat/workspace page target found (only background/launcher/preheat helper pages are open)."
+      );
     }
-    if (urlContains) {
-      const matched = tabs.find((t) => t.url.includes(urlContains) || t.title.includes(urlContains));
-      if (!matched) throw new Error(`No Doubao target matching "${urlContains}" found.`);
-      return matched;
+    return picked;
+  }
+
+  async function waitForReady(target, expect = {}, timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs;
+    const fnSrc = read(controlScriptPath);
+    let last = null;
+    while (Date.now() < deadline) {
+      try {
+        last = await evaluate(
+          cdp,
+          target.targetId,
+          `(${fnSrc})("__ready", ${JSON.stringify({ timeoutMs: 1000, ...expect })})`,
+          6000
+        );
+      } catch {
+        last = null;
+      }
+      if (last && last.ok !== false && last.ready === true) return last;
+      await wait(150);
     }
-    return (
-      tabs.find((t) => /doubao|豆包/i.test(t.url + t.title) && !/devtools/i.test(t.url)) ||
-      tabs.find((t) => !/devtools|about:blank/i.test(t.url)) ||
-      tabs[0]
+    return last;
+  }
+
+  function expectedReadyFor(action, args, data) {
+    const expect = {};
+    const wsId = data?.workspaceId ?? data?.projectId ?? args?.workspaceId ?? args?.projectId;
+    if (
+      (action === "open_workspace" || action === "new_chat") &&
+      wsId !== undefined &&
+      wsId !== null &&
+      String(wsId).trim() !== ""
+    ) {
+      expect.expectWorkspaceId = wsId;
+    } else if (
+      action === "open_conversation" &&
+      (args?.sessionId || args?.conversationId || data?.sessionId)
+    ) {
+      expect.expectSessionId = args?.sessionId || args?.conversationId || data?.sessionId;
+    } else if (action === "new_chat") {
+      expect.expectPlainChat = true;
+    }
+    return expect;
+  }
+
+  async function finishControl(action, args, target) {
+    const fnSrc = read(controlScriptPath);
+    let data = null;
+    try {
+      data = await evaluate(
+        cdp,
+        target.targetId,
+        `(${fnSrc})(${JSON.stringify(action)}, ${JSON.stringify(args)})`,
+        15000
+      );
+    } catch (err) {
+      const message = String(err?.message || err);
+      if (!/context was destroyed|Cannot find context|Inspected target navigated|Execution context/i.test(message)) {
+        throw err;
+      }
+      const expect = expectedReadyFor(action, args, {});
+      const ready = await waitForReady(target, expect, 10000);
+      data = {
+        ok: true,
+        navigating: true,
+        url: ready?.url,
+        sessionId: ready?.sessionId || null,
+        workspaceId: ready?.workspaceId || null,
+        ready: ready?.ready === true,
+        editorReady: ready?.editorReady === true,
+      };
+    }
+    if (data && data.ok !== false) {
+      const needsReadyWait =
+        data.navigating === true ||
+        data.editorReady === false ||
+        data.ready === false ||
+        ((action === "open_workspace" || action === "open_conversation" || action === "new_chat") &&
+          data.editorReady === undefined);
+      if (needsReadyWait) {
+        const expect = expectedReadyFor(action, args, data);
+        const ready = await waitForReady(target, expect, 8000);
+        if (ready) {
+          data = {
+            ...data,
+            navigating: false,
+            ready: ready.ready === true,
+            editorReady: ready.ready === true || ready.editorReady === true,
+            url: ready.url || data.url,
+            sessionId: ready.sessionId || data.sessionId || null,
+            workspaceId: ready.workspaceId || data.workspaceId || null,
+          };
+        }
+      }
+    }
+    return data;
+  }
+
+  async function controlInternal(args = {}) {
+    const rawAction = String(args.action || "").trim();
+    const action = DOUBAO_ACTION_ALIASES[rawAction] || rawAction;
+    if (!action) {
+      return { worker: "doubao", ok: false, error: "missing_action", actions: DOUBAO_ACTIONS };
+    }
+    if (!DOUBAO_ACTIONS.includes(action)) {
+      return {
+        worker: "doubao",
+        ok: false,
+        error: "unknown_action",
+        action: rawAction,
+        actions: DOUBAO_ACTIONS,
+        aliases: Object.keys(DOUBAO_ACTION_ALIASES),
+      };
+    }
+    if (action === "tabs") {
+      let tabs = await listTabs();
+      const rawLimit = Number(args.limit);
+      if (Number.isFinite(rawLimit) && rawLimit > 0) tabs = tabs.slice(0, Math.floor(rawLimit));
+      return { worker: "doubao", ok: true, tabs, count: tabs.length };
+    }
+    const target = await resolveTarget({ targetId: args.targetId, urlContains: args.urlContains });
+    if (action === "inspect") {
+      const status = await evaluate(cdp, target.targetId, `(${read(statusScriptPath)})()`, 10000);
+      let workspaceCount = 0;
+      let recentCount = 0;
+      try {
+        const wsData = await finishControl("workspaces", {}, target);
+        const wsList = wsData?.workspaces || wsData?.projects || [];
+        workspaceCount = Array.isArray(wsList) ? wsList.length : 0;
+      } catch {}
+      try {
+        const convData = await finishControl("conversations", {}, target);
+        recentCount = Array.isArray(convData?.conversations) ? convData.conversations.length : 0;
+      } catch {}
+      return {
+        url: status?.url || null,
+        title: status?.title || null,
+        sessionId: status?.sessionId || null,
+        workspaceId: status?.workspaceId || null,
+        state: status?.state || null,
+        textboxReady: Boolean(status?.textboxReady),
+        workspaceCount,
+        recentCount,
+      };
+    }
+    const payload = { ...args };
+    delete payload.action;
+    delete payload.targetId;
+    delete payload.urlContains;
+    delete payload.worker;
+    if (action === "new_chat") {
+      payload.chatMode =
+        payload.chatMode === "chat"
+          ? "chat"
+          : payload.chatMode === "task"
+          ? "task"
+          : resolveDoubaoDefaultChatMode();
+    }
+    const data = await finishControl(action, payload, target);
+    if (action === "workspaces") {
+      const projects = Array.isArray(data?.workspaces)
+        ? data.workspaces
+        : Array.isArray(data?.projects)
+        ? data.projects
+        : [];
+      return {
+        worker: "doubao",
+        targetId: target.targetId,
+        ok: data?.ok !== false,
+        workspaces: compactDoubaoWorkspaces(projects, {
+          verbose: args.verbose === true,
+          limit: args.limit,
+        }),
+      };
+    }
+    if (action === "conversations") {
+      const list = Array.isArray(data?.conversations) ? data.conversations : [];
+      return {
+        worker: "doubao",
+        targetId: target.targetId,
+        ok: data?.ok !== false,
+        conversations: compactDoubaoConversations(list, {
+          verbose: args.verbose === true,
+          limit: args.limit,
+        }),
+      };
+    }
+    return { worker: "doubao", targetId: target.targetId, ...data };
+  }
+
+  async function control(args = {}) {
+    const rawAction = String(args.action || "").trim();
+    const action = DOUBAO_ACTION_ALIASES[rawAction] || rawAction;
+    if (!action || !DOUBAO_ACTIONS.includes(action) || action === "tabs") {
+      return await controlInternal(args);
+    }
+    return await runOperationLock("doubao-ui", () => controlInternal(args));
+  }
+
+  async function sendInternal(args = {}) {
+    const target = await resolveTarget(args);
+    const prompt = typeof args.prompt === "string" ? args.prompt : "";
+    const chatMode =
+      args.chatMode === "chat"
+        ? "chat"
+        : args.chatMode === "task"
+        ? "task"
+        : resolveDoubaoDefaultChatMode();
+    const sessionIdArg =
+      typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : "";
+    let workspaceIdArg =
+      typeof args.workspaceId === "string" && args.workspaceId.trim() ? args.workspaceId.trim() : "";
+    let workspacePathArg =
+      typeof args.workspacePath === "string" && args.workspacePath.trim() ? args.workspacePath.trim() : "";
+    let workspaceTitleArg =
+      typeof args.workspaceTitle === "string" && args.workspaceTitle.trim() ? args.workspaceTitle.trim() : "";
+    const workspaceArg =
+      typeof args.workspace === "string" && args.workspace.trim() ? args.workspace.trim() : "";
+    if (workspaceArg && !sessionIdArg) {
+      const listRes = await finishControl("workspaces", {}, target);
+      if (!listRes || listRes.ok === false) {
+        return {
+          worker: "doubao",
+          targetId: target.targetId,
+          ok: false,
+          reason: listRes?.error || "workspace_list_failed",
+        };
+      }
+      const projects = Array.isArray(listRes.workspaces)
+        ? listRes.workspaces
+        : Array.isArray(listRes.projects)
+        ? listRes.projects
+        : [];
+      const key = workspaceArg;
+      const keyLower = key.toLowerCase();
+      const keyNorm = normalizeWorkspacePath(key);
+      let match = projects.find(
+        (p) => String(p.projectId ?? p.workspaceId ?? p.id ?? "") === key
+      );
+      if (!match) {
+        match = projects.find(
+          (p) => String(p.title ?? p.name ?? "").trim().toLowerCase() === keyLower
+        );
+      }
+      if (!match) {
+        match = projects.find((p) => {
+          const folders = Array.isArray(p.folders) ? p.folders : [];
+          if (folders.some((f) => normalizeWorkspacePath(f?.workspace) === keyNorm)) return true;
+          return normalizeWorkspacePath(p.workspacePath) === keyNorm;
+        });
+      }
+      if (match) {
+        workspaceIdArg = String(match.projectId ?? match.workspaceId ?? match.id ?? "");
+        if (!workspaceTitleArg) workspaceTitleArg = String(match.title ?? match.name ?? "");
+        if (!workspacePathArg) {
+          const folders = Array.isArray(match.folders) ? match.folders : [];
+          const primary = folders.find((f) => f && f.isPrimary) || folders[0] || null;
+          workspacePathArg = String(match.workspacePath || (primary && primary.workspace) || "");
+        }
+      } else if (looksLikeLocalPath(key)) {
+        workspacePathArg = workspacePathArg || key;
+      } else {
+        return {
+          worker: "doubao",
+          targetId: target.targetId,
+          ok: false,
+          reason: "workspace_not_found",
+          workspace: key,
+          available: projects
+            .slice(0, 20)
+            .map((p) => String(p.title ?? p.name ?? p.projectId ?? "")),
+        };
+      }
+    }
+    const hasWorkspace = Boolean(workspaceIdArg || workspacePathArg || workspaceTitleArg);
+    const wantNewChat =
+      args.newChat === undefined
+        ? sessionIdArg || hasWorkspace
+          ? false
+          : resolveDoubaoDefaultNewChat()
+        : Boolean(args.newChat);
+
+    let route = "stay";
+    let switchedConversation = false;
+    let newChat = false;
+    let workspaceId = workspaceIdArg || null;
+    let workspaceTitle = workspaceTitleArg || null;
+    let workspaceCreated = false;
+    const controlLog = [];
+
+    if (!args.dryRun) {
+      if (sessionIdArg) {
+        route = "session";
+        const res = await finishControl("open_conversation", { sessionId: sessionIdArg }, target);
+        controlLog.push({ action: "open_conversation", ...summarizeControl(res) });
+        if (!res || res.ok === false) {
+          return {
+            worker: "doubao",
+            targetId: target.targetId,
+            ok: false,
+            reason: res?.error || "open_conversation_failed",
+            route,
+            control: controlLog,
+          };
+        }
+        switchedConversation = true;
+        newChat = false;
+      } else if (hasWorkspace) {
+        route = "workspace";
+        if (workspacePathArg && !workspaceIdArg) {
+          const created = await finishControl(
+            "create_workspace",
+            {
+              path: workspacePathArg,
+              ...(workspaceTitleArg ? { title: workspaceTitleArg } : {}),
+              ...(args.forceCreate ? { forceCreate: true } : {}),
+            },
+            target
+          );
+          controlLog.push({ action: "create_workspace", ...summarizeControl(created) });
+          if (!created || created.ok === false) {
+            return {
+              worker: "doubao",
+              targetId: target.targetId,
+              ok: false,
+              reason: created?.error || "create_workspace_failed",
+              route,
+              control: controlLog,
+            };
+          }
+          workspaceId = created.workspaceId || created.projectId || workspaceId;
+          workspaceCreated = created.existed === false;
+          workspaceTitle = workspaceTitleArg || created.title || created.name || workspaceTitle;
+          if (!workspaceId) {
+            return {
+              worker: "doubao",
+              targetId: target.targetId,
+              ok: false,
+              reason: "workspace_id_missing",
+              route,
+              control: controlLog,
+            };
+          }
+        }
+        const opened = await finishControl(
+          "open_workspace",
+          {
+            ...(workspaceId ? { workspaceId } : {}),
+            ...(workspaceTitle ? { title: workspaceTitle } : {}),
+            ...(workspacePathArg ? { path: workspacePathArg } : {}),
+          },
+          target
+        );
+        controlLog.push({ action: "open_workspace", ...summarizeControl(opened) });
+        if (!opened || opened.ok === false) {
+          return {
+            worker: "doubao",
+            targetId: target.targetId,
+            ok: false,
+            reason: opened?.error || "open_workspace_failed",
+            route,
+            control: controlLog,
+          };
+        }
+        workspaceId = opened.workspaceId || opened.projectId || workspaceId;
+        workspaceTitle = workspaceTitle || opened.title || opened.name || null;
+        newChat = true;
+      } else if (wantNewChat) {
+        route = "new_chat";
+        const res = await finishControl("new_chat", { chatMode }, target);
+        controlLog.push({ action: "new_chat", ...summarizeControl(res) });
+        if (!res || res.ok === false) {
+          return {
+            worker: "doubao",
+            targetId: target.targetId,
+            ok: false,
+            reason: res?.error || "new_chat_failed",
+            route,
+            control: controlLog,
+          };
+        }
+        newChat = true;
+        workspaceId = res.workspaceId || null;
+        workspaceTitle = res.workspaceTitle || workspaceTitle;
+      } else {
+        route = "stay";
+        newChat = false;
+      }
+    } else if (sessionIdArg) {
+      route = "session";
+    } else if (hasWorkspace) {
+      route = "workspace";
+    } else {
+      route = wantNewChat ? "new_chat" : "stay";
+    }
+
+    const options = {
+      dryRun: Boolean(args.dryRun),
+      clearExisting: args.clearExisting !== false,
+      waitMs: typeof args.waitMs === "number" ? args.waitMs : 1500,
+      workspaceId: workspaceId || undefined,
+      workspaceTitle: workspaceTitle || undefined,
+      workspaceCreated,
+      switchedConversation,
+      newChat,
+      chatMode,
+    };
+    const fnSrc = read(sendScriptPath);
+    const data = await evaluate(
+      cdp,
+      target.targetId,
+      `(${fnSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(options)})`,
+      Math.max(12000, options.waitMs + 8000)
     );
+    const merged = {
+      worker: "doubao",
+      targetId: target.targetId,
+      ...data,
+      route,
+      chatMode,
+      newChat: data?.newChat ?? newChat,
+      switchedConversation: data?.switchedConversation ?? switchedConversation,
+      workspaceId: data?.workspaceId ?? workspaceId ?? null,
+      workspaceTitle: data?.workspaceTitle ?? workspaceTitle ?? null,
+      workspaceCreated: data?.workspaceCreated ?? workspaceCreated,
+    };
+    if (controlLog.length) merged.control = controlLog;
+    return merged;
+  }
+
+  async function send(args = {}) {
+    return await runOperationLock("doubao-ui", () => sendInternal(args));
   }
 
   return {
@@ -150,7 +773,7 @@ export function createDoubaoAdapter(scriptsDir) {
         available: activePortExists || exeExists,
         executableFound: exeExists,
         cdpPort: port,
-        autoLaunch: process.env.DOUBAO_AUTO_LAUNCH !== "0",
+        autoLaunch: resolveDoubaoAutoLaunch(),
         note: activePortExists
           ? "Doubao CDP endpoint detected."
           : exeExists
@@ -159,29 +782,14 @@ export function createDoubaoAdapter(scriptsDir) {
       };
     },
     listTabs,
+    control,
     async status(args = {}) {
       const target = await resolveTarget(args);
-      const fnSrc = readScript(statusScriptPath);
-      const data = await evalInTarget(cdp, target.targetId, `(${fnSrc})()`, 10000);
+      const fnSrc = read(statusScriptPath);
+      const data = await evaluate(cdp, target.targetId, `(${fnSrc})()`, 10000);
       return { worker: "doubao", targetId: target.targetId, ...data };
     },
-    async send(args = {}) {
-      const target = await resolveTarget(args);
-      const fnSrc = readScript(sendScriptPath);
-      const prompt = typeof args.prompt === "string" ? args.prompt : "";
-      const options = {
-        dryRun: Boolean(args.dryRun),
-        clearExisting: args.clearExisting !== false,
-        waitMs: typeof args.waitMs === "number" ? args.waitMs : 1500,
-      };
-      const data = await evalInTarget(
-        cdp,
-        target.targetId,
-        `(${fnSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(options)})`,
-        Math.max(10000, options.waitMs + 5000)
-      );
-      return { worker: "doubao", targetId: target.targetId, ...data };
-    },
+    send,
     close() {
       cdp.close();
     },

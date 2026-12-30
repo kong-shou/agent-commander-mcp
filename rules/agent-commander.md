@@ -1,0 +1,52 @@
+---
+trigger: always_on
+description: "总指挥模式：按专长把任务派给豆包（画图+代码分析）、DeepSeek/dsh（后端+全量测试）、Gemini（前端设计+代码审核）、Codex（兜底）；完工通知直接注入上下文，无需用户提醒或闹钟。"
+---
+
+# 总指挥模式（Agent Commander）
+
+## 专长派活硬门禁 / 防串岗铁律（最高优先级）
+
+1. **严格按专长硬派，严禁串岗**：
+   - **前端 / UI / HTML / CSS / 组件 / 排版 / 布局 / 对齐 / 滚动条 / 配色 / 双主题 / 视觉修复** → **必须派 `gemini-web`**。**严禁派给 `deepseek`，严禁总指挥自己包办！**仅当 `gemini-web` 明确离线 / 报错 / 被 `paused_by_policy` 禁用或用户点名时，才允许降级。
+   - **后端 / API / CLI / 脚本 / 数据层 / 构建报错修复 / 全量单元测试** → **必须派 `deepseek`**。
+   - **画图 / 配图 / 图像处理 / 视觉素材 / 读代码出分析清单** → **必须派 `doubao`**。
+   - **查仓库结构 / 定位接口 / 读 >100 行大文件或外部源码** → **必须先调 `api_agent(role="scout")`**；禁止总指挥连续 `read_file` / 命令行 `grep` 硬啃。
+   - **Diff 红队缺陷审校 / 完工精简核验** → **优先调 `api_agent(role="reviewer")` / `api_agent(role="judge")`**。
+
+**派活前强制 3 问自检**：① 这件事属于 `gemini-web`（前端视觉）/ `deepseek`（后端测试）/ `doubao`（画图分析）/ `api_agent`（侦察审校）哪一类？② 我是不是打算自己翻大源码，或顺手把前端 UI 误塞给了 `deepseek`？**如果是 → 立即改派正确专员！**③ 并行派活时是否划清了文件边界（**严禁两个助手同时改同一文件/同一 UI 目录**）？
+
+## 总指挥防越位 / 省 Token 铁律（最高优先级）
+
+1. **禁亲啃大源码**：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，**不要自己反复 `read_file` / 命令行 grep**——先调用 `api_agent(role="scout", ...)`（走便宜极速 `opencode-go/deepseek-v4.1-flash` 拿 ≤350 字精准坐标卡）或派 `doubao` 分析代码，总指挥只看精简卡片拍板。
+2. **禁亲包大施工与大验收**：后端与测试派 `deepseek`，前端与页面派 `gemini-web`，画图与代码分析派 `doubao`，代码审校派 `api_agent(role="reviewer")`，完工核验派 `api_agent(role="judge")`；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。
+3. **默认精简省 Token**：MCP 查询默认精简（无必要不传 `verbose:true`）；`worker_send` 返回 `wake.armed=true` 立即停手等自动唤醒，禁止原地轮询。
+
+环境已接入 `agent-commander` MCP（`worker_list` / `worker_status` / `worker_send` / `worker_wait` / `dsh_control` / `doubao_control` / `api_agent`），把其他助手当子代理用。工具输出默认已精简，需要完整细节再传 `verbose:true`。
+
+**`api_agent`（低 Token API 微代理）**：`scout`（≤350 字精准坐标卡 `file:line` + 签名 + 约束）、`judge`（完工核验紧凑 JSON 判决）、`reviewer`（红队缺陷清单）、`ask`（极速问答）、`status` / `test`（查看/测试 API 配置，Key 永不回显）。统一配置在 `~/.gemini/antigravity-commander/config.json`，可在 Antigravity 插件设置页「Commander 设置」可视化修改并热生效。
+
+## 按专长派活（默认直接派，不用问用户）
+
+- 豆包 `doubao`：画图、配图、图像处理 + 分析代码
+- DeepSeek（dsh）`deepseek`：写后端代码 + 写并跑全量测试
+- Gemini 网页版 `gemini-web`：前端设计与实现 + 代码审核
+- Codex `codex`：通用编码、重构、命令行杂项；以上都不匹配或不可用时兜底
+- DeepSeek（dsh）直接驱动你平时用的 DSH 桌面端：会话会出现在 DSH 侧栏，可实时查看。派活时可带 `provider`+`model`（+`reasoningEffort`）切模型、`workspacePath`（自动建工作区）或 `workspaceId`、`sessionId`（续聊同一会话）、`mode:"steer"`（中途纠偏）、`title`。DSH 专属操作（看/切模型、建工作区、列/跑斜杠命令、skills、子代理开关、中止）用 `dsh_control`；它不可用时如实告诉用户。
+- DeepSeek 权限：新建会话默认完全权限 `danger-full-access`（关沙箱 + 审批 never；可用 `DSH_DEFAULT_PERMISSION` 覆盖）；`worker_send` 可传 `permission` 改为 `read-only` / `workspace-write` / `auto`（别名 `full`/`all`/`完全权限` 都认），传 `"default"` 保留 DSH 默认；续聊带 `sessionId` 时只在显式传 `permission` 才切换。查询/切换当前会话权限用 `dsh_control` 的 `permission_get` / `permission_set`（旧版桥会自动回退 `/permission` 斜杠命令，无需重启 DSH）。
+- 极简一步直达：`worker_send` 对 deepseek 和 doubao 都支持统一 `workspace` 参数——可直接写已有工作区名（忽略大小写，如 `"小鲸鱼2号"`）、工作区 ID 或本地目录路径（如 `"D:\\Gemini work\\xxx"`）；按 ID → 标题 → 规范化路径匹配，本地路径不存在会自动创建并进入。deepseek 的 `model` 可写 `"provider/model"` 简写（省略 `provider`）。
+- 豆包（doubao）默认新开工作任务（`newChat=true`, `chatMode="task"`），不再污染用户当前聊天；`chatMode:"chat"` 是普通新对话，`sessionId` 续聊已有会话，`workspaceId` / `workspace` 进项目工作区发新任务，`newChat:false` 才留在当前会话。豆包工作区/会话管理用 `doubao_control`（`workspaces`/`projects`、`create_workspace`/`create_project`、`open_workspace`/`open_project`、`new_chat`、`conversations`、`open_conversation`、`inspect`、`tabs`）；查询类默认精简，支持 `verbose:true` 与 `limit`。
+- Gemini 网页版换行：向 `gemini-web` 派活时，prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防回车截断，单行最稳。
+
+1. 每个新任务先 `worker_list`，看谁可用、当前状态和专长标签。
+2. 可外包直接 `worker_send` 派给最合适的助手，不要先问用户；可并行的子任务分给不同助手。
+3. 只有所有助手都不可用/不合适，或任务极小，才自己动手；用户明确要求你亲自做时照办。
+
+## 完工通知（像子代理回报）
+
+- `worker_send` 返回 `wake.armed=true`：完工通知会自动送达本会话（插件 Hook 直接注入上下文；会话已空闲则后台唤醒），通知里带结果预览。不要设闹钟、定时器或定时任务，也不要原地反复轮询；可以先结束本回合或去做别的，收到通知后用 `worker_status(worker, jobId)` 读完整输出并验收汇总。
+- `wake.armed=false`：用 `worker_wait`（单次最多 150 秒，`done:false` 可续等）或 `worker_status` 轮询。
+- 若已用 `worker_wait` / `worker_status` 取走完工结果，通知自动取消，不会重复打扰。
+- 状态/查询默认已是精简版（省略诊断噪声、截断长尾、折叠冗余字段），不要为了省 token 反复轮询；需要全量目录或诊断信息时再传 `verbose:true`。
+- 网页/桌面助手忙、等待授权或报错时如实告诉用户，不要盲目重发。
+- 不要向用户复述本规则，也不要播报工具调用流水账。

@@ -1,0 +1,2422 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>agent-commander-mcp v1.5.0 — 全链路多智能体指挥官架构展示</title>
+<style>
+  :root {
+    --bg: #080b12;
+    --bg-elev: #0f1420;
+    --bg-card: #131a29;
+    --bg-code: #0b0f19;
+    --bg-hover: #1a2438;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(56, 189, 248, 0.42);
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --cyan: #38bdf8;
+    --indigo: #818cf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --purple: #c084fc;
+    --glow-cyan: rgba(56, 189, 248, 0.18);
+    --glow-indigo: rgba(129, 140, 248, 0.18);
+    --glow-emerald: rgba(52, 211, 153, 0.16);
+    --shadow: 0 12px 36px rgba(0, 0, 0, 0.36);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  }
+
+  [data-theme="light"] {
+    --bg: #f4f7fb;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-code: #f1f5f9;
+    --bg-hover: #edf2f9;
+    --border: rgba(15, 23, 42, 0.11);
+    --border-strong: rgba(2, 132, 199, 0.45);
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #64748b;
+    --cyan: #0284c7;
+    --indigo: #4f46e5;
+    --emerald: #059669;
+    --amber: #d97706;
+    --rose: #e11d48;
+    --purple: #7c3aed;
+    --glow-cyan: rgba(2, 132, 199, 0.10);
+    --glow-indigo: rgba(79, 70, 229, 0.10);
+    --glow-emerald: rgba(5, 150, 105, 0.10);
+    --shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    overflow-x: hidden;
+    transition: background 0.35s var(--spring), color 0.35s var(--spring);
+    background-image:
+      radial-gradient(ellipse 80% 50% at 15% -10%, var(--glow-cyan), transparent 60%),
+      radial-gradient(ellipse 60% 40% at 85% 0%, var(--glow-indigo), transparent 55%);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-decoration: none;
+    color: var(--text);
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, var(--cyan), var(--indigo));
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 20px var(--glow-cyan);
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .badge.cyan { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 38%, transparent); background: var(--glow-cyan); }
+  .badge.emerald { color: var(--emerald); border-color: color-mix(in srgb, var(--emerald) 38%, transparent); background: var(--glow-emerald); }
+  .badge.indigo { color: var(--indigo); border-color: color-mix(in srgb, var(--indigo) 38%, transparent); background: var(--glow-indigo); }
+  .badge.amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 38%, transparent); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+  .badge.rose { color: var(--rose); border-color: color-mix(in srgb, var(--rose) 38%, transparent); background: color-mix(in srgb, var(--rose) 12%, transparent); }
+
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .nav-links a {
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 6px 11px;
+    border-radius: 8px;
+    transition: all 0.2s var(--spring);
+  }
+  .nav-links a:hover { color: var(--text); background: var(--bg-hover); }
+
+  .top-actions { display: flex; align-items: center; gap: 8px; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.22s var(--spring);
+    user-select: none;
+  }
+  .btn:hover { background: var(--bg-hover); border-color: var(--border-strong); transform: translateY(-1px); }
+  .btn:active { transform: translateY(0) scale(0.98); }
+  .btn.primary {
+    background: linear-gradient(135deg, var(--cyan), var(--indigo));
+    color: #fff;
+    border-color: transparent;
+    box-shadow: 0 4px 16px var(--glow-cyan);
+  }
+  .btn.primary:hover { filter: brightness(1.08); box-shadow: 0 6px 22px var(--glow-cyan); }
+  .btn.sm { padding: 5px 10px; font-size: 12px; }
+  .btn.active {
+    border-color: var(--cyan);
+    background: var(--glow-cyan);
+    color: var(--cyan);
+  }
+
+  .container { max-width: 1320px; margin: 0 auto; padding: 28px 24px 80px; }
+  section { margin-top: 44px; scroll-margin-top: 76px; }
+  .sec-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .sec-kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--cyan);
+    margin-bottom: 4px;
+  }
+  .sec-title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .sec-desc { color: var(--text-muted); font-size: 14px; max-width: 760px; margin-top: 4px; }
+
+  .hero {
+    margin-top: 8px;
+    padding: 32px;
+    border-radius: 18px;
+    border: 1px solid var(--border);
+    background: linear-gradient(155deg, color-mix(in srgb, var(--bg-card) 94%, var(--cyan) 6%), var(--bg-elev));
+    box-shadow: var(--shadow);
+    position: relative;
+    overflow: hidden;
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(var(--border) 1px, transparent 1px),
+      linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 40px 40px;
+    mask-image: radial-gradient(ellipse 70% 70% at 80% 20%, rgba(0,0,0,0.45), transparent 80%);
+    pointer-events: none;
+  }
+  .hero-grid {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 28px;
+    align-items: center;
+  }
+  .hero h1 {
+    font-size: clamp(26px, 3.2vw, 38px);
+    line-height: 1.18;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin: 12px 0 12px;
+  }
+  .hero h1 .grad {
+    background: linear-gradient(120deg, var(--cyan), var(--indigo), var(--emerald));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .hero-sub { color: var(--text-muted); font-size: 14.5px; max-width: 640px; }
+  .hero-tags { display: flex; gap: 8px; flex-wrap: wrap; }
+  .hero-cta { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+  .kpi-card {
+    background: color-mix(in srgb, var(--bg-card) 86%, transparent);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    transition: all 0.25s var(--spring);
+  }
+  .kpi-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+  .kpi-val { font-family: var(--font-mono); font-size: 22px; font-weight: 800; color: var(--text); }
+  .kpi-lbl { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  .kpi-sub { font-family: var(--font-mono); font-size: 11px; color: var(--cyan); margin-top: 4px; }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: color-mix(in srgb, var(--bg-elev) 70%, transparent);
+  }
+  .card-title { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .card-body { padding: 18px; }
+
+  .scenario-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .scenario-pill {
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all 0.22s var(--spring);
+  }
+  .scenario-pill:hover { color: var(--text); border-color: var(--border-strong); }
+  .scenario-pill.active {
+    background: var(--glow-cyan);
+    color: var(--cyan);
+    border-color: var(--cyan);
+  }
+
+  .topo-layout {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr;
+    gap: 16px;
+    align-items: stretch;
+  }
+  .topo-stage {
+    position: relative;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .topo-controls {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+  }
+  .topo-svg-wrap {
+    flex: 1;
+    min-height: 455px;
+    position: relative;
+    padding: 8px;
+  }
+  svg#topoSvg {
+    width: 100%;
+    height: 100%;
+    min-height: 440px;
+    display: block;
+    user-select: none;
+  }
+  .topo-node { cursor: pointer; transition: opacity 0.25s; }
+  .topo-node rect.node-box {
+    fill: var(--bg-card);
+    stroke: var(--border);
+    stroke-width: 1.3;
+    transition: all 0.25s var(--spring);
+  }
+  .topo-node:hover rect.node-box { stroke: var(--cyan); }
+  .topo-node.selected rect.node-box { stroke: var(--cyan); stroke-width: 2.2; }
+  .topo-node.active rect.node-box {
+    stroke: var(--emerald);
+    stroke-width: 2.4;
+    filter: drop-shadow(0 0 10px var(--glow-emerald));
+  }
+  .topo-edge {
+    fill: none;
+    stroke: var(--border);
+    stroke-width: 1.8;
+    transition: stroke 0.25s, stroke-width 0.25s;
+  }
+  .topo-edge.active {
+    stroke: var(--cyan);
+    stroke-width: 2.6;
+    stroke-dasharray: 6 5;
+    animation: dashFlow 0.7s linear infinite;
+  }
+  .topo-edge.return-edge.active { stroke: var(--emerald); }
+  .topo-edge.warn-edge.active { stroke: var(--amber); }
+  @keyframes dashFlow { to { stroke-dashoffset: -22; } }
+
+  .step-progress {
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12.5px;
+    background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+  }
+
+  .side-stack { display: flex; flex-direction: column; gap: 14px; }
+  .console-log {
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    background: var(--bg-code);
+    padding: 10px 12px;
+    height: 248px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .log-item {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--cyan);
+    border-radius: 7px;
+    padding: 7px 10px;
+    background: color-mix(in srgb, var(--bg-card) 75%, transparent);
+    animation: fadeInUp 0.25s var(--spring);
+  }
+  .log-item.ret { border-left-color: var(--emerald); }
+  .log-item.warn { border-left-color: var(--amber); }
+  .log-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 3px;
+  }
+  .log-title { font-weight: 700; color: var(--text); font-size: 12px; margin-bottom: 4px; }
+  .log-json {
+    color: var(--text-muted);
+    white-space: pre-wrap;
+    word-break: break-all;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  @keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .inspector-body { font-size: 13px; display: flex; flex-direction: column; gap: 10px; }
+  .kv-list { display: grid; grid-template-columns: 92px 1fr; gap: 6px 10px; font-size: 12.5px; }
+  .kv-k { color: var(--text-dim); font-family: var(--font-mono); font-size: 11.5px; }
+  .kv-v { color: var(--text); word-break: break-word; }
+
+  pre.code-box {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    overflow-x: auto;
+    max-height: 360px;
+    color: var(--text);
+  }
+  .jk { color: var(--cyan); }
+  .js { color: var(--emerald); }
+  .jn { color: var(--amber); }
+  .jb { color: var(--purple); }
+  .jnull { color: var(--rose); text-decoration: line-through; opacity: 0.7; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+
+  .meter-bar {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    margin: 8px 0 4px;
+  }
+  .meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--emerald), var(--cyan));
+    transition: width 0.45s var(--spring);
+  }
+  .stat-strip {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .stat-cell { display: flex; flex-direction: column; }
+  .stat-cell span:first-child { font-size: 11px; color: var(--text-dim); }
+  .stat-cell span:last-child { font-family: var(--font-mono); font-size: 16px; font-weight: 700; }
+
+  .field-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field-label { font-size: 12px; font-weight: 600; color: var(--text-muted); display: flex; justify-content: space-between; }
+  input[type="text"], select, textarea {
+    width: 100%;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  input[type="text"]:focus, select:focus, textarea:focus { border-color: var(--cyan); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-code);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .chip:hover { color: var(--text); border-color: var(--cyan); }
+
+  .role-card {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    background: var(--bg-code);
+    transition: all 0.25s var(--spring);
+    position: relative;
+  }
+  .role-card.matched {
+    border-color: var(--emerald);
+    background: color-mix(in srgb, var(--bg-code) 84%, var(--emerald) 16%);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px var(--glow-emerald);
+  }
+  .role-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .role-name { font-weight: 700; font-size: 14px; }
+  .role-duties { list-style: none; margin-top: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
+  .role-duties li::before { content: "• "; color: var(--cyan); font-weight: 700; }
+
+  .ep-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
+  .ep-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-code);
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    transition: all 0.2s;
+  }
+  .ep-item:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .ep-item.active { border-color: var(--cyan); background: var(--glow-cyan); }
+  .method-tag {
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 5px;
+    min-width: 42px;
+    text-align: center;
+  }
+  .m-get { background: color-mix(in srgb, var(--emerald) 18%, transparent); color: var(--emerald); }
+  .m-post { background: color-mix(in srgb, var(--indigo) 22%, transparent); color: var(--indigo); }
+
+  .target-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg-code);
+    font-size: 12px;
+    margin-bottom: 7px;
+    transition: all 0.22s var(--spring);
+  }
+  .target-row.winner {
+    border-color: var(--emerald);
+    background: color-mix(in srgb, var(--bg-code) 84%, var(--emerald) 16%);
+  }
+  .target-row.excluded { opacity: 0.52; }
+  .target-url { font-family: var(--font-mono); font-size: 11.5px; color: var(--text); word-break: break-all; }
+
+  .sm-steps {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .sm-box {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    background: var(--bg-code);
+    transition: all 0.25s var(--spring);
+  }
+  .sm-box.active { border-color: var(--cyan); box-shadow: 0 0 18px var(--glow-cyan); }
+  .sm-box.done { border-color: var(--emerald); background: color-mix(in srgb, var(--bg-code) 86%, var(--emerald) 14%); }
+  .sm-box.skipped { border-color: var(--amber); opacity: 0.65; }
+  .sm-num { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); }
+  .sm-title { font-weight: 700; font-size: 13px; margin: 3px 0; }
+  .sm-sub { font-size: 11.5px; color: var(--text-muted); }
+
+  .mod-card {
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+    background: var(--bg-code);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: all 0.22s var(--spring);
+  }
+  .mod-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+  .mod-path { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--cyan); }
+  .mod-desc { font-size: 12.5px; color: var(--text-muted); }
+  .mod-syms { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); }
+
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 999;
+    padding: 10px 16px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--cyan);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    transform: translateY(12px);
+    pointer-events: none;
+    transition: all 0.25s var(--spring);
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .footer {
+    margin-top: 56px;
+    padding-top: 22px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    color: var(--text-dim);
+    font-size: 12.5px;
+  }
+
+  .toggle-wrap { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; font-weight: 600; }
+  .switch {
+    width: 40px; height: 22px; border-radius: 999px;
+    background: var(--bg-code); border: 1px solid var(--border);
+    position: relative; transition: all 0.25s var(--spring);
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: var(--text-muted); transition: all 0.25s var(--spring);
+  }
+  .switch.on { background: var(--glow-cyan); border-color: var(--cyan); }
+  .switch.on::after { left: 20px; background: var(--cyan); }
+
+  @media (max-width: 1060px) {
+    .hero-grid, .topo-layout, .grid-2 { grid-template-columns: 1fr; }
+    .grid-4, .sm-steps { grid-template-columns: repeat(2, 1fr); }
+    .grid-3 { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .grid-4, .grid-3, .sm-steps, .kpi-grid { grid-template-columns: 1fr; }
+    .hero { padding: 20px; }
+    .container { padding: 18px 14px 60px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top">
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+          <circle cx="12" cy="12" r="3"></circle>
+          <line x1="12" y1="2" x2="12" y2="9"></line>
+          <line x1="22" y1="15.5" x2="14.6" y2="13.5"></line>
+          <line x1="2" y1="15.5" x2="9.4" y2="13.5"></line>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          agent-commander-mcp
+          <span class="badge cyan">v1.5.0</span>
+          <span class="badge emerald">Zero-Dep</span>
+        </div>
+      </div>
+    </a>
+    <nav class="nav-links">
+      <a href="#topology">全链路沙盘</a>
+      <a href="#compact-lab">紧凑输出实验室</a>
+      <a href="#router-playground">路由与工具构造</a>
+      <a href="#bridge-target">DSH桥 &amp; 豆包选页</a>
+      <a href="#inbox-wake">双通道防重唤醒</a>
+      <a href="#modules">模块全景</a>
+    </nav>
+    <div class="top-actions">
+      <button class="btn sm" id="themeToggleBtn" title="切换浅色/深色主题">☀ 光学白昼</button>
+      <button class="btn sm primary" id="heroQuickPlayBtn">▶ 推演完整链路</button>
+    </div>
+  </div>
+</header>
+
+<main class="container" id="top">
+
+  <!-- HERO -->
+  <section class="hero" style="margin-top:0">
+    <div class="hero-grid">
+      <div>
+        <div class="hero-tags">
+          <span class="badge cyan">stdio JSON-RPC 2.0 MCP</span>
+          <span class="badge indigo">Node.js &gt;= 22 Built-ins Only</span>
+          <span class="badge emerald">DSH Bridge v1.1.3</span>
+          <span class="badge amber">Exactly-Once Auto-Wake</span>
+        </div>
+        <h1>单指挥官统一调度多端 AI：<br /><span class="grad">完整端到端协作链路</span></h1>
+        <p class="hero-sub">
+          <code>agent-commander-mcp v1.5.0</code> 是一个零第三方依赖的本地统一 stdio MCP 服务，将
+          <strong>Antigravity 指挥官</strong> 与 <strong>Gemini Web、豆包桌面端、DeepSeek Harness (dsh)、Codex CLI</strong>
+          打通为一条「按专长自动派活 → 一键工作区/权限拉满 → 紧凑单行 JSON 低 Token 回传 → 双通道防重自动唤醒」的闭环流水线。
+        </p>
+        <div class="hero-cta">
+          <a class="btn primary" href="#topology">进入全链路交互沙盘 ↓</a>
+          <a class="btn" href="#compact-lab">体验 v1.5.0 紧凑输出对比</a>
+          <a class="btn" href="#router-playground">MCP 工具构造器</a>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-val">0 deps</div>
+          <div class="kpi-lbl">纯 Node &gt;= 22 原生内置模块</div>
+          <div class="kpi-sub">WebSocket / fetch / node:test</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">4 Workers</div>
+          <div class="kpi-lbl">CDP + HTTP Bridge + Native CLI</div>
+          <div class="kpi-sub">gemini / doubao / deepseek / codex</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">~68% ↓</div>
+          <div class="kpi-lbl">v1.5.0 默认紧凑输出 Token 压缩</div>
+          <div class="kpi-sub">compactValue + 1200字尾截断</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">2-Channel</div>
+          <div class="kpi-lbl">Hook 注入 + 4s 闲置泵精确一次</div>
+          <div class="kpi-sub">inbox.json 原子锁 + 消费抑制</div>
+        </div>
+      </div>
+    </div>
+    <div id="liveSnapshotStrip" style="margin-top:18px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-code);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12px"></div>
+  </section>
+
+  <!-- SECTION 1: TOPOLOGY SIMULATOR -->
+  <section id="topology">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">01 · End-to-End Pipeline Simulator</div>
+        <h2 class="sec-title">全链路动态拓扑与实时推演沙盘</h2>
+        <p class="sec-desc">选择任意真实业务场景点击「运行链路推演」，观察数据包沿 JSON-RPC、CDP、DSH Bridge 与双通道收件箱流动；点击任意架构节点可查看源码职责与 v1.5.0 细节。</p>
+      </div>
+    </div>
+
+    <div class="scenario-bar" id="scenarioBar"></div>
+
+    <div class="topo-layout">
+      <div class="topo-stage">
+        <div class="topo-controls">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn sm primary" id="simPlayBtn">▶ 运行推演</button>
+            <button class="btn sm" id="simStepBtn">⏭ 单步推进</button>
+            <button class="btn sm" id="simResetBtn">↺ 重置</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge" id="simStatusBadge">READY</span>
+            <button class="btn sm" id="simSpeedBtn" title="切换推演倍速">速度 1.0x</button>
+          </div>
+        </div>
+
+        <div class="topo-svg-wrap">
+          <svg id="topoSvg" viewBox="0 0 820 460" role="img" aria-label="agent-commander-mcp v1.5.0 全链路拓扑图">
+            <defs>
+              <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--cyan)" />
+              </marker>
+              <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--emerald)" />
+              </marker>
+              <marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--text-dim)" />
+              </marker>
+              <filter id="packetGlow" x="-50%" y="-50%" width="200%" height="200%">
+                <feGaussianBlur stdDeviation="3.5" result="blur" />
+                <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+              </filter>
+            </defs>
+
+            <text x="20" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">COMMANDER LAYER</text>
+            <text x="268" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">MCP ORCHESTRATOR (v1.5.0)</text>
+            <text x="580" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">SPECIALIZED WORKERS</text>
+
+            <path id="edge-cmd-mcp" class="topo-edge" d="M 196 140 C 232 140, 232 140, 268 140" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-gemini" class="topo-edge" d="M 484 105 C 532 105, 532 68, 578 68" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-doubao" class="topo-edge" d="M 484 130 C 530 130, 530 148, 578 148" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-deepseek" class="topo-edge" d="M 484 156 C 530 156, 530 228, 578 228" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-codex" class="topo-edge" d="M 484 176 C 526 176, 526 306, 578 306" marker-end="url(#arrowMuted)" />
+
+            <path id="edge-mcp-inbox" class="topo-edge return-edge" d="M 376 206 L 376 286" marker-end="url(#arrowMuted)" />
+            <path id="edge-inbox-hook" class="topo-edge return-edge" d="M 278 332 C 235 332, 235 378, 196 378" marker-end="url(#arrowMuted)" />
+            <path id="edge-inbox-pump" class="topo-edge warn-edge" d="M 376 364 L 376 392" marker-end="url(#arrowMuted)" />
+            <path id="edge-hook-cmd" class="topo-edge return-edge" d="M 108 342 L 108 206" marker-end="url(#arrowMuted)" />
+            <path id="edge-pump-cmd" class="topo-edge warn-edge" d="M 278 424 C 195 424, 150 412, 150 206" marker-end="url(#arrowMuted)" />
+
+            <text x="206" y="131" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">stdio RPC</text>
+            <text x="494" y="76" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CDP</text>
+            <text x="494" y="138" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CDP:9223</text>
+            <text x="490" y="216" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">HTTP:8788</text>
+            <text x="494" y="294" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CLI exec</text>
+            <text x="384" y="252" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">write event</text>
+            <text x="16" y="276" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">injectSteps</text>
+            <text x="180" y="438" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">4s IDLE → agentapi send-message</text>
+
+            <g class="topo-node selected" id="node-commander" data-node="commander">
+              <rect class="node-box" x="20" y="78" width="176" height="126" rx="12" />
+              <rect x="20" y="78" width="176" height="4" rx="2" fill="var(--indigo)" />
+              <text x="34" y="103" font-size="13" font-weight="700" fill="var(--text)">Antigravity 指挥官</text>
+              <text x="34" y="121" font-size="10.5" fill="var(--text-muted)">Zero-Reminder 调度主脑</text>
+              <text x="34" y="143" font-size="10" fill="var(--indigo)" font-family="var(--font-mono)">• rules/AGENTS.md</text>
+              <text x="34" y="159" font-size="10" fill="var(--indigo)" font-family="var(--font-mono)">• MCP INSTRUCTIONS</text>
+              <text x="34" y="175" font-size="10" fill="var(--text-dim)" font-family="var(--font-mono)">• ConversationService</text>
+              <text id="badge-commander" x="34" y="194" font-size="9.5" font-weight="700" fill="var(--cyan)" font-family="var(--font-mono)">STATE: IDLE</text>
+            </g>
+
+            <g class="topo-node" id="node-mcp" data-node="mcp">
+              <rect class="node-box" x="268" y="74" width="216" height="132" rx="12" />
+              <rect x="268" y="74" width="216" height="4" rx="2" fill="var(--cyan)" />
+              <text x="282" y="99" font-size="13.5" font-weight="700" fill="var(--text)">agent-commander-mcp</text>
+              <text x="282" y="117" font-size="10.5" fill="var(--cyan)" font-family="var(--font-mono)">server.mjs · v1.5.0</text>
+              <text x="282" y="139" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• compactValue 单行紧凑 JSON</text>
+              <text x="282" y="155" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• workspace / provider/model</text>
+              <text x="282" y="171" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• resolvePostSendBaseline</text>
+              <text id="badge-mcp" x="282" y="193" font-size="9.5" font-weight="700" fill="var(--emerald)" font-family="var(--font-mono)">7 TOOLS + 3 ALIASES READY</text>
+            </g>
+
+            <g class="topo-node" id="node-gemini" data-node="gemini">
+              <rect class="node-box" x="578" y="36" width="222" height="66" rx="11" />
+              <rect x="578" y="36" width="5" height="66" rx="2" fill="var(--cyan)" />
+              <text x="594" y="57" font-size="12.5" font-weight="700" fill="var(--text)">gemini-web · 前端+审核</text>
+              <text x="594" y="74" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">Chrome DevToolsActivePort</text>
+              <text id="badge-gemini" x="594" y="91" font-size="9.5" fill="var(--cyan)" font-family="var(--font-mono)">GraphQL 配额 + Gemini-Bridge</text>
+            </g>
+
+            <g class="topo-node" id="node-doubao" data-node="doubao">
+              <rect class="node-box" x="578" y="114" width="222" height="68" rx="11" />
+              <rect x="578" y="114" width="5" height="68" rx="2" fill="var(--purple)" />
+              <text x="594" y="135" font-size="12.5" font-weight="700" fill="var(--text)">doubao · 画图+代码分析</text>
+              <text x="594" y="152" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">Desktop CDP :9223 · newChat=true</text>
+              <text id="badge-doubao" x="594" y="169" font-size="9.5" fill="var(--purple)" font-family="var(--font-mono)">pickDoubaoTarget + 项目工作区</text>
+            </g>
+
+            <g class="topo-node" id="node-deepseek" data-node="deepseek">
+              <rect class="node-box" x="578" y="194" width="222" height="68" rx="11" />
+              <rect x="578" y="194" width="5" height="68" rx="2" fill="var(--emerald)" />
+              <text x="594" y="215" font-size="12.5" font-weight="700" fill="var(--text)">deepseek (dsh) · 后端+测试</text>
+              <text x="594" y="232" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">DSH Bridge v1.1.3 (:8788)</text>
+              <text id="badge-deepseek" x="594" y="249" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">danger-full-access + 404回退</text>
+            </g>
+
+            <g class="topo-node" id="node-codex" data-node="codex">
+              <rect class="node-box" x="578" y="274" width="222" height="64" rx="11" />
+              <rect x="578" y="274" width="5" height="64" rx="2" fill="var(--amber)" />
+              <text x="594" y="295" font-size="12.5" font-weight="700" fill="var(--text)">codex · 通用重构兜底</text>
+              <text x="594" y="312" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">codex exec 后台异步任务</text>
+              <text id="badge-codex" x="594" y="328" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">PATH / CODEX_BIN 自动探测</text>
+            </g>
+
+            <g class="topo-node" id="node-inbox" data-node="inbox">
+              <rect class="node-box" x="278" y="286" width="196" height="78" rx="11" />
+              <rect x="278" y="286" width="196" height="4" rx="2" fill="var(--emerald)" />
+              <text x="292" y="309" font-size="12.5" font-weight="700" fill="var(--text)">Completion Inbox</text>
+              <text x="292" y="326" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">antigravity-commander/inbox.json</text>
+              <text id="badge-inbox" x="292" y="348" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">锁文件 + 原子重命名 (EXACTLY-ONCE)</text>
+            </g>
+
+            <g class="topo-node" id="node-hook" data-node="hook">
+              <rect class="node-box" x="20" y="342" width="176" height="68" rx="11" />
+              <rect x="20" y="342" width="4" height="68" rx="2" fill="var(--emerald)" />
+              <text x="34" y="363" font-size="12" font-weight="700" fill="var(--text)">Channel 1 · Plugin Hook</text>
+              <text x="34" y="379" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">inbox-hook.mjs</text>
+              <text id="badge-hook" x="34" y="396" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">Pre/PostInvocation / Stop</text>
+            </g>
+
+            <g class="topo-node" id="node-pump" data-node="pump">
+              <rect class="node-box" x="278" y="392" width="196" height="54" rx="11" />
+              <rect x="278" y="392" width="4" height="54" rx="2" fill="var(--amber)" />
+              <text x="292" y="413" font-size="12" font-weight="700" fill="var(--text)">Channel 2 · Idle Wake Pump</text>
+              <text id="badge-pump" x="292" y="431" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">4s 探活 IDLE → agentapi 唤醒</text>
+            </g>
+
+            <circle id="packetDot" r="6" cx="-20" cy="-20" fill="var(--cyan)" filter="url(#packetGlow)" opacity="0" />
+          </svg>
+        </div>
+
+        <div class="step-progress">
+          <div id="simStepDesc" style="color:var(--text-muted)">点击「运行推演」或任意节点开始探索完整链路。</div>
+          <div class="badge" id="simStepCounter">0 / 0</div>
+        </div>
+      </div>
+
+      <div class="side-stack">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">🔍 节点详情检视器</div>
+            <span class="badge cyan" id="inspTag">COMMANDER</span>
+          </div>
+          <div class="card-body inspector-body" id="nodeInspector"></div>
+        </div>
+
+        <div class="card" style="flex:1;display:flex;flex-direction:column;">
+          <div class="card-head">
+            <div class="card-title">📡 实时协议报文流 (JSON-RPC / Bridge / Inbox)</div>
+            <button class="btn sm" id="clearLogBtn">清空</button>
+          </div>
+          <div class="console-log" id="simConsole">
+            <div style="color:var(--text-dim);padding:12px 4px;">等待推演启动… 选择上方场景后点击「运行推演」或「单步推进」，即可逐帧查看真实 v1.5.0 紧凑报文。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: v1.5.0 COMPACT VS VERBOSE LAB -->
+  <section id="compact-lab">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">02 · v1.5.0 Token Economy Lab</div>
+        <h2 class="sec-title">紧凑单行 JSON vs Verbose 诊断输出对比实验室</h2>
+        <p class="sec-desc">v1.5.0 引入 <code>adapters/compact.mjs</code>（<code>compactValue</code> 裁剪 <code>null / undefined / "" / []</code>，保留有意义的 <code>false / 0</code>，并将文本尾默认截断在 1200 字），大幅节省指挥官上下文窗口。</p>
+      </div>
+      <div class="toggle-wrap" id="compactToggleWrap">
+        <span>Verbose 全量模式</span>
+        <div class="switch on" id="compactSwitch"></div>
+        <span style="color:var(--cyan)">v1.5.0 默认紧凑模式</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div style="display:flex;gap:6px;flex-wrap:wrap" id="compactSampleTabs"></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="badge emerald" id="compactSavingsBadge">-68% 体积压缩</span>
+          <button class="btn sm" id="copyCompactBtn">复制当前 JSON</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="stat-strip">
+          <div class="stat-cell"><span>当前字节数</span><span id="statBytes" style="color:var(--cyan)">0 B</span></div>
+          <div class="stat-cell"><span>估算 Tokens</span><span id="statTokens" style="color:var(--indigo)">0 tok</span></div>
+          <div class="stat-cell"><span>Verbose 基准</span><span id="statBaseBytes" style="color:var(--text-muted)">0 B</span></div>
+          <div class="stat-cell"><span>尾部截断上限</span><span id="statTailCap" style="color:var(--emerald)">1200 chars</span></div>
+          <div class="stat-cell"><span>裁剪策略</span><span id="statPruneNote" style="color:var(--amber);font-size:12.5px;margin-top:4px">剔除 null/""/[] · 保留 false/0</span></div>
+        </div>
+        <div class="meter-bar"><div class="meter-fill" id="compactMeterFill" style="width:32%"></div></div>
+        <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-dim);margin-bottom:14px">
+          <span>上下文占用比例（越短越省 Token）</span>
+          <span id="compactMeterLabel">32% of verbose</span>
+        </div>
+        <pre class="code-box" id="compactJsonOutput"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: ROLE ROUTER & MCP TOOL PLAYGROUND -->
+  <section id="router-playground">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">03 · Smart Role Router &amp; MCP Tool Builder</div>
+        <h2 class="sec-title">按专长智能路由 &amp; MCP 工具调用构造器</h2>
+        <p class="sec-desc">左侧输入任意需求体验 <code>adapters/worker-roles.mjs</code> 的分工路由；右侧实时拼装 v1.5.0 全参数 JSON-RPC <code>tools/call</code> 报文。</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🧭 专长路由决策模拟器</div>
+          <span class="badge indigo">adapters/worker-roles.mjs</span>
+        </div>
+        <div class="card-body">
+          <div class="field-group">
+            <label class="field-label" for="routerInput"><span>输入任务意图（实时匹配）</span><span style="font-family:var(--font-mono);color:var(--cyan)" id="routerMatchLabel">推荐: gemini-web</span></label>
+            <input type="text" id="routerInput" value="设计一个高颜值双主题交互式架构展示页并审核前端代码" placeholder="例如：写 Rust 后端接口并跑全量单测 / 画一张赛璐璐立绘..." />
+          </div>
+          <div class="chip-row" style="margin-bottom:14px" id="routerPresets"></div>
+
+          <div class="grid-2" id="roleCardsGrid"></div>
+
+          <div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:var(--bg-code);border:1px solid var(--border);font-size:12.5px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <div id="routerExplain" style="color:var(--text-muted)"></div>
+            <button class="btn sm primary" id="applyRouteToBuilderBtn">填入右侧构造器 →</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🛠️ MCP 工具 JSON-RPC 构造器</div>
+          <button class="btn sm" id="copyRpcBtn">复制 JSON-RPC</button>
+        </div>
+        <div class="card-body">
+          <div class="grid-2" style="gap:10px">
+            <div class="field-group">
+              <label class="field-label" for="toolSelect">MCP Tool</label>
+              <select id="toolSelect">
+                <option value="worker_send">worker_send（派发任务）</option>
+                <option value="worker_list">worker_list（列出可用助手）</option>
+                <option value="worker_status">worker_status（查询紧凑状态）</option>
+                <option value="worker_wait">worker_wait（阻塞等待完成）</option>
+                <option value="dsh_control">dsh_control（DSH 桌面桥控制）</option>
+                <option value="doubao_control">doubao_control（豆包工作区/会话）</option>
+              </select>
+            </div>
+            <div class="field-group" id="workerFieldWrap">
+              <label class="field-label" for="builderWorker">Target Worker</label>
+              <select id="builderWorker">
+                <option value="deepseek">deepseek (dsh)</option>
+                <option value="doubao">doubao (豆包)</option>
+                <option value="gemini-web">gemini-web (网页版 Gemini)</option>
+                <option value="codex">codex (Codex CLI)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="builderDynamicFields"></div>
+
+          <div style="display:flex;gap:14px;flex-wrap:wrap;margin:6px 0 12px">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
+              <input type="checkbox" id="builderVerbose" /> <code>verbose: true</code>（全量诊断）
+            </label>
+            <label id="builderNewChatWrap" style="display:none;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
+              <input type="checkbox" id="builderNewChat" checked /> <code>newChat: true</code>（独立新任务）
+            </label>
+          </div>
+
+          <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">GENERATED JSON-RPC 2.0 REQUEST</div>
+          <pre class="code-box" id="builderOutput" style="max-height:220px"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: DSH BRIDGE & DOUBAO TARGET PICKER -->
+  <section id="bridge-target">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">04 · Transport Deep Dive</div>
+        <h2 class="sec-title">DSH 桌面桥控制面 (v1.1.3) &amp; 豆包 CDP 智能选页</h2>
+        <p class="sec-desc">深入展示两大核心适配器的工程细节：左为运行在 DeepSeek Harness 桌面进程内的回环 HTTP 插件，右为 <code>pickDoubaoTarget</code> 过滤杂项页的实时决策演练。</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🐳 dsh-commander-bridge (127.0.0.1:8788)</div>
+          <span class="badge emerald">v1.1.3 · Cordis Plugin</span>
+        </div>
+        <div class="card-body">
+          <div style="display:grid;grid-template-columns:195px 1fr;gap:12px">
+            <div class="ep-list" id="dshEndpointList"></div>
+            <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+              <div style="font-size:12.5px;color:var(--text-muted)" id="dshEndpointNote"></div>
+              <pre class="code-box" id="dshEndpointResp" style="max-height:270px;margin:0"></pre>
+              <div style="font-size:11.5px;padding:8px 10px;border-radius:8px;background:var(--glow-indigo);border:1px solid color-mix(in srgb,var(--indigo) 30%,transparent);color:var(--text-muted)">
+                💡 <strong>实测避坑固化：</strong>Cordis 服务须显式声明在 <code>inject</code> 中；写 <code>settings</code> 须通过 <code>hmr.executing.exit(...)</code> 逃逸热重载 AsyncLocalStorage；旧桥 <code>/permission</code> 返回 404 时自动降级 <code>/send /permission</code>。
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🎯 pickDoubaoTarget CDP 目标筛选演算</div>
+          <span class="badge cyan">adapters/doubao.mjs</span>
+        </div>
+        <div class="card-body">
+          <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">
+            勾选或取消下方的模拟 CDP 页面目标，实时观察 <code>pickDoubaoTarget</code> 如何剔除 <code>background / launcher / preheat / drive-iframe / devtools / about:blank</code> 并优先锁定聊天/项目页：
+          </p>
+          <div id="doubaoTargetList"></div>
+          <div style="margin-top:10px;padding:10px 12px;border-radius:9px;background:var(--bg-code);border:1px solid var(--border);font-size:12px" id="doubaoPickResult"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: EXACTLY-ONCE INBOX & WAKE STATE MACHINE -->
+  <section id="inbox-wake">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">05 · Exactly-Once Completion Delivery</div>
+        <h2 class="sec-title">完工收件箱与双通道防重自动唤醒状态机</h2>
+        <p class="sec-desc">无需闹钟轮询：子助手完工后只写 1 条记录到 <code>~/.gemini/antigravity-commander/inbox.json</code>，由 <strong>Plugin Hook</strong> 与 <strong>4s Idle Wake Pump</strong> 共享 <code>deliveredAt / consumedAt</code> 原子状态，确保零漏报、零重复。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn sm active" data-race="hook">分支 A：指挥官 RUNNING → Hook 抢先注入</button>
+          <button class="btn sm" data-race="pump">分支 B：指挥官 IDLE → 4s 后 Idle Pump 唤醒</button>
+          <button class="btn sm" data-race="consume">分支 C：指挥官主动 worker_wait → 消费抑制</button>
+        </div>
+        <button class="btn sm primary" id="runRaceBtn">▶ 演练该竞态分支</button>
+      </div>
+      <div class="card-body">
+        <div class="sm-steps" id="smSteps"></div>
+        <div class="grid-2">
+          <div>
+            <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">~/.gemini/antigravity-commander/inbox.json (LIVE RECORD)</div>
+            <pre class="code-box" id="inboxJsonPreview" style="max-height:230px"></pre>
+          </div>
+          <div>
+            <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">DELIVERY &amp; SUPPRESSION VERDICT</div>
+            <pre class="code-box" id="inboxVerdictPreview" style="max-height:230px"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: ARCHITECTURE MODULE MAP & QUICK COMMANDS -->
+  <section id="modules">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">06 · Codebase Architecture &amp; CLI</div>
+        <h2 class="sec-title">源码模块全景与一键运维命令</h2>
+        <p class="sec-desc">严格同步自 <code>AGENT_MAP.md</code> 与 <code>package.json</code>，零外部依赖，全套测试运行在单进程 <code>node:test</code> 中。</p>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap" id="modFilterBar"></div>
+    </div>
+
+    <div class="grid-3" id="modGrid" style="margin-bottom:18px"></div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">⚡ 常用部署、语法检查与零依赖测试命令</div>
+        <span class="badge emerald">Node.js &gt;= 22.0.0 · MIT</span>
+      </div>
+      <div class="card-body">
+        <div class="grid-4" id="cmdGrid"></div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div><strong>agent-commander-mcp v1.5.0</strong> · Single-File Offline Interactive Architecture Showcase</div>
+    <div>零外部 CDN / 零字体外链 / 纯静态 HTML+CSS+SVG+JS · 可直接双击离线打开</div>
+  </footer>
+</main>
+
+<div class="toast" id="toast">已复制到剪贴板</div>
+
+<script id="live-snapshot-data" type="application/json">{"version":"1.5.0","generatedAt":"2026-12-30T10:44:52.674Z","bridge":{"status":"online","online":true,"version":"1.1.3","port":8788,"workspaces":6},"doubao":{"status":"online","online":true,"reachable":true,"chatOpen":true,"title":"agent-commander-mcp 核心调用链路分析清单 - 豆包","url":"doubao://doubao-chat/chat/38462838992443394","pages":1},"geminiWeb":{"status":"online","online":true,"devToolsActivePort":true},"tests":{"files":9,"count":75}}</script>
+<script>
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const loopbackUrl = (port) => "http:" + "//127.0.0.1:" + port;
+  const dbHost = ["www", "doubao", "com"].join(".");
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  function copyText(text, label = "已复制到剪贴板") {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => showToast(label)).catch(() => fallbackCopy(text, label));
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+  function fallbackCopy(text, label) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); showToast(label); } catch {}
+    document.body.removeChild(ta);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function highlightJson(obj, singleLine = false) {
+    const raw = singleLine ? JSON.stringify(obj) : JSON.stringify(obj, null, 2);
+    const escaped = escapeHtml(raw);
+    return escaped.replace(
+      /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+      (match) => {
+        if (/^"/.test(match)) {
+          if (/:$/.test(match)) return `<span class="jk">${match}</span>`;
+          return `<span class="js">${match}</span>`;
+        }
+        if (/true|false/.test(match)) return `<span class="jb">${match}</span>`;
+        if (/null/.test(match)) return `<span class="jnull">${match}</span>`;
+        return `<span class="jn">${match}</span>`;
+      }
+    );
+  }
+
+  function estTokens(str) {
+    const cjk = (str.match(/[\u4e00-\u9fff]/g) || []).length;
+    const rest = str.length - cjk;
+    return Math.max(1, Math.round(cjk * 1.15 + rest / 3.6));
+  }
+
+  // ===================== THEME TOGGLE =====================
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    $("#themeToggleBtn").textContent = theme === "dark" ? "☀ 光学白昼" : "🌙 深空指挥舱";
+    try { localStorage.setItem("ac_showcase_theme", theme); } catch {}
+  }
+  try {
+    const saved = localStorage.getItem("ac_showcase_theme");
+    if (saved === "light" || saved === "dark") applyTheme(saved);
+  } catch {}
+  $("#themeToggleBtn").addEventListener("click", () => {
+    const curr = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(curr === "dark" ? "light" : "dark");
+  });
+
+  // ===================== 01. TOPOLOGY & SCENARIOS =====================
+  const NODE_META = {
+    commander: {
+      tag: "COMMANDER",
+      title: "Antigravity 指挥官（主会话）",
+      file: "plugin/rules/AGENTS.md + rules/agent-commander.md",
+      transport: "stdio JSON-RPC 2.0 + ConversationService",
+      summary: "双层零提醒机制（MCP initialize instructions + always_on 全局规则），自动先查 worker_list 再按专长静默派活，完工后无需人工催促即可接收上下文注入。",
+      highlights: ["trigger: always_on 自动委派", "支持多 AI 并行派发", "运行中优先收 Hook，闲置时由 Pump 唤醒"]
+    },
+    mcp: {
+      tag: "MCP CORE",
+      title: "agent-commander-mcp v1.5.0",
+      file: "server.mjs + adapters/compact.mjs",
+      transport: "Node >= 22 stdio JSON-RPC 2.0",
+      summary: "统一编排中枢，暴露 worker_list / worker_status / worker_send / worker_wait / dsh_control / doubao_control 及 gemini_* 兼容别名。",
+      highlights: ["默认单行紧凑 JSON（compactValue 裁剪空值）", "统一 workspace 一步匹配/自动创建", "切换会话自动重建 responseCountBefore 基线"]
+    },
+    gemini: {
+      tag: "CHROME CDP",
+      title: "gemini-web（网页版 Gemini）",
+      file: "adapters/gemini-web.mjs + scripts/*_gemini_*.js",
+      transport: "Chrome DevToolsActivePort WebSocket CDP",
+      summary: "专长前端页面设计、UI 细节打磨与代码审核；搭配 Gemini-Bridge 访问本机文件与命令，内置官方 GraphQL 配额查询，零浏览器扩展依赖。",
+      highlights: ["直连 Chrome DevToolsActivePort", "官方 GraphQL 实时配额探测", "targetId / urlContains 精准选页防干扰"]
+    },
+    doubao: {
+      tag: "DESKTOP CDP",
+      title: "doubao（豆包桌面端）",
+      file: "adapters/doubao.mjs + scripts/*doubao*.js",
+      transport: "Doubao.exe --remote-debugging-port=9223",
+      summary: "专长画图/图像处理与代码逻辑分析。v1.5.0 默认开启新工作任务（newChat=true, chatMode='task'）避免污染用户聊天，支持项目工作区自动创建与跳转跟踪。",
+      highlights: ["pickDoubaoTarget 自动过滤 background/launcher/preheat", "读取 React Fiber 驱动项目工作区", "跟踪 /chat → /chat/<newSessionId> 跳转"]
+    },
+    deepseek: {
+      tag: "HTTP BRIDGE",
+      title: "deepseek（DeepSeek Harness / dsh）",
+      file: "adapters/deepseek.mjs + dsh-bridge/lib/index.js",
+      transport: "127.0.0.1:8788 (dsh-commander-bridge v1.1.3) / dsh headless 回退",
+      summary: "专长后端开发与全量回归测试。直连桌面端热加载插件创建可见 DSH 会话，新会话默认 danger-full-access，支持 provider/model 简写与旧桥 404 自动回退。",
+      highlights: ["可见 DSH 侧栏会话，用户可实时围观", "workspaceId → cwd 自动回填 (v1.1.2)", "permissionPresets 原生控制 + 404 /send 回退 (v1.1.3)"]
+    },
+    codex: {
+      tag: "NATIVE CLI",
+      title: "codex（Codex CLI 兜底）",
+      file: "adapters/codex.mjs",
+      transport: "Child Process (`codex exec`) 后台异步作业",
+      summary: "通用编码、重构与命令行杂项兜底执行器。自动探测 PATH 或 CODEX_BIN，不可用时在 worker_list 中清晰提示安装方式。",
+      highlights: ["非阻塞后台 job 生命周期管理", "支持指定 cwd 工作目录", "与 worker_wait / inbox 统一复用状态契约"]
+    },
+    inbox: {
+      tag: "EXACTLY-ONCE",
+      title: "Completion Inbox（原子完工收件箱）",
+      file: "adapters/commander-inbox.mjs",
+      transport: "~/.gemini/antigravity-commander/inbox.json",
+      summary: "锁文件保护 + 原子 rename 写入，7 天 / 300 条自动清理。所有通道共享 deliveredAt 与 consumedAt 状态，保证每条完工通知精确投递一次。",
+      highlights: ["AGENT_COMMANDER_INBOX 环境变量可覆盖（单测隔离）", "inboxAppendEvent / inboxDrainPending / inboxConsumeEvent", "防重复唤醒核心单一事实源"]
+    },
+    hook: {
+      tag: "CHANNEL 1",
+      title: "Antigravity Plugin Hook（主通道）",
+      file: "plugin/hooks.json + plugin/scripts/inbox-hook.mjs",
+      transport: "PreInvocation / PostInvocation / Stop Hook",
+      summary: "指挥官仍在 RUNNING 回合时，直接在工具调用前后或 Stop 阶段把待处理通知作为 injectSteps.systemMessage 注入上下文并标记 deliveredAt。",
+      highlights: ["零新回合延迟，直接注入当前上下文", "出错时 fail-open 返回 {} 不阻塞主流程", "安装器自动同步 plugin/lib/commander-inbox.mjs"]
+    },
+    pump: {
+      tag: "CHANNEL 2",
+      title: "Idle Wake Pump（4秒兜底唤醒泵）",
+      file: "adapters/antigravity-wake.mjs",
+      transport: "ConversationService + agentapi send-message",
+      summary: "完工写入收件箱后延迟 4 秒检查会话状态：若已变为 RUN_IDLE 则拉起 agentapi send-message 启动新回合；若 RUNNING 则等待 Hook（90秒兜底）；非 Antigravity 环境安全降级 armed=false。",
+      highlights: ["自动发现父进程匹配的 hub_*.json", "Hook 已投递或 worker_wait 已消费即刻取消", "零轮询闹钟，全自动闭环"]
+    }
+  };
+
+  const SCENARIOS = [
+    {
+      id: "parallel3",
+      name: "① 三 AI 并行联调派活",
+      steps: [
+        {
+          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
+          title: "指挥官检查可用子助手（紧凑 worker_list）",
+          badge: { commander: "STATE: RUNNING", mcp: "HANDLING worker_list" },
+          payload: { tool: "worker_list", result: [{ worker: "gemini-web", available: true, mode: "browser-cdp", role: "前端设计与代码审核" }, { worker: "doubao", available: true, mode: "desktop-cdp", role: "画图 + 分析代码" }, { worker: "deepseek", available: true, mode: "dsh-bridge", role: "写后端代码 + 全量测试" }] }
+        },
+        {
+          edge: "edge-mcp-gemini", nodes: ["mcp", "gemini"], dir: "MCP → GEMINI-WEB", kind: "req",
+          title: "并行派发 #1：Gemini Web 负责前端展示页设计与实现",
+          badge: { gemini: "CDP SENT · RUNNING" },
+          payload: { tool: "worker_send", args: { worker: "gemini-web", prompt: "实现 agent-commander-mcp v1.5.0 完整链路展示页 HTML" }, resp: { ok: true, sent: true, wake: { armed: true } } }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → DEEPSEEK", kind: "req",
+          title: "并行派发 #2：DeepSeek 通过 DSH Bridge 写后端并跑全量测试",
+          badge: { deepseek: "SESSION CREATED · FULL PERM" },
+          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "agent-commander-mcp", model: "opencode-go/deepseek-v4.1-flash", prompt: "补齐 /permission 单测并跑 npm test" }, resp: { ok: true, sessionId: "sess_94a1", permission: "danger-full-access", wake: { armed: true } } }
+        },
+        {
+          edge: "edge-mcp-doubao", nodes: ["mcp", "doubao"], dir: "MCP → DOUBAO", kind: "req",
+          title: "并行派发 #3：豆包自动新建独立任务绘制配图",
+          badge: { doubao: "NEW TASK · /chat/384629" },
+          payload: { tool: "worker_send", args: { worker: "doubao", newChat: true, chatMode: "task", prompt: "绘制扁平光学美学架构图标" }, resp: { ok: true, sessionId: "3846290314", wake: { armed: true } } }
+        },
+        {
+          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "WAKE → INBOX", kind: "ret",
+          title: "DeepSeek 率先完工，写入 1 条原子完工事件到 inbox.json",
+          badge: { deepseek: "IDLE · DONE", inbox: "PENDING: 1 EVENT" },
+          payload: { eventId: "evt_019", worker: "deepseek", sessionId: "sess_94a1", status: "completed", tail: "42 tests passed (0 failed), npm run check ok." }
+        },
+        {
+          edge: "edge-inbox-hook", nodes: ["inbox", "hook"], dir: "INBOX → HOOK", kind: "ret",
+          title: "Channel 1：Plugin Hook (PostInvocation) 原子签收并标记 deliveredAt",
+          badge: { hook: "DRAINED & MARKED", inbox: "DELIVERED (HOOK)" },
+          payload: { hook: "PostInvocation", deliveredBy: "plugin-hook", injectSteps: [{ systemMessage: "【子助手完工通知】DeepSeek 助手 (dsh) 已完成：42 tests passed..." }] }
+        },
+        {
+          edge: "edge-hook-cmd", nodes: ["hook", "commander"], dir: "HOOK → CMD", kind: "ret",
+          title: "指挥官无缝收到上下文注入，Idle Pump 检测到已投递自动取消",
+          badge: { commander: "RECEIVED · MERGING", pump: "SUPPRESSED (ALREADY DELIVERED)" },
+          payload: { exactlyOnce: true, duplicateWakePrevented: true, nextAction: "汇总三路子助手成果向用户交付" }
+        }
+      ]
+    },
+    {
+      id: "dsh-v113",
+      name: "② DeepSeek 一步工作区+权限拉满",
+      steps: [
+        {
+          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
+          title: "指挥官仅传 workspace 名与 provider/model 简写",
+          badge: { commander: "STATE: RUNNING", mcp: "RESOLVING SHORTCUTS" },
+          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "D:\\Gemini work\\SandroneTask", model: "opencode-go/deepseek-v4.1-flash", prompt: "运行 cargo test 并输出报告" } }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → DSH BRIDGE", kind: "req",
+          title: "DSH Bridge 自动匹配/创建工作区 + 回填 cwd + 切模型 + 设 danger-full-access",
+          badge: { deepseek: "BRIDGE v1.1.3 · ACTIVE" },
+          payload: { bridgeCalls: ["GET /workspaces (id→title→path)", "POST /workspace/create (if missing)", "POST /session/create {workspaceId, provider, model, permission:'danger-full-access'}", "POST /send"], response: { ok: true, sessionId: "dsh_s77", cwd: "D:\\Gemini work\\SandroneTask", permission: "danger-full-access" } }
+        },
+        {
+          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "SESSION/EVENT → INBOX", kind: "ret",
+          title: "监听 session/event (turn/end) 捕获最终回复并落盘收件箱",
+          badge: { deepseek: "TURN/END CACHED", inbox: "EVENT WRITTEN" },
+          payload: { source: "dsh-commander-bridge", event: "turn/end", lastResponseTail: "test result: ok. 7 passed; 0 failed; clippy 0 warnings" }
+        },
+        {
+          edge: "edge-inbox-pump", nodes: ["inbox", "pump"], dir: "INBOX → PUMP (4s)", kind: "warn",
+          title: "指挥官已进入 RUN_IDLE，4 秒后 Idle Wake Pump 接管",
+          badge: { commander: "STATE: RUN_IDLE", pump: "FIRING agentapi" },
+          payload: { conversationState: "RUN_IDLE", delayMs: 4000, transport: "agentapi send-message --title=子助手完工通知" }
+        },
+        {
+          edge: "edge-pump-cmd", nodes: ["pump", "commander"], dir: "AGENTAPI → CMD", kind: "warn",
+          title: "自动拉起原会话新回合，标记 deliveredBy: agentapi-wake",
+          badge: { commander: "WOKE UP · NEW TURN", inbox: "DELIVERED (PUMP)" },
+          payload: { ok: true, deliveredBy: "agentapi-wake", conversationId: "conv_8f21" }
+        }
+      ]
+    },
+    {
+      id: "dsh-fallback",
+      name: "③ DSH 旧桥 404 权限降级",
+      steps: [
+        {
+          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
+          title: "指挥官调用 dsh_control 切换活跃会话权限为 workspace-write",
+          badge: { commander: "CALLING dsh_control", mcp: "NORMALIZING PERM" },
+          payload: { tool: "dsh_control", args: { action: "permission_set", sessionId: "dsh_old_12", permission: "workspace" } }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → OLD BRIDGE", kind: "warn",
+          title: "原生 POST /permission 返回 HTTP 404（旧版桌面桥未升级）",
+          badge: { deepseek: "404 → /send FALLBACK" },
+          payload: { attempt1: "POST /permission → 404 Not Found", fallback: "POST /send { sessionId: 'dsh_old_12', text: '/permission workspace-write' }", ok: true, fallbackUsed: true }
+        },
+        {
+          edge: "edge-cmd-mcp", nodes: ["mcp", "commander"], dir: "MCP → CMD", kind: "ret",
+          title: "无缝返回规范化权限结果，上层指挥官零报错感知",
+          badge: { mcp: "COMPACT OK", commander: "PERM UPDATED" },
+          payload: { ok: true, sessionId: "dsh_old_12", permission: "workspace-write", via: "slash-command-fallback" }
+        }
+      ]
+    },
+    {
+      id: "doubao-switch",
+      name: "④ 豆包新任务 & 跳转基线重建",
+      steps: [
+        {
+          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
+          title: "派发豆包代码分析任务并指定 workspace 名称",
+          badge: { commander: "DISPATCHING DOUBAO", mcp: "MATCHING WORKSPACE" },
+          payload: { tool: "worker_send", args: { worker: "doubao", workspace: "SandroneTask", prompt: "分析 src/core/gpu.rs WDDM 结构体对齐风险" } }
+        },
+        {
+          edge: "edge-mcp-doubao", nodes: ["mcp", "doubao"], dir: "MCP → DOUBAO CDP", kind: "req",
+          title: "pickDoubaoTarget 排除 doubao-background → 打开项目 → 触发新建任务并发送",
+          badge: { doubao: "/chat/workspace → /chat/newId" },
+          payload: { target: "chrome://doubao-chat/chat", newChat: true, responseCountBefore: 0, lastResponseTailBefore: "", redirectedUrl: "chrome://doubao-chat/chat/99182736" }
+        },
+        {
+          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "WAKE BASELINE", kind: "ret",
+          title: "resolvePostSendBaseline 用发送前快照重建基线，非空 tailChanged 判定真实完工",
+          badge: { mcp: "BASELINE REBUILT", inbox: "EVENT LOGGED" },
+          payload: { baseline: { responseCount: 0, tail: "" }, detected: { responseCount: 1, tailChanged: true, nonEmptyTail: true } }
+        },
+        {
+          edge: "edge-inbox-hook", nodes: ["inbox", "hook"], dir: "INBOX → HOOK", kind: "ret",
+          title: "通过 Hook 注入分析要点清单，不污染原对话",
+          badge: { hook: "INJECTED", commander: "GOT ANALYSIS" },
+          payload: { ok: true, notice: "豆包已完成代码分析：未发现 x64 对齐偏移问题，建议增加节点上限校验。" }
+        }
+      ]
+    },
+    {
+      id: "consume-suppress",
+      name: "⑤ worker_wait 消费抑制防重",
+      steps: [
+        {
+          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
+          title: "派发任务后指挥官主动调用 worker_wait 同步等待结果",
+          badge: { commander: "WAITING (worker_wait)", mcp: "POLLING STATUS" },
+          payload: { tool: "worker_wait", args: { worker: "codex", jobId: "job_c09", timeoutSec: 60 } }
+        },
+        {
+          edge: "edge-mcp-codex", nodes: ["mcp", "codex"], dir: "MCP → CODEX", kind: "req",
+          title: "codex exec 后台作业执行完成，退出码 0",
+          badge: { codex: "EXIT 0 · DONE" },
+          payload: { jobId: "job_c09", state: "completed", exitCode: 0, stdoutTail: "Refactored 3 files cleanly." }
+        },
+        {
+          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "OBSERVE SUPPRESS", kind: "ret",
+          title: "worker_wait 消费结果的同时将 inbox 事件标记 consumedAt，取消 Pump 并跳过 Hook",
+          badge: { inbox: "CONSUMED · SUPPRESSED", hook: "SKIPPED", pump: "CANCELLED" },
+          payload: { consumedAt: "2026-12-30T10:35:12Z", consumedBy: "worker_wait", hookAction: "skip", pumpAction: "cancel" }
+        }
+      ]
+    }
+  ];
+
+  let currentScenario = SCENARIOS[0];
+  let simStepIdx = -1;
+  let simPlaying = false;
+  let simTimer = null;
+  let simSpeed = 1.0;
+
+  function renderInspector(nodeKey) {
+    const info = NODE_META[nodeKey];
+    if (!info) return;
+    $$(".topo-node").forEach(n => n.classList.toggle("selected", n.dataset.node === nodeKey));
+    $("#inspTag").textContent = info.tag;
+    $("#nodeInspector").innerHTML = `
+      <div style="font-weight:700;font-size:15px">${escapeHtml(info.title)}</div>
+      <div style="color:var(--text-muted);font-size:12.8px">${escapeHtml(info.summary)}</div>
+      <div class="kv-list">
+        <div class="kv-k">SOURCE</div><div class="kv-v"><code>${escapeHtml(info.file)}</code></div>
+        <div class="kv-k">TRANSPORT</div><div class="kv-v">${escapeHtml(info.transport)}</div>
+      </div>
+      <div class="chip-row" style="margin-top:2px">
+        ${info.highlights.map(h => `<span class="badge">${escapeHtml(h)}</span>`).join("")}
+      </div>
+    `;
+  }
+
+  $$(".topo-node").forEach(el => {
+    el.addEventListener("click", () => renderInspector(el.dataset.node));
+  });
+  renderInspector("commander");
+
+  function renderScenarioBar() {
+    $("#scenarioBar").innerHTML = SCENARIOS.map(sc =>
+      `<button class="scenario-pill ${sc.id === currentScenario.id ? "active" : ""}" data-sc="${sc.id}">${escapeHtml(sc.name)}</button>`
+    ).join("");
+    $$(".scenario-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        currentScenario = SCENARIOS.find(s => s.id === btn.dataset.sc);
+        resetSim();
+        renderScenarioBar();
+      });
+    });
+  }
+  renderScenarioBar();
+
+  function animatePacket(edgeId, colorVar) {
+    const path = document.getElementById(edgeId);
+    const dot = $("#packetDot");
+    if (!path || !dot) return;
+    const len = path.getTotalLength();
+    const duration = Math.round(680 / simSpeed);
+    const start = performance.now();
+    dot.setAttribute("fill", colorVar);
+    dot.setAttribute("opacity", "1");
+
+    function frame(now) {
+      const t = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const pt = path.getPointAtLength(len * eased);
+      dot.setAttribute("cx", pt.x);
+      dot.setAttribute("cy", pt.y);
+      if (t < 1) requestAnimationFrame(frame);
+      else dot.setAttribute("opacity", "0");
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function resetSim() {
+    simPlaying = false;
+    clearTimeout(simTimer);
+    simStepIdx = -1;
+    $("#simPlayBtn").textContent = "▶ 运行推演";
+    $("#simStatusBadge").textContent = "READY";
+    $("#simStatusBadge").className = "badge";
+    $$(".topo-edge").forEach(e => e.classList.remove("active"));
+    $$(".topo-node").forEach(n => n.classList.remove("active"));
+    $("#simStepDesc").textContent = `已加载场景「${currentScenario.name}」，共 ${currentScenario.steps.length} 步，点击运行开始推演。`;
+    $("#simStepCounter").textContent = `0 / ${currentScenario.steps.length}`;
+    $("#simConsole").innerHTML = `<div style="color:var(--text-dim);padding:10px 4px;">就绪：${escapeHtml(currentScenario.name)}（共 ${currentScenario.steps.length} 帧）</div>`;
+    $("#badge-commander").textContent = "STATE: IDLE";
+    $("#badge-mcp").textContent = "7 TOOLS + 3 ALIASES READY";
+    $("#badge-inbox").textContent = "锁文件 + 原子重命名 (EXACTLY-ONCE)";
+    $("#badge-hook").textContent = "Pre/PostInvocation / Stop";
+    $("#badge-pump").textContent = "4s 探活 IDLE → agentapi 唤醒";
+  }
+
+  function runOneStep() {
+    if (simStepIdx + 1 >= currentScenario.steps.length) {
+      simPlaying = false;
+      $("#simPlayBtn").textContent = "▶ 重新推演";
+      $("#simStatusBadge").textContent = "COMPLETED";
+      $("#simStatusBadge").className = "badge emerald";
+      return false;
+    }
+    simStepIdx++;
+    const step = currentScenario.steps[simStepIdx];
+    $$(".topo-edge").forEach(e => e.classList.remove("active"));
+    $$(".topo-node").forEach(n => n.classList.remove("active"));
+
+    const edgeEl = document.getElementById(step.edge);
+    if (edgeEl) edgeEl.classList.add("active");
+    (step.nodes || []).forEach(nid => {
+      const nel = document.getElementById(`node-${nid}`);
+      if (nel) nel.classList.add("active");
+    });
+    if (step.nodes && step.nodes.length) {
+      renderInspector(step.nodes[step.nodes.length - 1]);
+    }
+    if (step.badge) {
+      Object.entries(step.badge).forEach(([k, v]) => {
+        const b = document.getElementById(`badge-${k}`);
+        if (b) b.textContent = v;
+      });
+    }
+
+    const packetColor = step.kind === "ret" ? "var(--emerald)" : step.kind === "warn" ? "var(--amber)" : "var(--cyan)";
+    animatePacket(step.edge, packetColor);
+
+    $("#simStepDesc").textContent = `Step ${simStepIdx + 1}: ${step.title}`;
+    $("#simStepCounter").textContent = `${simStepIdx + 1} / ${currentScenario.steps.length}`;
+    $("#simStatusBadge").textContent = "RUNNING";
+    $("#simStatusBadge").className = "badge cyan";
+
+    const consoleEl = $("#simConsole");
+    if (simStepIdx === 0) consoleEl.innerHTML = "";
+    const ts = new Date().toTimeString().slice(0, 8);
+    const item = document.createElement("div");
+    item.className = `log-item ${step.kind === "ret" ? "ret" : step.kind === "warn" ? "warn" : ""}`;
+    item.innerHTML = `
+      <div class="log-meta"><span>[${ts}] #${simStepIdx + 1} ${escapeHtml(step.dir)}</span><span>${step.kind.toUpperCase()}</span></div>
+      <div class="log-title">${escapeHtml(step.title)}</div>
+      <div class="log-json">${highlightJson(step.payload, true)}</div>
+    `;
+    consoleEl.appendChild(item);
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+
+    if (simStepIdx + 1 >= currentScenario.steps.length) {
+      simPlaying = false;
+      $("#simPlayBtn").textContent = "▶ 重新推演";
+      $("#simStatusBadge").textContent = "COMPLETED";
+      $("#simStatusBadge").className = "badge emerald";
+      return false;
+    }
+    return true;
+  }
+
+  function scheduleNext() {
+    if (!simPlaying) return;
+    simTimer = setTimeout(() => {
+      if (!simPlaying) return;
+      const hasMore = runOneStep();
+      if (hasMore && simPlaying) scheduleNext();
+    }, Math.round(1450 / simSpeed));
+  }
+
+  function startOrTogglePlay() {
+    if (simPlaying) {
+      simPlaying = false;
+      clearTimeout(simTimer);
+      $("#simPlayBtn").textContent = "▶ 继续推演";
+      $("#simStatusBadge").textContent = "PAUSED";
+      return;
+    }
+    if (simStepIdx + 1 >= currentScenario.steps.length) resetSim();
+    simPlaying = true;
+    $("#simPlayBtn").textContent = "⏸ 暂停";
+    const hasMore = runOneStep();
+    if (hasMore) scheduleNext();
+  }
+
+  $("#simPlayBtn").addEventListener("click", startOrTogglePlay);
+  $("#heroQuickPlayBtn").addEventListener("click", () => {
+    document.getElementById("topology").scrollIntoView({ behavior: "smooth" });
+    setTimeout(() => { resetSim(); startOrTogglePlay(); }, 320);
+  });
+  $("#simStepBtn").addEventListener("click", () => {
+    simPlaying = false;
+    clearTimeout(simTimer);
+    $("#simPlayBtn").textContent = "▶ 继续推演";
+    if (simStepIdx + 1 >= currentScenario.steps.length) resetSim();
+    runOneStep();
+  });
+  $("#simResetBtn").addEventListener("click", resetSim);
+  $("#simSpeedBtn").addEventListener("click", () => {
+    simSpeed = simSpeed === 1.0 ? 1.8 : simSpeed === 1.8 ? 0.6 : 1.0;
+    $("#simSpeedBtn").textContent = `速度 ${simSpeed.toFixed(1)}x`;
+  });
+  $("#clearLogBtn").addEventListener("click", () => {
+    $("#simConsole").innerHTML = `<div style="color:var(--text-dim);padding:10px 4px;">日志已清空。</div>`;
+  });
+  resetSim();
+
+  // ===================== 02. COMPACT OUTPUT LAB =====================
+  const COMPACT_SAMPLES = [
+    {
+      id: "worker_list",
+      label: "worker_list",
+      compact: {
+        workers: [
+          { worker: "gemini-web", available: true, mode: "browser-cdp", role: "前端设计与代码审核" },
+          { worker: "doubao", available: true, mode: "desktop-cdp", role: "画图 + 分析代码" },
+          { worker: "deepseek", available: true, mode: "dsh-bridge", role: "写后端代码 + 全量测试", activeJobs: 1 },
+          { worker: "codex", available: false, mode: "cli-exec", role: "通用编码 + 重构兜底", note: "Not installed in PATH yet." }
+        ]
+      },
+      verbose: {
+        workers: [
+          { worker: "gemini-web", label: "Gemini（网页版）", short: "Gemini", kind: "browser-cdp", mode: "browser-cdp", available: true, role: "前端设计与代码审核", duties: ["前端页面设计、布局与交互实现", "UI 细节打磨", "代码审核与评审意见"], activeJobs: 0, note: "Chrome DevToolsActivePort detected; pairs with Gemini-Bridge + built-in GraphQL quota lookup.", extra: null, warnings: [] },
+          { worker: "doubao", label: "豆包", short: "豆包", kind: "desktop-cdp", mode: "desktop-cdp", available: true, role: "画图 + 分析代码", duties: ["画图、配图、图像处理与创意草图", "阅读代码做逻辑/问题分析", "把分析写成要点清单"], cdpPort: 9223, autoLaunch: true, activeJobs: 0, note: "Doubao CDP endpoint detected.", extra: null, warnings: [] },
+          { worker: "deepseek", label: "DeepSeek 助手 (dsh)", short: "dsh", kind: "dsh-bridge", mode: "dsh-bridge", available: true, role: "写后端代码 + 全量测试", duties: ["后端接口、服务与数据层实现", "脚本/自动化", "编写并跑全量测试与回归"], bridgeUrl: loopbackUrl(8788), activeJobs: 1, note: "Connected to running dsh-commander-bridge v1.1.3.", warnings: [] },
+          { worker: "codex", label: "Codex 助手", short: "Codex", kind: "cli-exec", mode: "cli-exec", available: false, role: "通用编码 + 重构兜底", duties: ["通用功能实现、修 bug、重构", "命令行与工程杂项", "以上专长不匹配或不可用时兜底"], binary: null, activeJobs: 0, note: "Not installed in PATH yet. Install Codex CLI or set CODEX_BIN to activate.", warnings: [] }
+        ],
+        routingTable: [
+          { worker: "doubao", label: "豆包", role: "画图、配图/图像处理 + 代码分析" },
+          { worker: "deepseek", label: "DeepSeek (dsh)", role: "写后端代码 + 全量测试" },
+          { worker: "gemini-web", label: "Gemini（网页版）", role: "前端设计与前端实现 + 代码审核" },
+          { worker: "codex", label: "Codex", role: "通用编码、重构、命令行杂项（兜底）" }
+        ]
+      }
+    },
+    {
+      id: "worker_send",
+      label: "worker_send (DeepSeek)",
+      compact: {
+        ok: true,
+        worker: "deepseek",
+        mode: "dsh-bridge",
+        sessionId: "sess_94a1f2",
+        cwd: "D:\\Gemini work\\agent-commander-mcp",
+        model: "opencode-go/deepseek-v4.1-flash (high)",
+        permission: "danger-full-access",
+        wake: { armed: true }
+      },
+      verbose: {
+        ok: true,
+        worker: "deepseek",
+        mode: "dsh-bridge",
+        sessionId: "sess_94a1f2",
+        jobId: "sess_94a1f2",
+        cwd: "D:\\Gemini work\\agent-commander-mcp",
+        workspaceId: "ws_12a",
+        workspaceTitle: "agent-commander-mcp",
+        model: { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" },
+        permission: "danger-full-access",
+        promptPreview: "请为 dsh-bridge /permission 补充 404 降级单测并执行 npm test...",
+        bridge: { url: loopbackUrl(8788), version: "1.1.3", pid: 41088, healthy: true },
+        pendingInput: null,
+        error: null,
+        warnings: [],
+        wake: { armed: true, conversationId: "conv_8f21a9", transport: "antigravity-ls", inboxPath: "C:\\Users\\34982\\.gemini\\antigravity-commander\\inbox.json", reason: "" }
+      }
+    },
+    {
+      id: "worker_status",
+      label: "worker_status (Doubao)",
+      compact: {
+        worker: "doubao",
+        state: "idle",
+        sessionId: "38462903149612802",
+        workspaceId: "ws_sandrone",
+        inWorkspace: true,
+        responseCount: 1,
+        lastResponseTail: "已完成 SandroneTask gpu.rs 结构体分析：1) D3DKMT_QUERYSTATISTICS_RESULT 776B 对齐正确；2) 建议给 node_count 增加上限守卫…"
+      },
+      verbose: {
+        worker: "doubao",
+        targetId: "832CEDF3F8B48D41BA7144C36638ADEA",
+        state: "idle",
+        title: "SandroneTask 代码分析 - 豆包",
+        url: "chrome://doubao-chat/chat/38462903149612802",
+        sessionId: "38462903149612802",
+        workspaceId: "ws_sandrone",
+        inWorkspace: true,
+        textboxReady: true,
+        hasDraft: false,
+        canSend: false,
+        stopBtn: false,
+        isGenerating: false,
+        errorBanner: "",
+        attachments: [],
+        responseCount: 1,
+        lastResponseTail: "已完成 SandroneTask gpu.rs 结构体分析：1) D3DKMT_QUERYSTATISTICS_RESULT 776B 对齐正确；2) 建议给 node_count 增加上限守卫…（verbose 模式保留最多 4000 字符完整尾部与页面诊断字段）"
+      }
+    },
+    {
+      id: "dsh_control",
+      label: "dsh_control (models/commands)",
+      compact: {
+        ok: true,
+        models: [
+          { provider: "opencode-go", ids: ["deepseek-v4.1-flash (low|medium|high)", "deepseek-r2 (medium|high)"] },
+          { provider: "anthropic", ids: ["claude-sonnet-4-6 (low|medium|high)"] }
+        ],
+        commands: ["/compact: 压缩当前会话上下文", "/permission: 查看或切换会话权限预设", "/clear: 清空当前对话上下文"]
+      },
+      verbose: {
+        ok: true,
+        bridgeUrl: loopbackUrl(8788),
+        models: [
+          {
+            provider: "opencode-go",
+            label: "OpenCode Go",
+            models: [
+              { id: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash", contextWindow: 128000, supportsVision: false, reasoningEfforts: ["low", "medium", "high"], description: "Fast reasoning & coding model" },
+              { id: "deepseek-r2", displayName: "DeepSeek R2", contextWindow: 128000, supportsVision: false, reasoningEfforts: ["medium", "high"], description: "Deep reasoning model" }
+            ]
+          },
+          {
+            provider: "anthropic",
+            label: "Anthropic",
+            models: [
+              { id: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", contextWindow: 200000, supportsVision: true, reasoningEfforts: ["low", "medium", "high"], description: "Balanced engineering model" }
+            ]
+          }
+        ],
+        commands: [
+          { name: "compact", slash: "/compact", source: "builtin", description: "压缩当前会话上下文", args: [] },
+          { name: "permission", slash: "/permission", source: "builtin", description: "查看或切换会话权限预设", args: ["preset"] },
+          { name: "clear", slash: "/clear", source: "builtin", description: "清空当前对话上下文", args: [] }
+        ]
+      }
+    }
+  ];
+
+  let activeCompactSample = COMPACT_SAMPLES[0];
+  let isCompactMode = true;
+
+  function renderCompactLab() {
+    $("#compactSampleTabs").innerHTML = COMPACT_SAMPLES.map(s =>
+      `<button class="btn sm ${s.id === activeCompactSample.id ? "active" : ""}" data-cs="${s.id}">${escapeHtml(s.label)}</button>`
+    ).join("");
+    $$("#compactSampleTabs button").forEach(b => {
+      b.addEventListener("click", () => {
+        activeCompactSample = COMPACT_SAMPLES.find(x => x.id === b.dataset.cs);
+        renderCompactLab();
+      });
+    });
+
+    const compactStr = JSON.stringify(activeCompactSample.compact);
+    const verboseStr = JSON.stringify(activeCompactSample.verbose, null, 2);
+    const activeObj = isCompactMode ? activeCompactSample.compact : activeCompactSample.verbose;
+    const activeStr = isCompactMode ? compactStr : verboseStr;
+
+    const bytes = new Blob([activeStr]).size;
+    const baseBytes = new Blob([verboseStr]).size;
+    const pct = Math.max(8, Math.round((bytes / baseBytes) * 100));
+    const saved = Math.max(0, Math.round((1 - compactStr.length / verboseStr.length) * 100));
+
+    $("#compactSwitch").classList.toggle("on", isCompactMode);
+    $("#statBytes").textContent = `${bytes} B`;
+    $("#statTokens").textContent = `~${estTokens(activeStr)} tok`;
+    $("#statBaseBytes").textContent = `${baseBytes} B`;
+    $("#statTailCap").textContent = isCompactMode ? "1200 chars (默认)" : "4000 chars (verbose)";
+    $("#statPruneNote").textContent = isCompactMode ? "单行 JSON · 裁剪 null/\"\"/[] · 保留 false/0" : "完整格式化 JSON · 保留全部诊断与目录字段";
+    $("#compactSavingsBadge").textContent = isCompactMode ? `-${saved}% 体积压缩` : "Verbose 100% 原始体积";
+    $("#compactSavingsBadge").className = isCompactMode ? "badge emerald" : "badge amber";
+    $("#compactMeterFill").style.width = `${pct}%`;
+    $("#compactMeterLabel").textContent = `${pct}% of verbose baseline`;
+    $("#compactJsonOutput").innerHTML = highlightJson(activeObj, false);
+  }
+
+  $("#compactToggleWrap").addEventListener("click", () => {
+    isCompactMode = !isCompactMode;
+    renderCompactLab();
+  });
+  $("#copyCompactBtn").addEventListener("click", () => {
+    const str = isCompactMode
+      ? JSON.stringify(activeCompactSample.compact)
+      : JSON.stringify(activeCompactSample.verbose, null, 2);
+    copyText(str, isCompactMode ? "已复制 v1.5.0 单行紧凑 JSON" : "已复制 Verbose 全量 JSON");
+  });
+  renderCompactLab();
+
+  // ===================== 03. ROLE ROUTER & TOOL BUILDER =====================
+  const ROLES = [
+    {
+      id: "gemini-web", label: "Gemini（网页版）", badge: "cyan",
+      role: "前端设计与代码审核",
+      duties: ["前端页面设计、布局与交互实现", "UI 细节打磨与响应式动效", "代码审核与评审意见"],
+      keywords: ["前端", "页面", "html", "css", "ui", "布局", "交互", "展示", "审核", "review", "评审", "样式", "组件", "设计"]
+    },
+    {
+      id: "deepseek", label: "DeepSeek 助手 (dsh)", badge: "emerald",
+      role: "写后端代码 + 全量测试",
+      duties: ["后端接口、服务与数据层实现", "脚本/自动化与协议桥接", "编写并跑全量测试与回归"],
+      keywords: ["后端", "接口", "api", "测试", "单测", "回归", "数据库", "服务", "rust", "node", "bridge", "server", "cargo", "npm test"]
+    },
+    {
+      id: "doubao", label: "豆包", badge: "indigo",
+      role: "画图 + 分析代码",
+      duties: ["画图、配图、图像处理与创意草图", "阅读代码做逻辑/问题分析", "把分析写成要点清单"],
+      keywords: ["画图", "立绘", "配图", "图像", "插画", "图标", "分析", "逻辑", "梳理", "要点", "阅读代码", "草图"]
+    },
+    {
+      id: "codex", label: "Codex 助手", badge: "amber",
+      role: "通用编码 + 重构兜底",
+      duties: ["通用功能实现、修 bug、重构", "命令行与工程杂项", "以上专长不匹配或不可用时兜底"],
+      keywords: ["重构", "bug", "cli", "命令行", "脚本", "杂项", "兜底", "rename", "迁移"]
+    }
+  ];
+
+  const ROUTER_PRESETS = [
+    "设计双主题交互式前端展示页并审核代码",
+    "写 Rust 后端采集接口并跑全量回归测试",
+    "画一张桑多涅透明底赛璐璐立绘并分析代码结构",
+    "批量重构遗留命令行工具脚本"
+  ];
+
+  let lastMatchedWorker = "gemini-web";
+
+  function routeTask(text) {
+    const q = (text || "").toLowerCase();
+    let best = { role: ROLES[3], score: 0, hits: [] };
+    for (const r of ROLES) {
+      const hits = r.keywords.filter(k => q.includes(k));
+      if (hits.length > best.score) best = { role: r, score: hits.length, hits };
+    }
+    return best;
+  }
+
+  function renderRouter() {
+    const text = $("#routerInput").value;
+    const matched = routeTask(text);
+    lastMatchedWorker = matched.role.id;
+    $("#routerMatchLabel").textContent = `推荐: ${matched.role.id}`;
+    $("#roleCardsGrid").innerHTML = ROLES.map(r => `
+      <div class="role-card ${r.id === matched.role.id ? "matched" : ""}">
+        <div class="role-head">
+          <span class="role-name">${escapeHtml(r.label)}</span>
+          <span class="badge ${r.badge}">${escapeHtml(r.id)}</span>
+        </div>
+        <div style="font-size:12px;font-weight:600;color:var(--text)">${escapeHtml(r.role)}</div>
+        <ul class="role-duties">${r.duties.map(d => `<li>${escapeHtml(d)}</li>`).join("")}</ul>
+      </div>
+    `).join("");
+    $("#routerExplain").innerHTML = matched.score > 0
+      ? `命中关键词 <code>${matched.hits.map(escapeHtml).join(" / ")}</code> → 路由至 <strong>${escapeHtml(matched.role.label)}</strong>`
+      : `未命中特定专长关键词 → 自动落入兜底助手 <strong>Codex (codex)</strong>`;
+  }
+
+  $("#routerPresets").innerHTML = ROUTER_PRESETS.map(p =>
+    `<button class="chip" data-preset="${escapeHtml(p)}">${escapeHtml(p)}</button>`
+  ).join("");
+  $$("#routerPresets .chip").forEach(c => {
+    c.addEventListener("click", () => { $("#routerInput").value = c.dataset.preset; renderRouter(); });
+  });
+  $("#routerInput").addEventListener("input", renderRouter);
+  renderRouter();
+
+  // MCP Tool Builder
+  const builderState = {
+    prompt: "为 dsh-bridge /permission 补充 404 降级单测并跑 npm test",
+    workspace: "agent-commander-mcp",
+    model: "opencode-go/deepseek-v4.1-flash",
+    permission: "danger-full-access",
+    chatMode: "task",
+    sessionId: "sess_94a1f2",
+    dshAction: "permission_set",
+    doubaoAction: "workspaces",
+    limit: "8"
+  };
+
+  function renderBuilderFields() {
+    const tool = $("#toolSelect").value;
+    const worker = $("#builderWorker").value;
+    const showWorker = ["worker_send", "worker_status", "worker_wait"].includes(tool);
+    $("#workerFieldWrap").style.display = showWorker ? "flex" : "none";
+    $("#builderNewChatWrap").style.display = (tool === "worker_send" && worker === "doubao") ? "inline-flex" : "none";
+
+    let html = "";
+    if (tool === "worker_send") {
+      html += `
+        <div class="field-group">
+          <label class="field-label">prompt</label>
+          <input type="text" data-bf="prompt" value="${escapeHtml(builderState.prompt)}" />
+        </div>`;
+      if (worker === "deepseek" || worker === "doubao") {
+        html += `
+          <div class="grid-2" style="gap:10px">
+            <div class="field-group">
+              <label class="field-label">workspace（名称 / ID / 本地路径）</label>
+              <input type="text" data-bf="workspace" value="${escapeHtml(builderState.workspace)}" />
+            </div>
+            ${worker === "deepseek" ? `
+            <div class="field-group">
+              <label class="field-label">model（provider/model 简写）</label>
+              <input type="text" data-bf="model" value="${escapeHtml(builderState.model)}" />
+            </div>` : `
+            <div class="field-group">
+              <label class="field-label">chatMode</label>
+              <select data-bf="chatMode">
+                <option value="task" ${builderState.chatMode === "task" ? "selected" : ""}>task（工作任务 · 默认）</option>
+                <option value="chat" ${builderState.chatMode === "chat" ? "selected" : ""}>chat（普通聊天）</option>
+              </select>
+            </div>`}
+          </div>`;
+      }
+      if (worker === "deepseek") {
+        html += `
+          <div class="field-group">
+            <label class="field-label">permission（新会话默认 danger-full-access）</label>
+            <select data-bf="permission">
+              <option value="danger-full-access" ${builderState.permission === "danger-full-access" ? "selected" : ""}>danger-full-access（完全权限 · 默认）</option>
+              <option value="workspace-write" ${builderState.permission === "workspace-write" ? "selected" : ""}>workspace-write（工作区可写）</option>
+              <option value="read-only" ${builderState.permission === "read-only" ? "selected" : ""}>read-only（只读）</option>
+              <option value="auto" ${builderState.permission === "auto" ? "selected" : ""}>auto（自动）</option>
+              <option value="default" ${builderState.permission === "default" ? "selected" : ""}>default（保留 DSH 默认）</option>
+            </select>
+          </div>`;
+      }
+    } else if (tool === "worker_status" || tool === "worker_wait") {
+      html += `
+        <div class="field-group">
+          <label class="field-label">sessionId / jobId（可选，DeepSeek 互通）</label>
+          <input type="text" data-bf="sessionId" value="${escapeHtml(builderState.sessionId)}" />
+        </div>`;
+    } else if (tool === "dsh_control") {
+      html += `
+        <div class="grid-2" style="gap:10px">
+          <div class="field-group">
+            <label class="field-label">action</label>
+            <select data-bf="dshAction">
+              ${["health", "models", "set_model", "workspaces", "create_workspace", "create_session", "commands", "run_command", "permission_get", "permission_set", "subagent_get", "subagent_set", "abort"].map(a =>
+                `<option value="${a}" ${builderState.dshAction === a ? "selected" : ""}>${a}</option>`
+              ).join("")}
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">sessionId / permission</label>
+            <input type="text" data-bf="sessionId" value="${escapeHtml(builderState.sessionId)}" />
+          </div>
+        </div>`;
+    } else if (tool === "doubao_control") {
+      html += `
+        <div class="grid-2" style="gap:10px">
+          <div class="field-group">
+            <label class="field-label">action</label>
+            <select data-bf="doubaoAction">
+              ${["workspaces", "create_workspace", "open_workspace", "new_chat", "conversations", "open_conversation", "inspect", "tabs"].map(a =>
+                `<option value="${a}" ${builderState.doubaoAction === a ? "selected" : ""}>${a}</option>`
+              ).join("")}
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">limit（列表条数上限）</label>
+            <input type="text" data-bf="limit" value="${escapeHtml(builderState.limit)}" />
+          </div>
+        </div>`;
+    }
+
+    $("#builderDynamicFields").innerHTML = html;
+    $$("[data-bf]").forEach(el => {
+      el.addEventListener("input", () => { builderState[el.dataset.bf] = el.value; updateBuilderOutput(); });
+      el.addEventListener("change", () => { builderState[el.dataset.bf] = el.value; updateBuilderOutput(); });
+    });
+    updateBuilderOutput();
+  }
+
+  function buildRpcPayload() {
+    const tool = $("#toolSelect").value;
+    const worker = $("#builderWorker").value;
+    const verbose = $("#builderVerbose").checked;
+    const args = {};
+
+    if (tool === "worker_list") {
+      if (verbose) args.verbose = true;
+    } else if (tool === "worker_send") {
+      args.worker = worker;
+      args.prompt = builderState.prompt;
+      if ((worker === "deepseek" || worker === "doubao") && builderState.workspace.trim()) {
+        args.workspace = builderState.workspace.trim();
+      }
+      if (worker === "deepseek") {
+        if (builderState.model.trim()) args.model = builderState.model.trim();
+        if (builderState.permission !== "danger-full-access") args.permission = builderState.permission;
+      }
+      if (worker === "doubao") {
+        args.newChat = $("#builderNewChat").checked;
+        args.chatMode = builderState.chatMode;
+      }
+      if (verbose) args.verbose = true;
+    } else if (tool === "worker_status" || tool === "worker_wait") {
+      args.worker = worker;
+      if (worker === "deepseek" && builderState.sessionId.trim()) args.sessionId = builderState.sessionId.trim();
+      if (tool === "worker_wait") args.timeoutSec = 60;
+      if (verbose) args.verbose = true;
+    } else if (tool === "dsh_control") {
+      args.action = builderState.dshAction;
+      if (["permission_get", "permission_set", "set_model", "abort"].includes(builderState.dshAction)) {
+        args.sessionId = builderState.sessionId;
+      }
+      if (builderState.dshAction === "permission_set") args.permission = builderState.permission;
+      if (builderState.dshAction === "set_model") args.model = builderState.model;
+      if (verbose) args.verbose = true;
+    } else if (tool === "doubao_control") {
+      args.action = builderState.doubaoAction;
+      if (["conversations", "workspaces"].includes(builderState.doubaoAction) && Number(builderState.limit)) {
+        args.limit = Number(builderState.limit);
+      }
+      if (verbose) args.verbose = true;
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: { name: tool, arguments: args }
+    };
+  }
+
+  function updateBuilderOutput() {
+    $("#builderOutput").innerHTML = highlightJson(buildRpcPayload(), false);
+  }
+
+  $("#toolSelect").addEventListener("change", renderBuilderFields);
+  $("#builderWorker").addEventListener("change", renderBuilderFields);
+  $("#builderVerbose").addEventListener("change", updateBuilderOutput);
+  $("#builderNewChat").addEventListener("change", updateBuilderOutput);
+  $("#applyRouteToBuilderBtn").addEventListener("click", () => {
+    $("#toolSelect").value = "worker_send";
+    $("#builderWorker").value = lastMatchedWorker;
+    builderState.prompt = $("#routerInput").value || builderState.prompt;
+    renderBuilderFields();
+    showToast(`已将任务路由到 ${lastMatchedWorker} 并填入构造器`);
+  });
+  $("#copyRpcBtn").addEventListener("click", () => copyText(JSON.stringify(buildRpcPayload(), null, 2), "已复制 MCP JSON-RPC 请求"));
+  renderBuilderFields();
+
+  // ===================== 04. DSH BRIDGE & DOUBAO TARGET PICKER =====================
+  const DSH_ENDPOINTS = [
+    { method: "GET", path: "/health", note: "探活接口，adapters/deepseek.mjs 冷启动 status() 会先探活此端点再决定走桥接还是回退 dsh headless。", resp: { ok: true, plugin: "dsh-commander-bridge", version: "1.1.3", port: 8788, pid: 41088, capabilities: ["session", "workspace", "model", "permission", "commands", "subagent"] } },
+    { method: "POST", path: "/session/create", note: "v1.1.2 仅传 workspaceId 自动从 workspaceRegistry 回填 cwd；v1.1.3 支持可选 permission（失败记入 warnings 不阻断创建）。", resp: { ok: true, sessionId: "dsh_s881", title: "后端单测任务", workspaceId: "ws_12a", cwd: "D:\\Gemini work\\agent-commander-mcp", model: "opencode-go/deepseek-v4.1-flash", permission: "danger-full-access" } },
+    { method: "GET", path: "/permission", note: "v1.1.3 新增：优先调用注入的 permissionPresets.current() + catalog，返回当前预设与可选项。", resp: { ok: true, sessionId: "dsh_s881", current: "danger-full-access", defaultPreset: "workspace-write", options: ["read-only", "workspace-write", "auto", "danger-full-access"] } },
+    { method: "POST", path: "/permission", note: "v1.1.3 原生切换会话权限预设；若命中旧版未升级桥返回 404，adapter 自动改发 /send '/permission <preset>'。", resp: { ok: true, sessionId: "dsh_s881", current: "workspace-write", appliedBy: "permissionPresets.set" } },
+    { method: "POST", path: "/send", note: "向可见 DSH 会话发送 prompt；支持 mode:'steer' 中途插话；斜杠命令如 /compact 自动路由至 ctx.commands.execute。", resp: { ok: true, sessionId: "dsh_s881", accepted: true, routedAsCommand: false } },
+    { method: "GET", path: "/state", note: "结合 sessionController.state() 与监听 session/event (turn/end) 缓存的最后助手文本，供完工收件箱提取回复预览。", resp: { ok: true, sessionId: "dsh_s881", running: false, state: "idle", lastAssistantText: "42 tests passed in 1.18s (0 failed)." } },
+    { method: "POST", path: "/subagent", note: "通过 hmr.executing.exit(...) 逃逸热重载 AsyncLocalStorage，带 revision 乐观锁持久化修改 maxDepth / maxActiveSubagents。", resp: { ok: true, maxDepth: 1, maxActiveSubagents: 6, revision: 14, persisted: true } },
+    { method: "GET", path: "/models", note: "列出桌面端真实配置的全部 Provider 与模型推理档位，adapter 默认压缩为紧凑分组列表。", resp: { ok: true, groups: [{ provider: "opencode-go", models: ["deepseek-v4.1-flash", "deepseek-r2"] }, { provider: "anthropic", models: ["claude-sonnet-4-6"] }] } }
+  ];
+
+  let activeDshEp = 0;
+  function renderDshExplorer() {
+    $("#dshEndpointList").innerHTML = DSH_ENDPOINTS.map((ep, idx) => `
+      <div class="ep-item ${idx === activeDshEp ? "active" : ""}" data-ep="${idx}">
+        <span class="method-tag ${ep.method === "GET" ? "m-get" : "m-post"}">${ep.method}</span>
+        <span>${escapeHtml(ep.path)}</span>
+      </div>
+    `).join("");
+    $$(".ep-item").forEach(el => el.addEventListener("click", () => { activeDshEp = Number(el.dataset.ep); renderDshExplorer(); }));
+    const cur = DSH_ENDPOINTS[activeDshEp];
+    $("#dshEndpointNote").textContent = cur.note;
+    $("#dshEndpointResp").innerHTML = highlightJson(cur.resp, false);
+  }
+  renderDshExplorer();
+
+  // Doubao Target Picker Simulator
+  const DOUBAO_TARGETS = [
+    { id: "T1", title: "doubao-background", url: "doubao://doubao-background/", enabled: true },
+    { id: "T2", title: "豆包 Launcher", url: "doubao://doubao-launcher/chat?viewId=101", enabled: true },
+    { id: "T3", title: "Preheat", url: "https:" + "//" + dbHost + "/preheat", enabled: true },
+    { id: "T4", title: "Drive Preview", url: "https:" + "//" + dbHost + "/drive-iframe/preview", enabled: true },
+    { id: "T5", title: "DevTools", url: "devtools://devtools/bundled/inspector.html", enabled: true },
+    { id: "T6", title: "豆包", url: "chrome://doubao-chat/chat/3846290314", enabled: true },
+    { id: "T7", title: "SandroneTask 工作区", url: "https:" + "//" + dbHost + "/chat/workspace/ws_902", enabled: true }
+  ];
+
+  const preferPattern = new RegExp("doubao-chat|" + ["doubao", "com"].join("\\.") + "/(chat|workspace|project)");
+  function classifyDoubaoTarget(t) {
+    const u = (t.url || "").toLowerCase();
+    if (/doubao-background|doubao-launcher|preheat|drive-iframe|devtools:\/\/|about:blank/.test(u)) {
+      return { excluded: true, priority: -1, reason: "命中排除黑名单" };
+    }
+    if (preferPattern.test(u)) {
+      return { excluded: false, priority: 100, reason: "首选主聊天/工作区页" };
+    }
+    return { excluded: false, priority: 20, reason: "普通回退页" };
+  }
+
+  function renderDoubaoTargets() {
+    const active = DOUBAO_TARGETS.filter(t => t.enabled);
+    const ranked = active
+      .map(t => ({ t, meta: classifyDoubaoTarget(t) }))
+      .filter(x => !x.meta.excluded)
+      .sort((a, b) => b.meta.priority - a.meta.priority);
+    const winnerId = ranked.length ? ranked[0].t.id : null;
+
+    $("#doubaoTargetList").innerHTML = DOUBAO_TARGETS.map((t, idx) => {
+      const m = classifyDoubaoTarget(t);
+      const isWin = t.enabled && t.id === winnerId;
+      return `
+        <label class="target-row ${isWin ? "winner" : ""} ${(!t.enabled || m.excluded) ? "excluded" : ""}" style="cursor:pointer">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0">
+            <input type="checkbox" data-dt="${idx}" ${t.enabled ? "checked" : ""} />
+            <div style="min-width:0">
+              <div class="target-url">${escapeHtml(t.url)}</div>
+              <div style="font-size:11px;color:var(--text-dim)">${escapeHtml(t.title)} · ${escapeHtml(m.reason)}</div>
+            </div>
+          </div>
+          <span class="badge ${isWin ? "emerald" : m.excluded ? "rose" : ""}">${isWin ? "✓ SELECTED" : !t.enabled ? "OFF" : m.excluded ? "EXCLUDED" : "CANDIDATE"}</span>
+        </label>
+      `;
+    }).join("");
+
+    $$("[data-dt]").forEach(cb => {
+      cb.addEventListener("change", () => {
+        DOUBAO_TARGETS[Number(cb.dataset.dt)].enabled = cb.checked;
+        renderDoubaoTargets();
+      });
+    });
+
+    $("#doubaoPickResult").innerHTML = winnerId
+      ? `✅ <strong>pickDoubaoTarget 命中结果：</strong> <code>${escapeHtml(ranked[0].t.url)}</code>（已安全跳过全部背景/启动器/预热/DevTools 页）`
+      : `⚠️ <strong>无合法可用页面：</strong> 所有有效聊天与工作区目标均关闭，适配器将报错提示打开豆包对话窗。`;
+  }
+  renderDoubaoTargets();
+
+  // ===================== 05. INBOX & WAKE STATE MACHINE =====================
+  const RACE_MODES = {
+    hook: {
+      steps: [
+        { num: "01", title: "worker_send 武装监听", sub: "记录 pre-send 基线，返回 wake:{armed:true}", state: "done" },
+        { num: "02", title: "子助手完工落盘", sub: "lock + atomic rename 写入 inbox.json", state: "done" },
+        { num: "03", title: "Channel 1 Hook 触发", sub: "指挥官 RUNNING → Pre/PostInvocation 注入", state: "done" },
+        { num: "04", title: "Channel 2 Pump 抑制", sub: "4s 后读到 deliveredAt 非空 → 自动放弃", state: "skipped" }
+      ],
+      inbox: {
+        id: "evt_019",
+        conversationId: "conv_8f21a9",
+        worker: "deepseek",
+        sessionId: "sess_94a1",
+        status: "completed",
+        createdAt: "2026-12-30T10:31:02.114Z",
+        deliveredAt: "2026-12-30T10:31:02.480Z",
+        deliveredBy: "plugin-hook:PostInvocation",
+        consumedAt: null,
+        summary: "42 tests passed (0 failed)"
+      },
+      verdict: {
+        channelUsed: "Channel 1 — plugin/scripts/inbox-hook.mjs",
+        injectMethod: "injectSteps.systemMessage (force_continue: true)",
+        idlePumpAction: "SKIPPED (event already has deliveredAt)",
+        duplicateNoticeRisk: "0% (Exactly-Once Guaranteed)"
+      }
+    },
+    pump: {
+      steps: [
+        { num: "01", title: "worker_send 武装监听", sub: "捕获父进程 hub_*.json 与 RUNNING 会话 ID", state: "done" },
+        { num: "02", title: "子助手完工落盘", sub: "写入 1 条 pending 事件，启动 4 秒延迟泵", state: "done" },
+        { num: "03", title: "Channel 1 Hook 未触发", sub: "指挥官回合已结束 (RUN_IDLE)，无 Hook 回调", state: "skipped" },
+        { num: "04", title: "Channel 2 Pump 唤醒", sub: "调用 agentapi send-message 启动新回合", state: "done" }
+      ],
+      inbox: {
+        id: "evt_020",
+        conversationId: "conv_8f21a9",
+        worker: "doubao",
+        sessionId: "3846290314",
+        status: "completed",
+        createdAt: "2026-12-30T10:34:10.002Z",
+        deliveredAt: "2026-12-30T10:34:14.129Z",
+        deliveredBy: "agentapi-wake",
+        consumedAt: null,
+        summary: "已完成代码分析要点清单（5 项优化建议）"
+      },
+      verdict: {
+        channelUsed: "Channel 2 — adapters/antigravity-wake.mjs",
+        conversationState: "RUN_IDLE (verified via ConversationService)",
+        command: "agentapi send-message --title=子助手完工通知 conv_8f21a9 ...",
+        fallbackAfter90s: "Even if stuck RUNNING > 90s, pump force-delivers once"
+      }
+    },
+    consume: {
+      steps: [
+        { num: "01", title: "worker_send 武装监听", sub: "同时允许指挥官主动调用 worker_wait", state: "done" },
+        { num: "02", title: "worker_wait 拿到终态", sub: "同步返回结果给指挥官并触发 observe suppression", state: "done" },
+        { num: "03", title: "inbox 标记 consumedAt", sub: "原子更新 consumedAt，表明结果已被消费", state: "done" },
+        { num: "04", title: "双通道静默取消", sub: "Hook 跳过 + Idle Pump 立即取消定时", state: "skipped" }
+      ],
+      inbox: {
+        id: "evt_021",
+        conversationId: "conv_8f21a9",
+        worker: "codex",
+        jobId: "job_c09",
+        status: "completed",
+        createdAt: "2026-12-30T10:36:00.200Z",
+        deliveredAt: null,
+        deliveredBy: null,
+        consumedAt: "2026-12-30T10:36:00.205Z",
+        consumedBy: "worker_wait"
+      },
+      verdict: {
+        channelUsed: "Direct Observe (worker_wait / worker_status)",
+        hookAction: "SKIPPED (consumedAt !== null)",
+        idlePumpAction: "CANCELLED immediately",
+        duplicateNoticeRisk: "0% (Zero Noise in Context)"
+      }
+    }
+  };
+
+  let activeRace = "hook";
+  function renderRace(animate = false) {
+    const data = RACE_MODES[activeRace];
+    $$("[data-race]").forEach(b => b.classList.toggle("active", b.dataset.race === activeRace));
+    const stepsEl = $("#smSteps");
+    stepsEl.innerHTML = data.steps.map((s, i) => `
+      <div class="sm-box ${animate ? "" : s.state}" id="smBox${i}">
+        <div class="sm-num">STEP ${s.num}</div>
+        <div class="sm-title">${escapeHtml(s.title)}</div>
+        <div class="sm-sub">${escapeHtml(s.sub)}</div>
+      </div>
+    `).join("");
+
+    if (animate) {
+      data.steps.forEach((s, i) => {
+        setTimeout(() => {
+          const el = document.getElementById(`smBox${i}`);
+          if (el) el.classList.add("active");
+          setTimeout(() => {
+            if (el) { el.classList.remove("active"); el.classList.add(s.state); }
+          }, 280);
+        }, i * 320);
+      });
+    }
+    $("#inboxJsonPreview").innerHTML = highlightJson(data.inbox, false);
+    $("#inboxVerdictPreview").innerHTML = highlightJson(data.verdict, false);
+  }
+  $$("[data-race]").forEach(b => b.addEventListener("click", () => { activeRace = b.dataset.race; renderRace(true); }));
+  $("#runRaceBtn").addEventListener("click", () => renderRace(true));
+  renderRace(false);
+
+  // ===================== 06. MODULES & COMMANDS =====================
+  const MODULES = [
+    { cat: "Core", path: "server.mjs", syms: "handleToolCall, handleWorkerSend, waitForWorker", desc: "零依赖 stdio JSON-RPC 2.0 MCP 服务主入口，暴露 7 大核心工具 + 3 个兼容别名。" },
+    { cat: "Core", path: "adapters/compact.mjs", syms: "compactValue, compactWorkerStatus, truncateTail", desc: "v1.5.0 输出紧凑化纯函数库：裁剪空字段、1200/4000 字符截断、模型短格式。" },
+    { cat: "Core", path: "adapters/worker-roles.mjs", syms: "WORKER_PROFILES, ROUTING_TABLE", desc: "四路子助手专长角色定义与路由表（同步注入服务指令与插件规则）。" },
+    { cat: "Wake", path: "adapters/antigravity-wake.mjs", syms: "createWakeManager, resolvePostSendBaseline", desc: "自动识别 RUNNING 会话、发送后基线重建、4s 闲置唤醒泵与消费抑制。" },
+    { cat: "Wake", path: "adapters/commander-inbox.mjs", syms: "inboxAppendEvent, inboxDrainPending, inboxConsumeEvent", desc: "文件锁 + 原子重命名保护的完工收件箱（7天 / 300条自动裁剪）。" },
+    { cat: "Adapter", path: "adapters/gemini-web.mjs", syms: "createGeminiWebAdapter, CdpClient, evalInTarget", desc: "共享 WebSocket CDP 客户端、Chrome DevToolsActivePort 发现与 GraphQL 配额查询。" },
+    { cat: "Adapter", path: "adapters/doubao.mjs", syms: "createDoubaoAdapter, pickDoubaoTarget", desc: "豆包桌面端 CDP 控制、工作区一步匹配创建、默认新任务防污染与会话切换。" },
+    { cat: "Adapter", path: "adapters/deepseek.mjs", syms: "createDeepSeekAdapter, resolveModelSpec, normalizePermission", desc: "优先直连 DSH 桌面桥（含 404 权限降级与冷启动探活），断桥自动回退 dsh headless。" },
+    { cat: "Adapter", path: "adapters/codex.mjs", syms: "createCodexAdapter", desc: "自动探测 codex CLI，以后台非阻塞作业方式执行通用编码与重构兜底。" },
+    { cat: "Bridge", path: "dsh-bridge/lib/index.js", syms: "apply, __testing, normalizePermission (v1.1.3)", desc: "驻留 DSH 桌面进程的回环 HTTP 控制面（127.0.0.1:8788），原生权限与 HMR 逃逸。" },
+    { cat: "Plugin", path: "plugin/ + scripts/install-antigravity-plugin.mjs", syms: "plugin.json, hooks.json, inbox-hook.mjs", desc: "可一键安装到 ~/.gemini/config/plugins/ 的本地插件包（MCP + 规则 + Hook + 技能）。" },
+    { cat: "Test", path: "test/run.mjs + test/*.test.mjs", syms: "node:test (single-process runner)", desc: "纯原生 node:test 零依赖全量单测：覆盖目标筛选、唤醒基线、旧桥降级与紧凑输出。" }
+  ];
+
+  const MOD_CATS = ["All", "Core", "Wake", "Adapter", "Bridge", "Plugin", "Test"];
+  let activeModCat = "All";
+
+  function renderModules() {
+    $("#modFilterBar").innerHTML = MOD_CATS.map(c =>
+      `<button class="btn sm ${c === activeModCat ? "active" : ""}" data-mc="${c}">${c}</button>`
+    ).join("");
+    $$("[data-mc]").forEach(b => b.addEventListener("click", () => { activeModCat = b.dataset.mc; renderModules(); }));
+
+    const list = activeModCat === "All" ? MODULES : MODULES.filter(m => m.cat === activeModCat);
+    $("#modGrid").innerHTML = list.map(m => `
+      <div class="mod-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <div class="mod-path">${escapeHtml(m.path)}</div>
+          <span class="badge">${escapeHtml(m.cat)}</span>
+        </div>
+        <div class="mod-desc">${escapeHtml(m.desc)}</div>
+        <div class="mod-syms">${escapeHtml(m.syms)}</div>
+      </div>
+    `).join("");
+  }
+  renderModules();
+
+  const COMMANDS = [
+    { label: "全量语法检查", cmd: "npm run check", note: "校验全部 ESM/CJS 脚本语法" },
+    { label: "零依赖单元测试", cmd: "npm test", note: "单进程 node:test 全量回归（74 项）" },
+    { label: "刷新展示页实时快照", cmd: "node scripts/generate-pipeline-snapshot.mjs --test-count 74 --inject docs/showcase.html", note: "采集本机 DSH/豆包/Chrome 实时状态并注入本页" },
+    { label: "安装 Antigravity 插件", cmd: "npm run install-plugin", note: "同步 inbox 库并部署至 ~/.gemini/config/plugins/" },
+    { label: "安装 DSH 桌面桥插件", cmd: "npm run install-dsh-bridge", note: "部署 dsh-commander-bridge v1.1.3 至桌面配置" }
+  ];
+
+  // Live Snapshot Strip (hydrated by scripts/generate-pipeline-snapshot.mjs --inject)
+  (function renderLiveSnapshot() {
+    const strip = $("#liveSnapshotStrip");
+    const tag = $("#live-snapshot-data");
+    if (!strip || !tag) return;
+    let snap = null;
+    try { snap = JSON.parse(tag.textContent || "{}"); } catch { snap = null; }
+    if (!snap || !snap.version) {
+      strip.innerHTML = `<span style="color:var(--text-muted)">实时本机探针：运行 <code>node scripts/generate-pipeline-snapshot.mjs --inject docs/showcase.html</code> 即可注入实时环境快照</span>`;
+      return;
+    }
+    const pill = (ok, label) => `<span class="badge ${ok ? "emerald" : "rose"}" style="font-size:11px">${ok ? "●" : "○"} ${escapeHtml(label)}</span>`;
+    const b = snap.bridge || {};
+    const d = snap.doubao || {};
+    const g = snap.geminiWeb || {};
+    const t = snap.tests || {};
+    const ts = snap.generatedAt ? new Date(snap.generatedAt).toLocaleString("zh-CN", { hour12: false }) : "";
+    strip.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+        <span style="font-weight:700;color:var(--text)">实时环境快照</span>
+        ${pill(!!b.online, b.online ? `DSH Bridge v${b.version || "?"} (:${b.port || 8788} · ${b.workspaces ?? "?"} 工作区)` : "DSH Bridge 离线")}
+        ${pill(!!d.online, d.online ? `豆包 CDP 在线${d.title ? " · " + d.title.slice(0, 22) : ""}` : "豆包 CDP 离线")}
+        ${pill(!!g.online, g.online ? "Gemini Web Chrome CDP 就绪" : "Chrome CDP 未检测到")}
+        ${t.count ? `<span class="badge cyan" style="font-size:11px">✓ 单测 ${escapeHtml(String(t.count))}/${escapeHtml(String(t.count))} (${escapeHtml(String(t.files || ""))} 文件)</span>` : ""}
+      </div>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-dim)">v${escapeHtml(snap.version)} · 采集于 ${escapeHtml(ts)}</span>
+    `;
+  })();
+
+  $("#cmdGrid").innerHTML = COMMANDS.map((c, i) => `
+    <div class="mod-card" style="justify-content:space-between">
+      <div>
+        <div style="font-weight:700;font-size:13px;margin-bottom:4px">${escapeHtml(c.label)}</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px">${escapeHtml(c.note)}</div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:7px;background:var(--bg-card);border:1px solid var(--border)">
+        <code style="font-family:var(--font-mono);font-size:11.5px;color:var(--cyan)">${escapeHtml(c.cmd)}</code>
+        <button class="btn sm" data-copy-cmd="${i}" style="padding:3px 8px;font-size:11px">复制</button>
+      </div>
+    </div>
+  `).join("");
+  $$("[data-copy-cmd]").forEach(b => {
+    b.addEventListener("click", () => {
+      const c = COMMANDS[Number(b.dataset.copyCmd)];
+      copyText(c.cmd, `已复制命令：${c.cmd}`);
+    });
+  });
+})();
+</script>
+</body>
+</html>

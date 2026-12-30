@@ -26,7 +26,7 @@ async (options = {}) => {
     document.querySelectorAll("message-content, model-response, .model-response-text")
   );
   const lastResp = responses.length ? txt(responses[responses.length - 1]) : "";
-  const tail = lastResp.slice(-300);
+  const tail = lastResp.slice(-4000);
 
   // Detect latest Gemini-Bridge command status line if present in the DOM.
   let lastBridgeOp = null;
@@ -161,11 +161,14 @@ async (options = {}) => {
   else if (stopBtn || busyNodes > 0 || (lastBridgeOp && /运行中/.test(lastBridgeOp))) state = "running";
   else if (hasToolLimit) state = "tool_limit";
   else if (hasError) state = "error";
+  const sessionMatch = String(location.href || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+  const sessionId = sessionMatch ? sessionMatch[1] : null;
 
   return {
     state,
     title: document.title,
     url: location.href,
+    sessionId,
     model: modelBtn ? txt(modelBtn) || attr(modelBtn, "aria-label") : null,
     quotaPercent,
     lowQuota,

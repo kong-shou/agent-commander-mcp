@@ -1,0 +1,26 @@
+{
+  "commander-inbox": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/inbox-hook.mjs",
+        "timeout": 10
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/inbox-hook.mjs",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/inbox-hook.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

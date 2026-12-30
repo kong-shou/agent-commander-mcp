@@ -1,6 +1,11 @@
 () => {
   const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
   const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
+  const href = String(location.href || "");
+  const sessionMatch = href.match(/\/chat\/(\d+)(?:[/?#]|$)/);
+  const workspaceMatch = href.match(/\/chat\/workspace\/(\d+)(?:[/?#]|$)/);
+  const sessionId = sessionMatch ? sessionMatch[1] : null;
+  const workspaceId = workspaceMatch ? workspaceMatch[1] : null;
 
   const editor = document.querySelector(
     '.ProseMirror[contenteditable="true"], [data-testid="chat_input_input"], textarea'
@@ -35,15 +40,20 @@
       break;
     }
   }
-  const tail = lastNonEmpty.slice(-300);
+  const tail = lastNonEmpty.slice(-4000);
 
   const bodyBusy = /继续处理任务中|正在思考|正在生成/.test((document.body?.innerText || "").slice(-500));
-  const state = stopBtn || bodyBusy ? "running" : "idle";
+  const progressText = lastNonEmpty || (document.body?.innerText || "").slice(-4000);
+  const progressBusy = /已处理\s*\d+\s*秒/.test(progressText) && !/共用时/.test(progressText);
+  const state = stopBtn || bodyBusy || progressBusy ? "running" : "idle";
 
   return {
     state,
     title: document.title,
-    url: location.href,
+    url: href,
+    sessionId,
+    workspaceId,
+    inWorkspace: Boolean(workspaceId),
     textboxReady: !!editor,
     hasDraft: draftText.length > 0,
     canSend: !!(sendBtn && !sendBtn.disabled),

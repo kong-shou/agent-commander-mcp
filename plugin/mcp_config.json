@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "commander": {
+      "command": "node",
+      "args": ["D:\\Gemini work\\agent-commander-mcp\\server.mjs"]
+    }
+  }
+}

@@ -77,8 +77,8 @@ export function createCodexAdapter() {
         startedAt: job.startedAt,
         finishedAt: job.finishedAt,
         exitCode: job.exitCode,
-        stdoutTail: job.stdout.slice(-600),
-        stderrTail: job.stderr.slice(-400),
+        stdoutTail: job.stdout.slice(-4000),
+        stderrTail: job.stderr.slice(-2000),
       };
     },
     async send(args = {}) {

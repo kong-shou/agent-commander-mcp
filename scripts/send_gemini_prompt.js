@@ -1,5 +1,5 @@
 async (prompt, options = {}) => {
-  const { dryRun = false, clearExisting = true, waitMs = 1500 } = options;
+  const { dryRun = false, clearExisting = true, waitMs = 1500, singleLine = false } = options;
   const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
   const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -13,21 +13,35 @@ async (prompt, options = {}) => {
     );
 
   if (isRunning()) {
-    return { ok: false, reason: "running", message: "Gemini is currently generating a response." };
+    return {
+      ok: false,
+      reason: "running",
+      message: "Gemini is currently generating a response.",
+      draftLength: 0,
+    };
   }
 
   const textbox = document.querySelector(
     'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]'
   );
   if (!textbox) {
-    return { ok: false, reason: "textbox_not_found" };
+    return { ok: false, reason: "textbox_not_found", draftLength: 0 };
   }
 
-  const responseCountBefore = document.querySelectorAll(
-    "message-content, model-response, .model-response-text"
-  ).length;
+  const responsesBefore = Array.from(
+    document.querySelectorAll("message-content, model-response, .model-response-text")
+  );
+  const responseCountBefore = responsesBefore.length;
+  const lastResponseTailBefore = responsesBefore.length
+    ? txt(responsesBefore[responsesBefore.length - 1]).slice(-4000)
+    : "";
 
-  const text = typeof prompt === "string" ? prompt : "";
+  let text = typeof prompt === "string" ? prompt : "";
+  text = text.replace(/\r\n?/g, "\n");
+  if (singleLine) {
+    text = text.replace(/\n+/g, " ");
+  }
+
   if (dryRun) {
     return {
       ok: true,
@@ -36,36 +50,205 @@ async (prompt, options = {}) => {
       hasDraft: txt(textbox).length > 0,
       sendBtnReady: !!(findSendBtn() && !findSendBtn().disabled),
       responseCountBefore,
+      lastResponseTailBefore,
+      draftLength: txt(textbox).length,
     };
   }
 
+  const escapeHtml = (value) =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  const removeBlankClass = () => {
+    try {
+      if (textbox.classList && typeof textbox.classList.remove === "function") {
+        textbox.classList.remove("ql-blank");
+      } else if (typeof textbox.className === "string") {
+        textbox.className = textbox.className
+          .replace(/\bql-blank\b/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+    } catch {}
+  };
+
+  const clearEditor = () => {
+    try {
+      if (typeof textbox.focus === "function") textbox.focus();
+    } catch {}
+    try {
+      if (typeof document.execCommand === "function") {
+        document.execCommand("selectAll", false, null);
+        document.execCommand("delete", false, null);
+      }
+    } catch {}
+    try {
+      textbox.innerHTML = "";
+    } catch {
+      textbox.textContent = "";
+    }
+  };
+
+  const moveCursorToEnd = () => {
+    try {
+      if (typeof textbox.focus === "function") textbox.focus();
+      const selection =
+        typeof document.getSelection === "function"
+          ? document.getSelection()
+          : typeof window !== "undefined" && window.getSelection
+            ? window.getSelection()
+            : null;
+      if (!selection || typeof document.createRange !== "function") return;
+      const range = document.createRange();
+      if (typeof range.selectNodeContents === "function") range.selectNodeContents(textbox);
+      else if (typeof range.selectNode === "function") range.selectNode(textbox);
+      if (typeof range.collapse === "function") range.collapse(false);
+      if (typeof selection.removeAllRanges === "function") selection.removeAllRanges();
+      if (typeof selection.addRange === "function") selection.addRange(range);
+    } catch {}
+  };
+
+  const dispatchDraftEvents = (inputType, data) => {
+    try {
+      const init = { bubbles: true, inputType };
+      if (data !== undefined) init.data = data;
+      const event =
+        typeof InputEvent === "function"
+          ? new InputEvent("input", init)
+          : new Event("input", { bubbles: true });
+      textbox.dispatchEvent(event);
+    } catch {}
+    try {
+      textbox.dispatchEvent(new Event("change", { bubbles: true }));
+    } catch {}
+  };
+
+  let wroteDraft = false;
+
+  const writeParagraphs = (value, inputType, data) => {
+    const html = String(value)
+      .split("\n")
+      .map((line) => (line === "" ? "<p><br></p>" : `<p>${escapeHtml(line)}</p>`))
+      .join("");
+    textbox.innerHTML = html;
+    removeBlankClass();
+    wroteDraft = true;
+    moveCursorToEnd();
+    dispatchDraftEvents(inputType, data);
+  };
+
+  const tryPasteFallback = () => {
+    try {
+      const DT =
+        typeof DataTransfer !== "undefined"
+          ? DataTransfer
+          : typeof globalThis !== "undefined"
+            ? globalThis.DataTransfer
+            : null;
+      const CE =
+        typeof ClipboardEvent !== "undefined"
+          ? ClipboardEvent
+          : typeof globalThis !== "undefined"
+            ? globalThis.ClipboardEvent
+            : null;
+      if (typeof DT !== "function" || typeof CE !== "function") return false;
+      const dataTransfer = new DT();
+      if (!dataTransfer || typeof dataTransfer.setData !== "function") return false;
+      dataTransfer.setData("text/plain", text);
+      let pasteEvent;
+      try {
+        pasteEvent = new CE("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dataTransfer,
+        });
+      } catch {
+        pasteEvent = new CE("paste", { bubbles: true, cancelable: true });
+      }
+      if (!pasteEvent.clipboardData) {
+        try {
+          pasteEvent.clipboardData = dataTransfer;
+        } catch {}
+      }
+      if (!pasteEvent.clipboardData) {
+        try {
+          Object.defineProperty(pasteEvent, "clipboardData", {
+            value: dataTransfer,
+            configurable: true,
+          });
+        } catch {}
+      }
+      if (typeof textbox.focus === "function") textbox.focus();
+      return textbox.dispatchEvent(pasteEvent) !== false;
+    } catch {
+      return false;
+    }
+  };
+
+  const waitForSendBtn = async () => {
+    const wait = Math.max(0, Number(waitMs) || 0);
+    const deadline = Date.now() + wait;
+    let sendBtn = findSendBtn();
+    while ((!sendBtn || sendBtn.disabled) && Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      await sleep(Math.max(1, Math.min(80, remaining)));
+      sendBtn = findSendBtn();
+    }
+    return sendBtn;
+  };
+
+  let isMultiline = false;
   if (text.length > 0) {
-    textbox.focus();
-    if (clearExisting) {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
+    isMultiline = text.includes("\n");
+    if (isMultiline) {
+      clearEditor();
+      writeParagraphs(text, "insertFromPaste");
+    } else {
+      textbox.focus();
+      if (clearExisting) {
+        try {
+          if (typeof document.execCommand === "function") {
+            document.execCommand("selectAll", false, null);
+            document.execCommand("delete", false, null);
+          }
+        } catch {}
+      }
+      let inserted = false;
+      try {
+        if (typeof document.execCommand === "function") {
+          inserted = document.execCommand("insertText", false, text);
+        }
+      } catch {
+        inserted = false;
+      }
+      if (!inserted) {
+        writeParagraphs(text, "insertText", text);
+      } else {
+        wroteDraft = true;
+        dispatchDraftEvents("insertText", text);
+      }
     }
-    const inserted = document.execCommand("insertText", false, text);
-    if (!inserted) {
-      textbox.textContent = text;
-    }
-    textbox.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
-    textbox.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   // Wait for Angular to swap the microphone button for the enabled Send button.
-  const deadline = Date.now() + waitMs;
-  let sendBtn = findSendBtn();
-  while ((!sendBtn || sendBtn.disabled) && Date.now() < deadline) {
-    await sleep(80);
-    sendBtn = findSendBtn();
+  let sendBtn = await waitForSendBtn();
+  if ((!sendBtn || sendBtn.disabled) && isMultiline) {
+    clearEditor();
+    moveCursorToEnd();
+    if (tryPasteFallback()) {
+      removeBlankClass();
+      sendBtn = await waitForSendBtn();
+    }
   }
 
+  const draftLength = wroteDraft ? txt(textbox).length || text.length : txt(textbox).length;
   if (!sendBtn || sendBtn.disabled) {
     return {
       ok: false,
       reason: "send_button_not_ready",
-      draftLength: txt(textbox).length,
+      draftLength,
       responseCountBefore,
     };
   }
@@ -76,7 +259,10 @@ async (prompt, options = {}) => {
   return {
     ok: true,
     sent: true,
-    sentLength: text.length || txt(textbox).length,
+    sentLength: text.length || draftLength,
     responseCountBefore,
+    lastResponseTailBefore,
+    draftLength,
+    url: String(location.href || ""),
   };
 }

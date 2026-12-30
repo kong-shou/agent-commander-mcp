@@ -1,0 +1,4 @@
+# dsh-commander-bridge：本机控制桥（仅供 agent-commander 调用）
+- insert:
+    - id: commander-bridge
+      name: 'dsh-commander-bridge'

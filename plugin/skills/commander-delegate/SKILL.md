@@ -1,0 +1,52 @@
+---
+name: commander-delegate
+description: >-
+  把任务按专长分给外部 AI 助手（豆包画图/代码分析、DeepSeek 后端+全量测试、
+  Gemini 前端设计与代码审核、Codex 兜底），并用完工通知收结果。用户提到
+  "分给别的助手 / 多助手并行 / 让豆包画图 / 让 dsh 写后端 / 让 Gemini 做前端或审核"
+  时使用。
+---
+
+# 多助手派活流程
+
+## 专长派活硬门禁 / 防串岗铁律（最高优先级）
+
+1. **严格按专长硬派，严禁串岗**：
+   - **前端 / UI / HTML / CSS / 组件 / 排版 / 布局 / 对齐 / 滚动条 / 配色 / 双主题 / 视觉修复** → **必须派 `gemini-web`**。**严禁派给 `deepseek`，严禁总指挥自己包办！**仅当 `gemini-web` 明确离线 / 报错 / 被 `paused_by_policy` 禁用或用户点名时，才允许降级。
+   - **后端 / API / CLI / 脚本 / 数据层 / 构建报错修复 / 全量单元测试** → **必须派 `deepseek`**。
+   - **画图 / 配图 / 图像处理 / 视觉素材 / 读代码出分析清单** → **必须派 `doubao`**。
+   - **查仓库结构 / 定位接口 / 读 >100 行大文件或外部源码** → **必须先调 `api_agent(role="scout")`**；禁止总指挥连续 `read_file` / 命令行 `grep` 硬啃。
+   - **Diff 红队缺陷审校 / 完工精简核验** → **优先调 `api_agent(role="reviewer")` / `api_agent(role="judge")`**。
+
+## 派活前强制 3 问自检（每次派活前逐条确认）
+
+- ① 这件事属于 `gemini-web`（前端视觉）/ `deepseek`（后端测试）/ `doubao`（画图分析）/ `api_agent`（侦察审校）哪一类？
+- ② 我是不是打算自己翻大源码，或顺手把前端 UI 误塞给了 `deepseek`？**如果是 → 立即改派正确专员！**
+- ③ 并行派活时是否划清了文件边界（**严禁两个助手同时改同一文件/同一 UI 目录**）？
+
+## 总指挥防越位 / 省 Token 铁律（最高优先级）
+
+1. **禁亲啃大源码**：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，**不要自己反复 `read_file` / 命令行 grep**——先调用 `api_agent(role="scout", ...)`（走便宜极速 `opencode-go/deepseek-v4.1-flash` 拿 ≤350 字精准坐标卡）或派 `doubao` 分析代码，总指挥只看精简卡片拍板。
+2. **禁亲包大施工与大验收**：后端与测试派 `deepseek`，前端与页面派 `gemini-web`，画图与代码分析派 `doubao`，代码审校派 `api_agent(role="reviewer")`，完工核验派 `api_agent(role="judge")`；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。
+3. **默认精简省 Token**：MCP 查询默认精简（无必要不传 `verbose:true`）；`worker_send` 返回 `wake.armed=true` 立即停手等自动唤醒，禁止原地轮询。
+
+1. 调 `worker_list`：确认各助手是否可用及当前是否在忙。
+2. 拆分任务并按专长派活：
+   - 画图 / 配图 / 分析代码 → `doubao`
+   - 后端代码 + 全量测试 → `deepseek`
+   - 前端设计 / 页面实现 / 代码审核 → `gemini-web`
+   - 通用编码 / 重构 / 都匹配不上时 → `codex`
+   - 查仓库结构 / 接口定义 / 大源码定位 → `api_agent(role="scout", cwd, pattern|files, query)`，只读它返回的 ≤350 字坐标卡
+   - 独立代码审校 → `api_agent(role="reviewer", cwd, files|git diff)`；完工核验 → `api_agent(role="judge", cwd, goal, workerOutput, testOutput)`；极速问答 → `api_agent(role="ask", prompt)`；API 状态/连通性 → `api_agent(role="status"|"test")`
+   - 给 `deepseek` 派活时可按需带 `provider`+`model`、`workspacePath`（自动建工作区）、`sessionId`（续聊同一 DSH 会话）、`mode:"steer"`；它会在 DSH 桌面端建一个用户看得见的会话。DSH 的模型/工作区/斜杠命令/子代理开关用 `dsh_control`。
+   - DeepSeek 新建会话默认 `permission:"danger-full-access"`（完全权限）；需要更保守可传 `permission:"read-only"` 或 `"workspace-write"`，`"default"` 保留 DSH 默认；续聊 `sessionId` 时只有显式传 `permission` 才切换。查询/切换用 `dsh_control` 的 `permission_get` / `permission_set`（旧版桥自动走 `/permission` 斜杠命令）。
+   - 两个助手都可用统一 `workspace` 一步直达：直接写工作区名（忽略大小写）、ID 或本地目录路径（不存在会自动创建）。deepseek 的 `model` 可写 `"provider/model"` 简写。
+   - 给 `doubao` 派活默认新开工作任务（`newChat=true`, `chatMode="task"`），不会污染用户当前聊天；需要普通对话用 `chatMode:"chat"`，续聊用 `sessionId`，进项目工作区用 `workspaceId`/`workspace`。豆包工作区/会话管理用 `doubao_control`（`workspaces`/`create_workspace`/`open_workspace`/`new_chat`/`conversations`/`open_conversation`/`inspect`）。查询类输出默认精简，需要完整细节传 `verbose:true`。
+   - 给 `gemini-web` 派活时，prompt 尽量用单行或分号串联，避免裸换行（发送脚本已用多段落注入防回车截断，单行最稳）。
+3. 每个子任务用 `worker_send(worker, prompt)` 发出，把要求写清楚：目标、涉及文件/目录、验收标准。
+4. 看返回的 `wake.armed`：
+   - `true`：不用设闹钟、不用轮询；结束本回合或继续做别的，等「子助手完工通知」出现在上下文里。
+   - `false`：用 `worker_wait(worker, jobId)`（单次最多 150 秒）或 `worker_status` 等到结束。
+5. 收到通知后：读预览，需要更多细节再 `worker_status(worker, jobId)`；必要时再派活返工；最后由总指挥验收整合、回复用户。
+
+> 统一配置在 `~/.gemini/antigravity-commander/config.json`（或 `AGENT_COMMANDER_CONFIG`），可在 Antigravity 插件设置页「Commander 设置」修改配置、测试 API 连通性并热生效；API Key 永不回显/落日志。

@@ -3,6 +3,15 @@ async (prompt, options = {}) => {
   const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
   const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const href = () => String(location.href || "");
+  const parseSessionId = (u) => {
+    const m = String(u || "").match(/\/chat\/(\d+)(?:[/?#]|$)/);
+    return m ? m[1] : null;
+  };
+  const parseWorkspaceId = (u) => {
+    const m = String(u || "").match(/\/chat\/workspace\/(\d+)(?:[/?#]|$)/);
+    return m ? m[1] : null;
+  };
 
   const buttons = () => Array.from(document.querySelectorAll("button"));
   const isRunning = () =>
@@ -23,15 +32,47 @@ async (prompt, options = {}) => {
   }
 
   const editor = document.querySelector(
-    '.ProseMirror[contenteditable="true"], [data-testid="chat_input_input"], textarea'
+    '.ProseMirror[contenteditable="true"], .ProseMirror, [data-testid="chat_input_input"], textarea'
   );
   if (!editor) {
     return { ok: false, reason: "textbox_not_found" };
   }
 
-  const responseCountBefore = document.querySelectorAll(
-    '[data-testid="receive_message"], [class*="message-content"]'
-  ).length;
+  // Record the pre-send baseline on the page we are actually sending into
+  // (same selectors/fallback as check_doubao_status.js so wake detection lines up).
+  const getMessages = () => {
+    let messages = Array.from(document.querySelectorAll('[data-testid="receive_message"]'));
+    if (messages.length === 0) {
+      messages = Array.from(document.querySelectorAll('[class*="message-content"], [class*="markdown"]'));
+    }
+    return messages;
+  };
+  const messagesBefore = getMessages();
+  let lastNonEmpty = "";
+  for (let i = messagesBefore.length - 1; i >= 0; i--) {
+    const t = txt(messagesBefore[i]);
+    if (t) {
+      lastNonEmpty = t;
+      break;
+    }
+  }
+  const responseCountBefore = messagesBefore.length;
+  const lastResponseTailBefore = lastNonEmpty.slice(-4000);
+  const urlBefore = href();
+  const sessionIdBefore = parseSessionId(urlBefore);
+  const workspaceIdBefore = parseWorkspaceId(urlBefore);
+
+  const meta = {
+    responseCountBefore,
+    lastResponseTailBefore,
+    sessionId: sessionIdBefore,
+    workspaceId: options.workspaceId || workspaceIdBefore || null,
+    workspaceTitle: options.workspaceTitle || null,
+    workspaceCreated: options.workspaceCreated === true,
+    switchedConversation: options.switchedConversation === true,
+    newChat: options.newChat === true,
+    chatMode: options.chatMode || null,
+  };
 
   if (dryRun) {
     const draft = editor.value !== undefined ? String(editor.value).trim() : txt(editor);
@@ -41,7 +82,7 @@ async (prompt, options = {}) => {
       textboxReady: true,
       hasDraft: draft.length > 0,
       sendBtnReady: !!(findSendBtn() && !findSendBtn().disabled),
-      responseCountBefore,
+      ...meta,
     };
   }
 
@@ -78,11 +119,44 @@ async (prompt, options = {}) => {
     editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
   }
 
-  await sleep(150);
+  // When sending from the blank new-chat page (/chat or /chat/) or from a
+  // project workspace homepage (/chat/workspace/<id>), Doubao redirects to
+  // /chat/<newSessionId> once the server assigns the new conversation id.
+  let startedFromNewChatOrWorkspace = false;
+  try {
+    const beforePath = new URL(urlBefore).pathname;
+    startedFromNewChatOrWorkspace =
+      /^\/chat\/?$/.test(beforePath) || /^\/chat\/workspace\/\d+(?:\/|$)/.test(beforePath);
+  } catch {
+    startedFromNewChatOrWorkspace = false;
+  }
+
+  let sessionId = sessionIdBefore;
+  if (startedFromNewChatOrWorkspace) {
+    const sessionDeadline = Date.now() + 2000;
+    while (Date.now() < sessionDeadline) {
+      const cur = parseSessionId(href());
+      if (cur) {
+        sessionId = cur;
+        break;
+      }
+      await sleep(100);
+    }
+  }
+  await sleep(60);
+  const urlAfter = href();
+  sessionId = parseSessionId(urlAfter) || sessionId;
+  const workspaceId = options.workspaceId || parseWorkspaceId(urlAfter) || workspaceIdBefore || null;
+
   return {
     ok: true,
     sent: true,
     sentLength: text.length,
-    responseCountBefore,
+    ...meta,
+    sessionId: sessionId || null,
+    workspaceId: workspaceId || null,
+    url: urlAfter,
+    urlBefore,
+    sessionChanged: Boolean(sessionId && sessionId !== sessionIdBefore),
   };
 }

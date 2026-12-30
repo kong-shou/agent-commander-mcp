@@ -1,0 +1,2522 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Agent Commander 设置</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #111622;
+    --bg-card: #141a27;
+    --bg-input: #0d121c;
+    --bg-sub: #182030;
+    --bg-hover: #1c2538;
+    --border: rgba(148, 163, 184, 0.15);
+    --border-strong: rgba(56, 189, 248, 0.45);
+    --text: #eef2f8;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --danger: #fb7185;
+    --danger-soft: rgba(251, 113, 133, 0.14);
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    --radius: 12px;
+    --radius-sm: 8px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  }
+
+  [data-theme="light"] {
+    --bg: #f3f6fb;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-input: #f8fafc;
+    --bg-sub: #f1f5f9;
+    --bg-hover: #e8eef7;
+    --border: rgba(15, 23, 42, 0.10);
+    --border-strong: rgba(2, 132, 199, 0.45);
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #64748b;
+    --accent: #0284c7;
+    --accent-2: #4f46e5;
+    --accent-soft: rgba(2, 132, 199, 0.10);
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.10);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.11);
+    --danger: #e11d48;
+    --danger-soft: rgba(225, 29, 72, 0.10);
+    --shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { font-size: 14px; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.28s var(--ease), color 0.28s var(--ease);
+    padding-bottom: 84px;
+  }
+
+  /* Sticky Top Header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 10px 14px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .topbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    box-shadow: 0 2px 10px var(--accent-soft);
+  }
+  .brand-text {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .brand-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* Status Lights Strip */
+  .status-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .status-pill {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    min-width: 0;
+    transition: border-color 0.2s var(--ease);
+  }
+  .status-pill:hover { border-color: var(--border-strong); }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot.off { background: var(--text-dim); opacity: 0.6; }
+  .status-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.25;
+  }
+  .status-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .status-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Container */
+  .container {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 14px 14px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .notice-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+    background: var(--warn-soft);
+    color: var(--text);
+    font-size: 12px;
+  }
+  .notice-banner.show { display: flex; }
+
+  .meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    padding: 0 2px;
+  }
+  .config-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    word-break: break-all;
+  }
+
+  /* Card */
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: color-mix(in srgb, var(--bg-elev) 75%, transparent);
+  }
+  .card-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .card-num {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 1px 6px;
+    border-radius: 5px;
+  }
+  .card-desc {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .card-body {
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-sub);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .badge.accent { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 38%, transparent); }
+  .badge.danger { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, transparent); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-sub);
+    color: var(--text);
+    cursor: pointer;
+    white-space: nowrap;
+    user-select: none;
+    transition: all 0.18s var(--ease);
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    border-color: transparent;
+    color: #fff;
+  }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn.danger {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  }
+  .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 22%, transparent); }
+  .btn.ghost { background: transparent; }
+  .btn.icon-only { padding: 6px 8px; }
+  .btn.sm { font-size: 11.5px; padding: 4px 9px; }
+
+  /* Preset & Chip Rows */
+  .preset-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .preset-btn {
+    flex: 1 1 160px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+    transition: all 0.2s var(--ease);
+    min-width: 0;
+  }
+  .preset-btn:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .preset-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .preset-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .preset-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all 0.16s var(--ease);
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .chip.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Form Grid & Inputs */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 11px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+  .field-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .field-hint {
+    font-size: 11px;
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+  input[type="text"],
+  input[type="password"],
+  input[type="number"],
+  select,
+  textarea {
+    width: 100%;
+    min-width: 0;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    outline: none;
+    transition: border-color 0.18s var(--ease), box-shadow 0.18s var(--ease);
+  }
+  textarea {
+    min-height: 76px;
+    resize: vertical;
+    line-height: 1.5;
+    padding: 8px 10px;
+  }
+  input.mono, textarea.mono { font-family: var(--font-mono); font-size: 12px; }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .input-group {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+  }
+  .input-group input { flex: 1 1 auto; }
+
+  /* Key badges row */
+  .key-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+  }
+
+  /* Switch */
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+  }
+  .switch-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .switch-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .switch-sub { font-size: 11px; color: var(--text-dim); }
+
+  .switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .switch input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .switch-track {
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: var(--bg-sub);
+    border: 1px solid var(--border);
+    position: relative;
+    transition: all 0.22s var(--ease);
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: transform 0.22s var(--ease), background 0.22s var(--ease);
+  }
+  .switch input:checked + .switch-track {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .switch input:checked + .switch-track::after {
+    transform: translateX(16px);
+    background: var(--accent);
+  }
+  .switch input:focus-visible + .switch-track {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  /* Sub-sections inside cards */
+  .sub-panel {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bg-input) 72%, var(--bg-card));
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: opacity 0.2s var(--ease);
+  }
+  .sub-panel.dimmed { opacity: 0.62; }
+  .sub-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sub-panel-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .sub-panel-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  /* Segmented Control */
+  .seg-group {
+    display: inline-flex;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+    width: 100%;
+  }
+  .seg-btn {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.18s var(--ease);
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* Test API Result Box */
+  .test-box {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    font-size: 12px;
+  }
+  .test-box.show { display: flex; }
+  .test-box.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: var(--ok-soft); }
+  .test-box.err { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-soft); }
+  .test-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-weight: 700;
+  }
+  .test-preview {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+
+  /* Section Divider inside Card */
+  .section-label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .section-label::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+
+  /* Sticky Bottom Save Bar */
+  .savebar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    background: color-mix(in srgb, var(--bg-elev) 90%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--border);
+  }
+  .savebar-inner {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .dirty-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    min-width: 0;
+  }
+  .dirty-status span.txt {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dirty-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .dirty-status.dirty { color: var(--warn); }
+  .dirty-status.dirty .dirty-dot {
+    background: var(--warn);
+    box-shadow: 0 0 8px var(--warn);
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+  .savebar-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 66px;
+    transform: translate(-50%, 10px);
+    z-index: 80;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    pointer-events: none;
+    max-width: calc(100vw - 28px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.24s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast.ok { border-color: var(--ok); }
+  .toast.err { border-color: var(--danger); }
+
+  .spin { animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Collapsible System Prompt */
+  .prompt-details {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    overflow: hidden;
+    transition: border-color 0.18s var(--ease);
+  }
+  .prompt-details[open] {
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  }
+  .prompt-summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    transition: background 0.16s var(--ease), color 0.16s var(--ease);
+  }
+  .prompt-summary::-webkit-details-marker { display: none; }
+  .prompt-summary:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .prompt-summary-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .prompt-chevron {
+    display: inline-flex;
+    flex-shrink: 0;
+    color: var(--text-dim);
+    transition: transform 0.2s var(--ease), color 0.2s var(--ease);
+  }
+  .prompt-details[open] .prompt-chevron {
+    transform: rotate(90deg);
+    color: var(--accent);
+  }
+  .prompt-summary-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .prompt-details-body {
+    padding: 0 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  /* Policy Worker Tabs & Panels */
+  .policy-order-hint {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    background: var(--bg-input);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 9px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  .policy-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+  }
+  .policy-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    min-width: 0;
+    transition: all 0.18s var(--ease);
+  }
+  .policy-tab:hover {
+    color: var(--text);
+    background: var(--bg-hover);
+  }
+  .policy-tab.active {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--accent);
+  }
+  .policy-tab-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .policy-tab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+    transition: background 0.18s var(--ease), opacity 0.18s var(--ease);
+  }
+  .policy-tab.is-disabled .policy-tab-dot {
+    background: var(--text-dim);
+    opacity: 0.45;
+  }
+  .policy-panel {
+    display: none;
+  }
+  .policy-panel.active {
+    display: flex;
+  }
+  .policy-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: opacity 0.2s var(--ease);
+  }
+  .policy-fields.dimmed {
+    opacity: 0.55;
+  }
+  .policy-panel-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  /* Responsive: Antigravity Sidebar 360px - 560px */
+  @media (max-width: 640px) {
+    .status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    .topbar-inner { padding: 9px 10px 10px; }
+    .container { padding: 11px 10px 20px; gap: 11px; }
+    .card-head { padding: 10px 12px; }
+    .card-body { padding: 12px; gap: 11px; }
+    .savebar-inner { padding: 9px 10px; }
+  }
+  @media (max-width: 520px) {
+    .policy-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .prompt-summary-text { white-space: normal; }
+  }
+
+  /* Desktop Wide Layout */
+  @media (min-width: 900px) {
+    .topbar-inner { padding: 12px 24px; }
+    .container { padding: 18px 24px 32px; gap: 16px; }
+    .savebar-inner { padding: 11px 24px; }
+    .card-head { padding: 14px 18px; }
+    .card-body { padding: 18px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="topbar-row">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">Agent Commander 设置</span>
+          <span class="badge accent" id="versionBadge">v1.6.1</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn sm icon-only" id="themeBtn" title="切换深浅主题" aria-label="切换深浅主题">☀</button>
+        <button type="button" class="btn sm" id="refreshBtn" title="刷新实时状态与配置">
+          <svg id="refreshIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="status-strip" aria-label="实时通道状态">
+      <div class="status-pill" id="stApi" title="轻量 API 引擎状态">
+        <span class="dot off" id="dotApi"></span>
+        <div class="status-info">
+          <span class="status-name">API 引擎</span>
+          <span class="status-sub" id="subApi">检测中...</span>
+        </div>
+      </div>
+      <div class="status-pill" id="stBridge" title="DeepSeek Harness 桌面桥状态">
+        <span class="dot off" id="dotBridge"></span>
+        <div class="status-info">
+          <span class="status-name">DSH 桥</span>
+          <span class="status-sub" id="subBridge">检测中...</span>
+        </div>
+      </div>
+      <div class="status-pill" id="stDoubao" title="豆包桌面端 CDP 状态">
+        <span class="dot off" id="dotDoubao"></span>
+        <div class="status-info">
+          <span class="status-name">豆包</span>
+          <span class="status-sub" id="subDoubao">检测中...</span>
+        </div>
+      </div>
+      <div class="status-pill" id="stGemini" title="Gemini 网页端 CDP 状态">
+        <span class="dot off" id="dotGemini"></span>
+        <div class="status-info">
+          <span class="status-name">Gemini</span>
+          <span class="status-sub" id="subGemini">检测中...</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <div class="notice-banner" id="connBanner">
+    <span id="connBannerText">无法连接设置后端，当前为离线只读预览。</span>
+    <button type="button" class="btn sm" id="retryLoadBtn">重试连接</button>
+  </div>
+
+  <div class="meta-bar">
+    <span>配置文件：<span class="config-path" id="configPathText">加载中...</span></span>
+    <span id="lastSyncText"></span>
+  </div>
+
+  <!-- CARD 1: API ENGINE & OPENCODE-GO -->
+  <section class="card" aria-labelledby="card1Title">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <h2 class="card-title" id="card1Title"><span class="card-num">01</span>API 引擎与 opencode-go 配置</h2>
+        <p class="card-desc">配置 OpenAI 兼容网关与密钥，为微代理提供低延迟、低成本推理能力</p>
+      </div>
+      <label class="switch" title="启用或关闭 API 引擎">
+        <input type="checkbox" id="apiEnabled" />
+        <span class="switch-track"></span>
+      </label>
+    </div>
+    <div class="card-body" id="apiCardBody">
+      <div class="field">
+        <span class="field-label"><span>网关快速预设</span><span class="badge" id="apiProviderBadge">opencode-go</span></span>
+        <div class="preset-bar">
+          <button type="button" class="preset-btn" id="presetOpencodeBtn">
+            <span class="preset-title">opencode-go 一键预设 <span class="badge accent">推荐</span></span>
+            <span class="preset-sub" id="presetOpencodeSub"></span>
+          </button>
+          <button type="button" class="preset-btn" id="presetCustomBtn">
+            <span class="preset-title">自定义 OpenAI 兼容网关</span>
+            <span class="preset-sub">任意 /v1/chat/completions 兼容端点</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="apiProvider">Provider 标识</label>
+          <input type="text" id="apiProvider" class="mono" placeholder="opencode-go" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="apiTimeoutMs">请求超时（ms）</label>
+          <input type="number" id="apiTimeoutMs" class="mono" min="1000" max="300000" step="1000" placeholder="30000" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="apiBaseUrl">网关地址（Base URL）</label>
+        <input type="text" id="apiBaseUrl" class="mono" autocomplete="off" spellcheck="false" />
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="apiDefaultModel"><span>默认模型（Default Model）</span><span class="field-hint">点击下方芯片快速填充</span></label>
+        <input type="text" id="apiDefaultModel" class="mono" placeholder="deepseek-v4.1-flash" list="modelSuggestions" />
+        <div class="chip-row" id="modelChips"></div>
+      </div>
+
+      <div class="section-label">身份认证与密钥</div>
+
+      <div class="field">
+        <div class="field-label">
+          <label for="apiKeyInput">API Key</label>
+          <span class="field-hint">留空保存将保留原密钥</span>
+        </div>
+        <div class="key-meta" id="keyMetaRow"></div>
+        <div class="input-group">
+          <input type="password" id="apiKeyInput" class="mono" autocomplete="new-password" placeholder="留空保留已存密钥，输入新值将覆盖" />
+          <button type="button" class="btn icon-only" id="toggleKeyVisBtn" title="显示或隐藏输入内容" aria-label="显示或隐藏 API Key">👁</button>
+          <button type="button" class="btn danger" id="clearKeyBtn" title="保存时清除已存储的本地密钥">清除</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="apiKeyEnv">
+            <span>环境变量回退名</span>
+            <span class="badge" id="envKeyBadge">检测中</span>
+          </label>
+          <input type="text" id="apiKeyEnv" class="mono" placeholder="OPENCODE_API_KEY" />
+        </div>
+        <div class="field" style="justify-content:flex-end">
+          <span class="field-label"><span>连通性验证</span><span class="field-hint">支持未保存的新参数直测</span></span>
+          <button type="button" class="btn primary" id="testApiBtn" style="height:33px">测试连通性</button>
+        </div>
+      </div>
+
+      <div class="test-box" id="testResultBox" role="status" aria-live="polite">
+        <div class="test-head">
+          <span id="testResultTitle">测试完成</span>
+          <span class="badge" id="testLatencyBadge">0 ms</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted)" id="testMetaLine"></div>
+        <div class="test-preview" id="testReplyPreview"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CARD 2: MICRO-AGENTS -->
+  <section class="card" aria-labelledby="card2Title">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <h2 class="card-title" id="card2Title"><span class="card-num">02</span>省 Token 微代理开关</h2>
+        <p class="card-desc">由轻量模型承担只读侦察、完工门禁与 Diff 红队审校，降低主指挥官上下文消耗</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <!-- Scout -->
+      <div class="sub-panel" id="panelScout">
+        <div class="sub-panel-head">
+          <div>
+            <div class="sub-panel-title">Scout 情报员 <span class="badge accent">scout</span></div>
+            <div class="sub-panel-sub">快速定位目录、检索上下文并输出精简摘要</div>
+          </div>
+          <label class="switch" title="启用 Scout 情报员">
+            <input type="checkbox" id="scoutEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="scoutModel">专用模型（留空继承默认）</label>
+            <input type="text" id="scoutModel" class="mono" placeholder="继承 Default Model" list="modelSuggestions" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="scoutMaxChars">最大输出字数（maxOutputChars）</label>
+            <input type="number" id="scoutMaxChars" class="mono" min="200" max="20000" step="100" />
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="scoutReasoningEffort">
+            <span>推理强度（reasoningEffort）</span>
+            <span class="field-hint">支持推理强度的兼容网关生效</span>
+          </label>
+          <select id="scoutReasoningEffort">
+            <option value="">默认（不指定）</option>
+            <option value="low">low（低 · 快速省流）</option>
+            <option value="medium">medium（中 · 均衡）</option>
+            <option value="high">high（高 · 深度推理）</option>
+          </select>
+        </div>
+        <details class="prompt-details" id="scoutPromptDetails">
+          <summary class="prompt-summary">
+            <span class="prompt-summary-left">
+              <span class="prompt-chevron" aria-hidden="true">▸</span>
+              <span class="prompt-summary-text">自定义系统提示词 systemPrompt（留空使用内置默认）</span>
+            </span>
+            <span class="badge" id="scoutPromptBadge">内置默认</span>
+          </summary>
+          <div class="prompt-details-body">
+            <textarea id="scoutSystemPrompt" class="mono" rows="3" maxlength="4000" placeholder="留空使用内置默认 Scout 侦察提示词，填写后将覆盖默认系统提示词（最多 4000 字）"></textarea>
+          </div>
+        </details>
+      </div>
+
+      <!-- Judge -->
+      <div class="sub-panel" id="panelJudge">
+        <div class="sub-panel-head">
+          <div>
+            <div class="sub-panel-title">Judge 自动裁判 <span class="badge accent">judge</span></div>
+            <div class="sub-panel-sub">校验子助手交付质量，未达标时自动打回重试</div>
+          </div>
+          <label class="switch" title="启用 Judge 自动裁判">
+            <input type="checkbox" id="judgeEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">自动门禁（autoGate）</span>
+            <span class="switch-sub">子助手完工后自动执行验收判定，失败时按上限自动重派</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="judgeAutoGate" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="judgeModel">专用模型（留空继承默认）</label>
+            <input type="text" id="judgeModel" class="mono" placeholder="继承 Default Model" list="modelSuggestions" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="judgeMaxRetries">最大自动重试次数（maxAutoRetries）</label>
+            <input type="number" id="judgeMaxRetries" class="mono" min="0" max="10" step="1" />
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="judgeReasoningEffort">
+            <span>推理强度（reasoningEffort）</span>
+            <span class="field-hint">支持推理强度的兼容网关生效</span>
+          </label>
+          <select id="judgeReasoningEffort">
+            <option value="">默认（不指定）</option>
+            <option value="low">low（低 · 快速省流）</option>
+            <option value="medium">medium（中 · 均衡）</option>
+            <option value="high">high（高 · 深度推理）</option>
+          </select>
+        </div>
+        <details class="prompt-details" id="judgePromptDetails">
+          <summary class="prompt-summary">
+            <span class="prompt-summary-left">
+              <span class="prompt-chevron" aria-hidden="true">▸</span>
+              <span class="prompt-summary-text">自定义系统提示词 systemPrompt（留空使用内置默认）</span>
+            </span>
+            <span class="badge" id="judgePromptBadge">内置默认</span>
+          </summary>
+          <div class="prompt-details-body">
+            <textarea id="judgeSystemPrompt" class="mono" rows="3" maxlength="4000" placeholder="留空使用内置默认 Judge 验收提示词，填写后将覆盖默认系统提示词（最多 4000 字）"></textarea>
+          </div>
+        </details>
+      </div>
+
+      <!-- Reviewer -->
+      <div class="sub-panel" id="panelReviewer">
+        <div class="sub-panel-head">
+          <div>
+            <div class="sub-panel-title">Reviewer 独立红队审校 <span class="badge accent">reviewer</span></div>
+            <div class="sub-panel-sub">以独立视角审查代码 Diff，聚焦回归风险与边界缺陷</div>
+          </div>
+          <label class="switch" title="启用 Reviewer 红队审校">
+            <input type="checkbox" id="reviewerEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="reviewerModel">专用模型（留空继承默认）</label>
+            <input type="text" id="reviewerModel" class="mono" placeholder="继承 Default Model" list="modelSuggestions" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="reviewerMaxDiffChars">最大 Diff 字数（maxDiffChars）</label>
+            <input type="number" id="reviewerMaxDiffChars" class="mono" min="1000" max="100000" step="500" />
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="reviewerReasoningEffort">
+            <span>推理强度（reasoningEffort）</span>
+            <span class="field-hint">支持推理强度的兼容网关生效</span>
+          </label>
+          <select id="reviewerReasoningEffort">
+            <option value="">默认（不指定）</option>
+            <option value="low">low（低 · 快速省流）</option>
+            <option value="medium">medium（中 · 均衡）</option>
+            <option value="high">high（高 · 深度推理）</option>
+          </select>
+        </div>
+        <details class="prompt-details" id="reviewerPromptDetails">
+          <summary class="prompt-summary">
+            <span class="prompt-summary-left">
+              <span class="prompt-chevron" aria-hidden="true">▸</span>
+              <span class="prompt-summary-text">自定义系统提示词 systemPrompt（留空使用内置默认）</span>
+            </span>
+            <span class="badge" id="reviewerPromptBadge">内置默认</span>
+          </summary>
+          <div class="prompt-details-body">
+            <textarea id="reviewerSystemPrompt" class="mono" rows="3" maxlength="4000" placeholder="留空使用内置默认 Reviewer 审校提示词，填写后将覆盖默认系统提示词（最多 4000 字）"></textarea>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- CARD 3: WORKERS DEFAULT BEHAVIOR -->
+  <section class="card" aria-labelledby="card3Title">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <h2 class="card-title" id="card3Title"><span class="card-num">03</span>子助手默认行为</h2>
+        <p class="card-desc">分别设定 DeepSeek Harness、豆包桌面端与 Gemini 网页端的缺省派活策略</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <!-- DeepSeek -->
+      <div class="sub-panel">
+        <div class="sub-panel-head">
+          <div class="sub-panel-title">DeepSeek Harness (dsh)</div>
+          <span class="badge">后端 + 全量测试</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="dshPermission">新会话默认权限</label>
+            <select id="dshPermission">
+              <option value="danger-full-access">danger-full-access（完全权限）</option>
+              <option value="workspace-write">workspace-write（工作区可写）</option>
+              <option value="read-only">read-only（只读安全）</option>
+              <option value="default">default（保留 DSH 默认）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="dshDefaultCwd">默认工作目录（defaultCwd）</label>
+            <input type="text" id="dshDefaultCwd" class="mono" placeholder="例如 D:\dsh-work\project" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Doubao -->
+      <div class="sub-panel">
+        <div class="sub-panel-head">
+          <div class="sub-panel-title">豆包桌面端 (Doubao)</div>
+          <span class="badge">画图 + 代码分析</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <span class="field-label">默认会话模式（defaultChatMode）</span>
+            <div class="seg-group" id="doubaoModeSeg" role="radiogroup" aria-label="豆包默认会话模式">
+              <button type="button" class="seg-btn" data-mode="task">task（工作任务）</button>
+              <button type="button" class="seg-btn" data-mode="chat">chat（普通对话）</button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="doubaoCdpPort">CDP 调试端口（cdpPort）</label>
+            <input type="number" id="doubaoCdpPort" class="mono" min="1024" max="65535" step="1" placeholder="9223" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">默认新开独立会话</span>
+              <span class="switch-sub">避免污染用户当前打开的聊天窗</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="doubaoNewChat" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">自动拉起豆包客户端</span>
+              <span class="switch-sub">未检测到 CDP 端口时自动带参启动</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="doubaoAutoLaunch" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Gemini Web -->
+      <div class="sub-panel">
+        <div class="sub-panel-head">
+          <div class="sub-panel-title">Gemini 网页端 (gemini-web)</div>
+          <span class="badge">前端设计 + 代码审核</span>
+        </div>
+        <div class="grid-2">
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">过滤权限弹窗早醒</span>
+              <span class="switch-sub">避免工具审批确认态被误判为任务完工</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="geminiFilterPermWake" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">单行提示约束</span>
+              <span class="switch-sub">规范输入换行，防止编辑框提前误发送</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="geminiSingleLineHint" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">工具调用上限自动续跑</span>
+              <span class="switch-sub">开启后请避免与 gemini-quota-hud 同时自动续发</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="geminiAutoContinue" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="field">
+            <label class="field-label" for="geminiMaxContinues">最大自动续跑次数</label>
+            <input type="number" id="geminiMaxContinues" class="mono" min="1" max="10" step="1" placeholder="3" />
+            <span class="field-hint">达到上限后停止续跑并唤醒总指挥</span>
+          </div>
+        </div>
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">续跑前对照原目标防扩项裁判</span>
+            <span class="switch-sub">先用 judge 核对原始 goal，确认未完成且非卡死才续跑；关闭则直接续跑</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="geminiJudgeBeforeContinue" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CARD 4: OUTPUT COMPACTION & WAKE -->
+  <section class="card" aria-labelledby="card4Title">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <h2 class="card-title" id="card4Title"><span class="card-num">04</span>输出瘦身与唤醒策略</h2>
+        <p class="card-desc">控制 MCP 返回体体积与 Antigravity 双通道完工自动唤醒时序</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="section-label">输出瘦身（Output Compaction）</div>
+      <div class="switch-row">
+        <div class="switch-text">
+          <span class="switch-title">默认启用单行紧凑 JSON 输出（compactDefault）</span>
+          <span class="switch-sub">自动裁剪空值与冗长诊断字段，仅在传入 verbose:true 时展开全量</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="outCompactDefault" />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="outTailLimit">默认截断字数（tailLimit）</label>
+          <input type="number" id="outTailLimit" class="mono" min="200" max="20000" step="100" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="outVerboseTailLimit">Verbose 截断字数（verboseTailLimit）</label>
+          <input type="number" id="outVerboseTailLimit" class="mono" min="500" max="50000" step="200" />
+        </div>
+      </div>
+
+      <div class="section-label">完工唤醒（Auto-Wake）</div>
+      <div class="switch-row">
+        <div class="switch-text">
+          <span class="switch-title">启用子助手完工自动唤醒（wake.enabled）</span>
+          <span class="switch-sub">通过 Plugin Hook 与闲置唤醒泵精确一次送达完工通知</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="wakeEnabled" />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+      <div class="grid-2" id="wakeTimingRow">
+        <div class="field">
+          <label class="field-label" for="wakeDelayMs">闲置唤醒延迟（wakeDelayMs / ms）</label>
+          <input type="number" id="wakeDelayMs" class="mono" min="500" max="60000" step="500" />
+          <span class="field-hint">等待 Hook 优先消费后再检测 IDLE 状态</span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="forceWakeAfterMs">强制唤醒超时（forceWakeAfterMs / ms）</label>
+          <input type="number" id="forceWakeAfterMs" class="mono" min="10000" max="600000" step="5000" />
+          <span class="field-hint">会话长期卡在 RUNNING 时的兜底唤醒阈值</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CARD 5: SUB-ASSISTANT BEHAVIOR POLICY -->
+  <section class="card" aria-labelledby="card5Title">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <h2 class="card-title" id="card5Title"><span class="card-num">05</span>子助手行为策略</h2>
+        <p class="card-desc">配置全局派活前后置约束，以及各子助手的启停开关、专长标签与专属指令</p>
+      </div>
+      <span class="badge accent" id="policyEnabledBadge">4/4 已启用</span>
+    </div>
+    <div class="card-body">
+      <div class="section-label">全局派活约束（Global Policy）</div>
+      <div class="policy-order-hint">拼接顺序：globalPrefix → 助手 promptPrefix → 派活任务 → 助手 promptSuffix → globalSuffix</div>
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="policyGlobalPrefix">
+            <span>全局前置约束（globalPrefix）</span>
+            <span class="field-hint" id="policyGlobalPrefixCount">0 / 4000</span>
+          </label>
+          <textarea id="policyGlobalPrefix" class="mono" rows="3" maxlength="4000" placeholder="每次派活时附加到任务最前面，例如统一回复语言、代码规范或安全边界（留空不注入）"></textarea>
+        </div>
+        <div class="field">
+          <label class="field-label" for="policyGlobalSuffix">
+            <span>全局收尾约束（globalSuffix）</span>
+            <span class="field-hint" id="policyGlobalSuffixCount">0 / 4000</span>
+          </label>
+          <textarea id="policyGlobalSuffix" class="mono" rows="3" maxlength="4000" placeholder="每次派活时追加到任务末尾，例如自测汇报格式、变更清单要求等（留空不注入）"></textarea>
+        </div>
+      </div>
+
+      <div class="section-label">子助手独立策略（Per-Worker Policy）</div>
+      <div class="policy-tabs" id="policyWorkerTabs" role="tablist" aria-label="子助手策略切换">
+        <button type="button" class="policy-tab active" role="tab" aria-selected="true" aria-controls="policyPanelDeepseek" id="policyTabDeepseek" data-worker="deepseek">
+          <span class="policy-tab-dot" aria-hidden="true"></span>
+          <span class="policy-tab-label">DeepSeek</span>
+        </button>
+        <button type="button" class="policy-tab" role="tab" aria-selected="false" aria-controls="policyPanelDoubao" id="policyTabDoubao" data-worker="doubao">
+          <span class="policy-tab-dot" aria-hidden="true"></span>
+          <span class="policy-tab-label">豆包</span>
+        </button>
+        <button type="button" class="policy-tab" role="tab" aria-selected="false" aria-controls="policyPanelGeminiWeb" id="policyTabGeminiWeb" data-worker="gemini-web">
+          <span class="policy-tab-dot" aria-hidden="true"></span>
+          <span class="policy-tab-label">Gemini 网页</span>
+        </button>
+        <button type="button" class="policy-tab" role="tab" aria-selected="false" aria-controls="policyPanelCodex" id="policyTabCodex" data-worker="codex">
+          <span class="policy-tab-dot" aria-hidden="true"></span>
+          <span class="policy-tab-label">Codex</span>
+        </button>
+      </div>
+
+      <!-- Policy: DeepSeek -->
+      <div class="sub-panel policy-panel active" id="policyPanelDeepseek" role="tabpanel" aria-labelledby="policyTabDeepseek">
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">允许总指挥派活（enabled）</span>
+            <span class="switch-sub">关闭后总指挥将不会向 DeepSeek 派发新任务</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="policyDeepseekEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="policy-fields" id="policyDeepseekFields">
+          <div class="field">
+            <label class="field-label" for="policyDeepseekRole">自定义专长标签（role，留空用默认）</label>
+            <input type="text" id="policyDeepseekRole" maxlength="80" placeholder="留空使用默认专长标签（如：后端开发、终端调试与全量测试）" />
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="policyDeepseekPrefix">派活前置指令（promptPrefix）</label>
+              <textarea id="policyDeepseekPrefix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 DeepSeek 派活时前置注入（留空不注入）"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="policyDeepseekSuffix">派活后置指令（promptSuffix）</label>
+              <textarea id="policyDeepseekSuffix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 DeepSeek 派活时末尾追加（留空不注入）"></textarea>
+            </div>
+          </div>
+        </div>
+        <div class="policy-panel-foot">
+          <span class="badge" id="policyDeepseekStateBadge">默认策略</span>
+          <button type="button" class="btn sm ghost" id="policyDeepseekResetBtn">恢复该助手默认（清空自定义）</button>
+        </div>
+      </div>
+
+      <!-- Policy: Doubao -->
+      <div class="sub-panel policy-panel" id="policyPanelDoubao" role="tabpanel" aria-labelledby="policyTabDoubao">
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">允许总指挥派活（enabled）</span>
+            <span class="switch-sub">关闭后总指挥将不会向豆包桌面端派发新任务</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="policyDoubaoEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="policy-fields" id="policyDoubaoFields">
+          <div class="field">
+            <label class="field-label" for="policyDoubaoRole">自定义专长标签（role，留空用默认）</label>
+            <input type="text" id="policyDoubaoRole" maxlength="80" placeholder="留空使用默认专长标签（如：画图生成、中文检索与代码分析）" />
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="policyDoubaoPrefix">派活前置指令（promptPrefix）</label>
+              <textarea id="policyDoubaoPrefix" class="mono" rows="3" maxlength="4000" placeholder="仅在向豆包派活时前置注入（留空不注入）"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="policyDoubaoSuffix">派活后置指令（promptSuffix）</label>
+              <textarea id="policyDoubaoSuffix" class="mono" rows="3" maxlength="4000" placeholder="仅在向豆包派活时末尾追加（留空不注入）"></textarea>
+            </div>
+          </div>
+        </div>
+        <div class="policy-panel-foot">
+          <span class="badge" id="policyDoubaoStateBadge">默认策略</span>
+          <button type="button" class="btn sm ghost" id="policyDoubaoResetBtn">恢复该助手默认（清空自定义）</button>
+        </div>
+      </div>
+
+      <!-- Policy: Gemini Web -->
+      <div class="sub-panel policy-panel" id="policyPanelGeminiWeb" role="tabpanel" aria-labelledby="policyTabGeminiWeb">
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">允许总指挥派活（enabled）</span>
+            <span class="switch-sub">关闭后总指挥将不会向 Gemini 网页端派发新任务</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="policyGeminiWebEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="policy-fields" id="policyGeminiWebFields">
+          <div class="field">
+            <label class="field-label" for="policyGeminiWebRole">自定义专长标签（role，留空用默认）</label>
+            <input type="text" id="policyGeminiWebRole" maxlength="80" placeholder="留空使用默认专长标签（如：前端视觉设计、方案论证与代码审核）" />
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="policyGeminiWebPrefix">派活前置指令（promptPrefix）</label>
+              <textarea id="policyGeminiWebPrefix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 Gemini 网页端派活时前置注入（留空不注入）"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="policyGeminiWebSuffix">派活后置指令（promptSuffix）</label>
+              <textarea id="policyGeminiWebSuffix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 Gemini 网页端派活时末尾追加（留空不注入）"></textarea>
+            </div>
+          </div>
+        </div>
+        <div class="policy-panel-foot">
+          <span class="badge" id="policyGeminiWebStateBadge">默认策略</span>
+          <button type="button" class="btn sm ghost" id="policyGeminiWebResetBtn">恢复该助手默认（清空自定义）</button>
+        </div>
+      </div>
+
+      <!-- Policy: Codex -->
+      <div class="sub-panel policy-panel" id="policyPanelCodex" role="tabpanel" aria-labelledby="policyTabCodex">
+        <div class="switch-row">
+          <div class="switch-text">
+            <span class="switch-title">允许总指挥派活（enabled）</span>
+            <span class="switch-sub">关闭后总指挥将不会向 Codex 派发新任务</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="policyCodexEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="policy-fields" id="policyCodexFields">
+          <div class="field">
+            <label class="field-label" for="policyCodexRole">自定义专长标签（role，留空用默认）</label>
+            <input type="text" id="policyCodexRole" maxlength="80" placeholder="留空使用默认专长标签（如：复杂代码重构与工程实现）" />
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="policyCodexPrefix">派活前置指令（promptPrefix）</label>
+              <textarea id="policyCodexPrefix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 Codex 派活时前置注入（留空不注入）"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="policyCodexSuffix">派活后置指令（promptSuffix）</label>
+              <textarea id="policyCodexSuffix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 Codex 派活时末尾追加（留空不注入）"></textarea>
+            </div>
+          </div>
+        </div>
+        <div class="policy-panel-foot">
+          <span class="badge" id="policyCodexStateBadge">默认策略</span>
+          <button type="button" class="btn sm ghost" id="policyCodexResetBtn">恢复该助手默认（清空自定义）</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<datalist id="modelSuggestions">
+  <option value="deepseek-v4.1-flash"></option>
+  <option value="deepseek-v4-pro"></option>
+  <option value="glm-5.3-flash"></option>
+  <option value="mimo-v2.6-flash"></option>
+</datalist>
+
+<!-- STICKY BOTTOM SAVE BAR -->
+<footer class="savebar">
+  <div class="savebar-inner">
+    <div class="dirty-status" id="dirtyStatus">
+      <span class="dirty-dot"></span>
+      <span class="txt" id="dirtyText">配置已同步</span>
+    </div>
+    <div class="savebar-actions">
+      <button type="button" class="btn" id="resetBtn" disabled>还原</button>
+      <button type="button" class="btn primary" id="saveBtn" disabled>保存配置</button>
+    </div>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (sel) => document.querySelector(sel);
+  const OPENCODE_GO_BASE = ["https:", "", ["opencode", "ai"].join("."), "inference", "go", "openai", "v1"].join("/");
+  const OPENCODE_MODELS = [
+    "deepseek-v4.1-flash",
+    "deepseek-v4-pro",
+    "glm-5.3-flash",
+    "mimo-v2.6-flash"
+  ];
+
+  const DEFAULT_CONFIG = {
+    api: {
+      enabled: true,
+      provider: "opencode-go",
+      baseUrl: OPENCODE_GO_BASE,
+      apiKeyMasked: "",
+      hasApiKey: false,
+      keySource: "none",
+      apiKeyEnv: "OPENCODE_API_KEY",
+      defaultModel: "deepseek-v4.1-flash",
+      timeoutMs: 30000,
+      roles: {
+        scout: { enabled: true, model: "", maxOutputChars: 1200, systemPrompt: "", reasoningEffort: "low" },
+        judge: { enabled: true, model: "", autoGate: true, maxAutoRetries: 2, systemPrompt: "", reasoningEffort: "low" },
+        reviewer: { enabled: false, model: "", maxDiffChars: 8000, systemPrompt: "", reasoningEffort: "high" }
+      }
+    },
+    workers: {
+      deepseek: { defaultPermission: "danger-full-access", defaultCwd: "" },
+      doubao: { defaultNewChat: true, defaultChatMode: "task", cdpPort: 9223, autoLaunch: true },
+      geminiWeb: {
+        filterPermissionWake: true,
+        singleLineHint: true,
+        autoContinueOnToolLimit: false,
+        maxToolLimitContinues: 3,
+        judgeBeforeContinue: true
+      }
+    },
+    policy: {
+      globalPrefix: "",
+      globalSuffix: "",
+      workers: {
+        deepseek: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+        doubao: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+        "gemini-web": { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+        codex: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" }
+      }
+    },
+    output: {
+      compactDefault: true,
+      tailLimit: 1200,
+      verboseTailLimit: 4000
+    },
+    wake: {
+      enabled: true,
+      wakeDelayMs: 4000,
+      forceWakeAfterMs: 90000
+    }
+  };
+
+  let loadedConfig = structuredCloneSafe(DEFAULT_CONFIG);
+  let loadedEnvStatus = { envName: "OPENCODE_API_KEY", hasEnvKey: false };
+  let baselineSnapshot = "";
+  let clearApiKeyPending = false;
+  let doubaoChatMode = "task";
+  let isSaving = false;
+  let isTesting = false;
+  let toastTimer = null;
+
+  function structuredCloneSafe(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function deepMerge(base, patch) {
+    if (!patch || typeof patch !== "object") return structuredCloneSafe(base);
+    const out = structuredCloneSafe(base);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k])) {
+        out[k] = deepMerge(out[k], v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  function showToast(msg, kind = "") {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.className = "toast show" + (kind ? " " + kind : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.classList.remove("show"); }, 2600);
+  }
+
+  function numVal(id, fallback, min = 0) {
+    const raw = Number($(id).value);
+    if (!Number.isFinite(raw)) return fallback;
+    return Math.max(min, Math.round(raw));
+  }
+
+  // ===================== THEME =====================
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    $("#themeBtn").textContent = theme === "dark" ? "☀" : "🌙";
+    $("#themeBtn").title = theme === "dark" ? "切换至浅色主题" : "切换至深色主题";
+    try { localStorage.setItem("ac_settings_theme", theme); } catch {}
+  }
+
+  function initTheme() {
+    let theme = "dark";
+    try {
+      const saved = localStorage.getItem("ac_settings_theme");
+      if (saved === "light" || saved === "dark") {
+        theme = saved;
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        theme = "light";
+      }
+    } catch {}
+    applyTheme(theme);
+  }
+
+  $("#themeBtn").addEventListener("click", () => {
+    const curr = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(curr === "dark" ? "light" : "dark");
+  });
+
+  // ===================== MODEL CHIPS & PRESETS =====================
+  $("#presetOpencodeSub").textContent = OPENCODE_GO_BASE;
+  $("#apiBaseUrl").placeholder = OPENCODE_GO_BASE;
+
+  function renderModelChips() {
+    const curr = ($("#apiDefaultModel").value || "").trim();
+    const row = $("#modelChips");
+    row.innerHTML = "";
+    for (const m of OPENCODE_MODELS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (curr === m ? " active" : "");
+      btn.textContent = m;
+      btn.addEventListener("click", () => {
+        $("#apiDefaultModel").value = m;
+        renderModelChips();
+        updateDirtyState();
+      });
+      row.appendChild(btn);
+    }
+  }
+
+  function updatePresetHighlight() {
+    const prov = ($("#apiProvider").value || "").trim().toLowerCase();
+    const url = ($("#apiBaseUrl").value || "").trim().replace(/\/+$/, "");
+    const isOpencode = prov === "opencode-go" || url === OPENCODE_GO_BASE;
+    $("#presetOpencodeBtn").classList.toggle("active", isOpencode);
+    $("#presetCustomBtn").classList.toggle("active", !isOpencode);
+    $("#apiProviderBadge").textContent = prov || "custom";
+  }
+
+  $("#presetOpencodeBtn").addEventListener("click", () => {
+    $("#apiEnabled").checked = true;
+    $("#apiProvider").value = "opencode-go";
+    $("#apiBaseUrl").value = OPENCODE_GO_BASE;
+    $("#apiDefaultModel").value = "deepseek-v4.1-flash";
+    if (!$("#apiKeyEnv").value.trim()) $("#apiKeyEnv").value = "OPENCODE_API_KEY";
+    renderModelChips();
+    updatePresetHighlight();
+    syncVisualDimming();
+    updateDirtyState();
+    showToast("已应用 opencode-go 预设");
+  });
+
+  $("#presetCustomBtn").addEventListener("click", () => {
+    if (($("#apiProvider").value || "").trim() === "opencode-go") {
+      $("#apiProvider").value = "openai-compatible";
+    }
+    if (($("#apiBaseUrl").value || "").trim() === OPENCODE_GO_BASE) {
+      $("#apiBaseUrl").value = "";
+    }
+    updatePresetHighlight();
+    updateDirtyState();
+    $("#apiBaseUrl").focus();
+  });
+
+  // ===================== KEY META & CLEAR =====================
+  function renderKeyMeta() {
+    const api = loadedConfig.api || {};
+    const row = $("#keyMetaRow");
+    row.innerHTML = "";
+
+    const addBadge = (text, cls = "") => {
+      const sp = document.createElement("span");
+      sp.className = "badge" + (cls ? " " + cls : "");
+      sp.textContent = text;
+      row.appendChild(sp);
+    };
+
+    if (clearApiKeyPending) {
+      addBadge("保存后将清除已存本地密钥", "danger");
+    } else if (api.hasApiKey && api.apiKeyMasked) {
+      addBadge("已存密钥: " + api.apiKeyMasked, "ok");
+    } else if (api.hasApiKey) {
+      addBadge("已存储密钥", "ok");
+    } else {
+      addBadge("未保存本地密钥", "");
+    }
+
+    const srcMap = {
+      config: ["来源: 配置文件", "accent"],
+      env: ["来源: 环境变量", "ok"],
+      none: ["来源: 未配置", "warn"]
+    };
+    const [srcLabel, srcCls] = srcMap[api.keySource] || ["来源: " + (api.keySource || "未知"), ""];
+    addBadge(srcLabel, clearApiKeyPending ? "" : srcCls);
+
+    const envBadge = $("#envKeyBadge");
+    const envName = loadedEnvStatus?.envName || $("#apiKeyEnv").value.trim() || "ENV";
+    if (loadedEnvStatus?.hasEnvKey) {
+      envBadge.textContent = envName + " 已就绪";
+      envBadge.className = "badge ok";
+    } else {
+      envBadge.textContent = envName + " 未设置";
+      envBadge.className = "badge";
+    }
+
+    const clearBtn = $("#clearKeyBtn");
+    if (clearApiKeyPending) {
+      clearBtn.textContent = "撤销清除";
+      clearBtn.className = "btn";
+      clearBtn.disabled = false;
+    } else {
+      clearBtn.textContent = "清除";
+      clearBtn.className = "btn danger";
+      clearBtn.disabled = !api.hasApiKey && !$("#apiKeyInput").value;
+    }
+  }
+
+  $("#toggleKeyVisBtn").addEventListener("click", () => {
+    const inp = $("#apiKeyInput");
+    const isPwd = inp.type === "password";
+    inp.type = isPwd ? "text" : "password";
+    $("#toggleKeyVisBtn").textContent = isPwd ? "🙈" : "👁";
+  });
+
+  $("#clearKeyBtn").addEventListener("click", () => {
+    if ($("#apiKeyInput").value) {
+      $("#apiKeyInput").value = "";
+      renderKeyMeta();
+      updateDirtyState();
+      return;
+    }
+    clearApiKeyPending = !clearApiKeyPending;
+    renderKeyMeta();
+    updateDirtyState();
+    if (clearApiKeyPending) {
+      showToast("已标记清除密钥，点击「保存配置」后生效");
+    }
+  });
+
+  $("#apiKeyInput").addEventListener("input", () => {
+    if ($("#apiKeyInput").value && clearApiKeyPending) {
+      clearApiKeyPending = false;
+    }
+    renderKeyMeta();
+    updateDirtyState();
+  });
+
+  // ===================== DOUBAO MODE SEGMENT =====================
+  function setDoubaoMode(mode) {
+    doubaoChatMode = mode === "chat" ? "chat" : "task";
+    document.querySelectorAll("#doubaoModeSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === doubaoChatMode);
+    });
+  }
+  document.querySelectorAll("#doubaoModeSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      setDoubaoMode(b.dataset.mode);
+      updateDirtyState();
+    });
+  });
+
+  const REASONING_EFFORTS = new Set(["", "low", "medium", "high"]);
+  const ROLE_PROMPT_META = [
+    { key: "scout", promptId: "#scoutSystemPrompt", badgeId: "#scoutPromptBadge", effortId: "#scoutReasoningEffort" },
+    { key: "judge", promptId: "#judgeSystemPrompt", badgeId: "#judgePromptBadge", effortId: "#judgeReasoningEffort" },
+    { key: "reviewer", promptId: "#reviewerSystemPrompt", badgeId: "#reviewerPromptBadge", effortId: "#reviewerReasoningEffort" }
+  ];
+  const POLICY_WORKERS = [
+    {
+      key: "deepseek",
+      label: "DeepSeek",
+      tabId: "#policyTabDeepseek",
+      panelId: "#policyPanelDeepseek",
+      enabledId: "#policyDeepseekEnabled",
+      roleId: "#policyDeepseekRole",
+      prefixId: "#policyDeepseekPrefix",
+      suffixId: "#policyDeepseekSuffix",
+      fieldsId: "#policyDeepseekFields",
+      badgeId: "#policyDeepseekStateBadge",
+      resetId: "#policyDeepseekResetBtn"
+    },
+    {
+      key: "doubao",
+      label: "豆包",
+      tabId: "#policyTabDoubao",
+      panelId: "#policyPanelDoubao",
+      enabledId: "#policyDoubaoEnabled",
+      roleId: "#policyDoubaoRole",
+      prefixId: "#policyDoubaoPrefix",
+      suffixId: "#policyDoubaoSuffix",
+      fieldsId: "#policyDoubaoFields",
+      badgeId: "#policyDoubaoStateBadge",
+      resetId: "#policyDoubaoResetBtn"
+    },
+    {
+      key: "gemini-web",
+      label: "Gemini 网页",
+      tabId: "#policyTabGeminiWeb",
+      panelId: "#policyPanelGeminiWeb",
+      enabledId: "#policyGeminiWebEnabled",
+      roleId: "#policyGeminiWebRole",
+      prefixId: "#policyGeminiWebPrefix",
+      suffixId: "#policyGeminiWebSuffix",
+      fieldsId: "#policyGeminiWebFields",
+      badgeId: "#policyGeminiWebStateBadge",
+      resetId: "#policyGeminiWebResetBtn"
+    },
+    {
+      key: "codex",
+      label: "Codex",
+      tabId: "#policyTabCodex",
+      panelId: "#policyPanelCodex",
+      enabledId: "#policyCodexEnabled",
+      roleId: "#policyCodexRole",
+      prefixId: "#policyCodexPrefix",
+      suffixId: "#policyCodexSuffix",
+      fieldsId: "#policyCodexFields",
+      badgeId: "#policyCodexStateBadge",
+      resetId: "#policyCodexResetBtn"
+    }
+  ];
+
+  // ===================== POLICY TABS & RESETS =====================
+  let activePolicyWorker = "deepseek";
+
+  function setActivePolicyWorker(workerKey) {
+    const target = POLICY_WORKERS.some((w) => w.key === workerKey) ? workerKey : "deepseek";
+    activePolicyWorker = target;
+    for (const w of POLICY_WORKERS) {
+      const isActive = w.key === target;
+      const tab = $(w.tabId);
+      const panel = $(w.panelId);
+      tab.classList.toggle("active", isActive);
+      tab.setAttribute("aria-selected", isActive ? "true" : "false");
+      panel.classList.toggle("active", isActive);
+    }
+  }
+
+  for (const w of POLICY_WORKERS) {
+    $(w.tabId).addEventListener("click", () => {
+      setActivePolicyWorker(w.key);
+    });
+    $(w.resetId).addEventListener("click", () => {
+      $(w.enabledId).checked = true;
+      $(w.roleId).value = "";
+      $(w.prefixId).value = "";
+      $(w.suffixId).value = "";
+      syncVisualDimming();
+      updateDirtyState();
+      showToast(`已恢复 ${w.label} 默认策略（点击保存后生效）`);
+    });
+  }
+
+  function normalizeEffort(val) {
+    const s = typeof val === "string" ? val.trim() : "";
+    return REASONING_EFFORTS.has(s) ? s : "";
+  }
+
+  function syncPromptBadges() {
+    for (const r of ROLE_PROMPT_META) {
+      const text = $(r.promptId).value.trim();
+      const badge = $(r.badgeId);
+      if (text) {
+        badge.textContent = `已自定义 · ${text.length}字`;
+        badge.className = "badge accent";
+      } else {
+        badge.textContent = "内置默认";
+        badge.className = "badge";
+      }
+    }
+  }
+
+  function syncPolicyVisuals() {
+    $("#policyGlobalPrefixCount").textContent = `${$("#policyGlobalPrefix").value.trim().length} / 4000`;
+    $("#policyGlobalSuffixCount").textContent = `${$("#policyGlobalSuffix").value.trim().length} / 4000`;
+
+    let enabledCount = 0;
+    for (const w of POLICY_WORKERS) {
+      const enabled = $(w.enabledId).checked;
+      if (enabled) enabledCount += 1;
+      const hasCustom = Boolean(
+        $(w.roleId).value.trim() ||
+        $(w.prefixId).value.trim() ||
+        $(w.suffixId).value.trim()
+      );
+      const isDefault = enabled && !hasCustom;
+
+      $(w.tabId).classList.toggle("is-disabled", !enabled);
+      $(w.fieldsId).classList.toggle("dimmed", !enabled);
+      $(w.resetId).disabled = isDefault;
+
+      const badge = $(w.badgeId);
+      if (!enabled) {
+        badge.textContent = "已禁止派活";
+        badge.className = "badge danger";
+      } else if (hasCustom) {
+        badge.textContent = "已自定义策略";
+        badge.className = "badge accent";
+      } else {
+        badge.textContent = "默认策略";
+        badge.className = "badge";
+      }
+    }
+
+    const totalBadge = $("#policyEnabledBadge");
+    totalBadge.textContent = `${enabledCount}/${POLICY_WORKERS.length} 已启用`;
+    totalBadge.className =
+      enabledCount === POLICY_WORKERS.length
+        ? "badge ok"
+        : enabledCount === 0
+        ? "badge danger"
+        : "badge warn";
+  }
+
+  // ===================== FORM HYDRATION & EXTRACTION =====================
+  function syncVisualDimming() {
+    $("#panelScout").classList.toggle("dimmed", !$("#scoutEnabled").checked);
+    $("#panelJudge").classList.toggle("dimmed", !$("#judgeEnabled").checked);
+    $("#panelReviewer").classList.toggle("dimmed", !$("#reviewerEnabled").checked);
+    $("#wakeTimingRow").style.opacity = $("#wakeEnabled").checked ? "1" : "0.55";
+    syncPromptBadges();
+    syncPolicyVisuals();
+  }
+
+  function applyConfigToForm(cfg) {
+    const c = deepMerge(DEFAULT_CONFIG, cfg);
+    loadedConfig = c;
+    clearApiKeyPending = false;
+
+    $("#apiEnabled").checked = Boolean(c.api.enabled);
+    $("#apiProvider").value = c.api.provider || "";
+    $("#apiBaseUrl").value = c.api.baseUrl || "";
+    $("#apiKeyInput").value = "";
+    $("#apiKeyInput").type = "password";
+    $("#toggleKeyVisBtn").textContent = "👁";
+    $("#apiKeyEnv").value = c.api.apiKeyEnv || "";
+    $("#apiDefaultModel").value = c.api.defaultModel || "";
+    $("#apiTimeoutMs").value = c.api.timeoutMs ?? 30000;
+
+    $("#scoutEnabled").checked = Boolean(c.api.roles.scout.enabled);
+    $("#scoutModel").value = c.api.roles.scout.model || "";
+    $("#scoutMaxChars").value = c.api.roles.scout.maxOutputChars ?? 1200;
+    $("#scoutReasoningEffort").value = normalizeEffort(c.api.roles.scout.reasoningEffort);
+    $("#scoutSystemPrompt").value = c.api.roles.scout.systemPrompt || "";
+
+    $("#judgeEnabled").checked = Boolean(c.api.roles.judge.enabled);
+    $("#judgeAutoGate").checked = Boolean(c.api.roles.judge.autoGate);
+    $("#judgeModel").value = c.api.roles.judge.model || "";
+    $("#judgeMaxRetries").value = c.api.roles.judge.maxAutoRetries ?? 2;
+    $("#judgeReasoningEffort").value = normalizeEffort(c.api.roles.judge.reasoningEffort);
+    $("#judgeSystemPrompt").value = c.api.roles.judge.systemPrompt || "";
+
+    $("#reviewerEnabled").checked = Boolean(c.api.roles.reviewer.enabled);
+    $("#reviewerModel").value = c.api.roles.reviewer.model || "";
+    $("#reviewerMaxDiffChars").value = c.api.roles.reviewer.maxDiffChars ?? 8000;
+    $("#reviewerReasoningEffort").value = normalizeEffort(c.api.roles.reviewer.reasoningEffort);
+    $("#reviewerSystemPrompt").value = c.api.roles.reviewer.systemPrompt || "";
+
+    const permSelect = $("#dshPermission");
+    const permVal = c.workers.deepseek.defaultPermission || "danger-full-access";
+    if (!Array.from(permSelect.options).some((o) => o.value === permVal)) {
+      const opt = document.createElement("option");
+      opt.value = permVal;
+      opt.textContent = permVal;
+      permSelect.appendChild(opt);
+    }
+    permSelect.value = permVal;
+    $("#dshDefaultCwd").value = c.workers.deepseek.defaultCwd || "";
+
+    $("#doubaoNewChat").checked = Boolean(c.workers.doubao.defaultNewChat);
+    setDoubaoMode(c.workers.doubao.defaultChatMode || "task");
+    $("#doubaoCdpPort").value = c.workers.doubao.cdpPort ?? 9223;
+    $("#doubaoAutoLaunch").checked = Boolean(c.workers.doubao.autoLaunch);
+
+    $("#geminiFilterPermWake").checked = Boolean(c.workers.geminiWeb.filterPermissionWake);
+    $("#geminiSingleLineHint").checked = Boolean(c.workers.geminiWeb.singleLineHint);
+    $("#geminiAutoContinue").checked = Boolean(c.workers.geminiWeb.autoContinueOnToolLimit);
+    $("#geminiMaxContinues").value = c.workers.geminiWeb.maxToolLimitContinues ?? 3;
+    $("#geminiJudgeBeforeContinue").checked = Boolean(c.workers.geminiWeb.judgeBeforeContinue);
+
+    $("#outCompactDefault").checked = Boolean(c.output.compactDefault);
+    $("#outTailLimit").value = c.output.tailLimit ?? 1200;
+    $("#outVerboseTailLimit").value = c.output.verboseTailLimit ?? 4000;
+
+    $("#wakeEnabled").checked = Boolean(c.wake.enabled);
+    $("#wakeDelayMs").value = c.wake.wakeDelayMs ?? 4000;
+    $("#forceWakeAfterMs").value = c.wake.forceWakeAfterMs ?? 90000;
+
+    const pol = c.policy || DEFAULT_CONFIG.policy;
+    $("#policyGlobalPrefix").value = pol.globalPrefix || "";
+    $("#policyGlobalSuffix").value = pol.globalSuffix || "";
+    for (const w of POLICY_WORKERS) {
+      const wp = (pol.workers && pol.workers[w.key]) || {};
+      $(w.enabledId).checked = wp.enabled !== false;
+      $(w.roleId).value = wp.role || "";
+      $(w.prefixId).value = wp.promptPrefix || "";
+      $(w.suffixId).value = wp.promptSuffix || "";
+    }
+
+    renderModelChips();
+    updatePresetHighlight();
+    renderKeyMeta();
+    syncVisualDimming();
+
+    baselineSnapshot = JSON.stringify(collectFormPayload(false));
+    updateDirtyState();
+  }
+
+  function collectFormPayload(includeNewKey = true) {
+    const apiObj = {
+      enabled: $("#apiEnabled").checked,
+      provider: $("#apiProvider").value.trim(),
+      baseUrl: $("#apiBaseUrl").value.trim(),
+      apiKeyEnv: $("#apiKeyEnv").value.trim(),
+      defaultModel: $("#apiDefaultModel").value.trim(),
+      timeoutMs: numVal("#apiTimeoutMs", 30000, 1000),
+      roles: {
+        scout: {
+          enabled: $("#scoutEnabled").checked,
+          model: $("#scoutModel").value.trim(),
+          maxOutputChars: numVal("#scoutMaxChars", 1200, 100),
+          systemPrompt: $("#scoutSystemPrompt").value.trim(),
+          reasoningEffort: normalizeEffort($("#scoutReasoningEffort").value)
+        },
+        judge: {
+          enabled: $("#judgeEnabled").checked,
+          model: $("#judgeModel").value.trim(),
+          autoGate: $("#judgeAutoGate").checked,
+          maxAutoRetries: numVal("#judgeMaxRetries", 2, 0),
+          systemPrompt: $("#judgeSystemPrompt").value.trim(),
+          reasoningEffort: normalizeEffort($("#judgeReasoningEffort").value)
+        },
+        reviewer: {
+          enabled: $("#reviewerEnabled").checked,
+          model: $("#reviewerModel").value.trim(),
+          maxDiffChars: numVal("#reviewerMaxDiffChars", 8000, 500),
+          systemPrompt: $("#reviewerSystemPrompt").value.trim(),
+          reasoningEffort: normalizeEffort($("#reviewerReasoningEffort").value)
+        }
+      }
+    };
+
+    const typedKey = $("#apiKeyInput").value.trim();
+    if (includeNewKey && typedKey && !clearApiKeyPending) {
+      apiObj.apiKey = typedKey;
+    }
+
+    const policyWorkers = {};
+    for (const w of POLICY_WORKERS) {
+      policyWorkers[w.key] = {
+        enabled: $(w.enabledId).checked,
+        role: $(w.roleId).value.trim(),
+        promptPrefix: $(w.prefixId).value.trim(),
+        promptSuffix: $(w.suffixId).value.trim()
+      };
+    }
+
+    return {
+      api: apiObj,
+      workers: {
+        deepseek: {
+          defaultPermission: $("#dshPermission").value,
+          defaultCwd: $("#dshDefaultCwd").value.trim()
+        },
+        doubao: {
+          defaultNewChat: $("#doubaoNewChat").checked,
+          defaultChatMode: doubaoChatMode,
+          cdpPort: numVal("#doubaoCdpPort", 9223, 1024),
+          autoLaunch: $("#doubaoAutoLaunch").checked
+        },
+        geminiWeb: {
+          filterPermissionWake: $("#geminiFilterPermWake").checked,
+          singleLineHint: $("#geminiSingleLineHint").checked,
+          autoContinueOnToolLimit: $("#geminiAutoContinue").checked,
+          maxToolLimitContinues: Math.min(10, Math.max(1, numVal("#geminiMaxContinues", 3, 1))),
+          judgeBeforeContinue: $("#geminiJudgeBeforeContinue").checked
+        }
+      },
+      policy: {
+        globalPrefix: $("#policyGlobalPrefix").value.trim(),
+        globalSuffix: $("#policyGlobalSuffix").value.trim(),
+        workers: policyWorkers
+      },
+      output: {
+        compactDefault: $("#outCompactDefault").checked,
+        tailLimit: numVal("#outTailLimit", 1200, 100),
+        verboseTailLimit: numVal("#outVerboseTailLimit", 4000, 200)
+      },
+      wake: {
+        enabled: $("#wakeEnabled").checked,
+        wakeDelayMs: numVal("#wakeDelayMs", 4000, 500),
+        forceWakeAfterMs: numVal("#forceWakeAfterMs", 90000, 5000)
+      }
+    };
+  }
+
+  function isDirty() {
+    if (clearApiKeyPending) return true;
+    if ($("#apiKeyInput").value.trim().length > 0) return true;
+    return JSON.stringify(collectFormPayload(false)) !== baselineSnapshot;
+  }
+
+  function updateDirtyState() {
+    const dirty = isDirty();
+    const statusEl = $("#dirtyStatus");
+    statusEl.classList.toggle("dirty", dirty);
+    $("#dirtyText").textContent = dirty
+      ? (clearApiKeyPending ? "有未保存变更（含清除密钥）" : "有未保存变更")
+      : "配置已同步";
+    $("#resetBtn").disabled = !dirty || isSaving;
+    $("#saveBtn").disabled = !dirty || isSaving;
+  }
+
+  // Bind change listeners across all inputs/selects/textareas
+  document.querySelectorAll("input, select, textarea").forEach((el) => {
+    if (el.id === "apiKeyInput") return;
+    const onChange = () => {
+      if (el.id === "apiDefaultModel") renderModelChips();
+      if (el.id === "apiProvider" || el.id === "apiBaseUrl") updatePresetHighlight();
+      syncVisualDimming();
+      updateDirtyState();
+    };
+    el.addEventListener("input", onChange);
+    el.addEventListener("change", onChange);
+  });
+
+  // ===================== STATUS RENDERING =====================
+  function applyStatus(st) {
+    if (!st || typeof st !== "object") return;
+    if (st.version) {
+      $("#versionBadge").textContent = st.version.startsWith("v") ? st.version : "v" + st.version;
+    }
+
+    // API
+    const api = st.api || {};
+    $("#dotApi").className = "dot " + (api.configured ? "ok" : "warn");
+    $("#subApi").textContent = api.configured
+      ? (api.model || api.provider || "已配置")
+      : "未配置密钥";
+    $("#stApi").title = api.configured
+      ? `${api.provider || ""} / ${api.model || ""} (${api.keySource || ""})`
+      : "API 尚未配置密钥";
+
+    // DSH Bridge
+    const br = st.bridge || {};
+    $("#dotBridge").className = "dot " + (br.online ? "ok" : "off");
+    const wsText = typeof br.workspaces === "number" ? ` · ${br.workspaces}工作区` : "";
+    $("#subBridge").textContent = br.online
+      ? `:${br.port || 8788}${wsText}`
+      : "离线 (headless)";
+    $("#stBridge").title = br.online
+      ? `DSH Bridge v${br.version || ""} · 端口 ${br.port || 8788}${wsText}`
+      : "未检测到运行中的 DSH 桌面桥";
+
+    // Doubao
+    const db = st.doubao || {};
+    $("#dotDoubao").className = "dot " + (db.online ? "ok" : "off");
+    $("#subDoubao").textContent = db.online ? (db.title || "在线") : "离线";
+    $("#stDoubao").title = db.online ? `豆包在线：${db.title || "已连接"}` : "豆包 CDP 离线";
+
+    // Gemini Web
+    const gw = st.geminiWeb || {};
+    $("#dotGemini").className = "dot " + (gw.online ? "ok" : "off");
+    $("#subGemini").textContent = gw.online ? "CDP 在线" : "离线";
+    $("#stGemini").title = gw.online ? "Chrome CDP 已连接 Gemini 网页端" : "未检测到 Gemini 网页端标签";
+  }
+
+  // ===================== NETWORK CALLS =====================
+  async function fetchJson(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { ok: false, error: text || `HTTP ${res.status}` }; }
+    if (!res.ok && data.ok !== false) {
+      data.ok = false;
+      data.error = data.error || `HTTP ${res.status}`;
+    }
+    return data;
+  }
+
+  async function loadStatus() {
+    try {
+      const data = await fetchJson("/api/status");
+      if (data && data.ok !== false) {
+        applyStatus(data);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  async function loadConfig(silent = false) {
+    try {
+      const data = await fetchJson("/api/config");
+      if (!data || data.ok === false) {
+        throw new Error(data?.error || "读取配置失败");
+      }
+      $("#connBanner").classList.remove("show");
+      $("#configPathText").textContent = data.configPath || "默认配置文件";
+      loadedEnvStatus = data.envStatus || { envName: data.config?.api?.apiKeyEnv || "OPENCODE_API_KEY", hasEnvKey: false };
+      applyConfigToForm(data.config || {});
+      $("#lastSyncText").textContent = "更新于 " + new Date().toTimeString().slice(0, 8);
+      if (!silent) showToast("已同步最新配置", "ok");
+      return true;
+    } catch (err) {
+      $("#connBannerText").textContent = "无法连接设置服务（" + (err.message || "网络异常") + "），当前显示默认占位值。";
+      $("#connBanner").classList.add("show");
+      $("#configPathText").textContent = "未连接后端";
+      applyConfigToForm(loadedConfig);
+      return false;
+    }
+  }
+
+  async function refreshAll(manual = false) {
+    const icon = $("#refreshIcon");
+    icon.classList.add("spin");
+    $("#refreshBtn").disabled = true;
+    try {
+      const statusOk = await loadStatus();
+      if (!isDirty() || !manual) {
+        await loadConfig(!manual);
+      } else if (statusOk) {
+        showToast("已刷新实时状态（保留当前未保存编辑）", "ok");
+      }
+    } finally {
+      icon.classList.remove("spin");
+      $("#refreshBtn").disabled = false;
+    }
+  }
+
+  async function saveConfig() {
+    if (isSaving) return;
+    isSaving = true;
+    updateDirtyState();
+    $("#saveBtn").textContent = "保存中...";
+    try {
+      const config = collectFormPayload(true);
+      const body = { config, clearApiKey: clearApiKeyPending };
+      const data = await fetchJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+      if (!data || data.ok === false) {
+        throw new Error(data?.error || "保存失败");
+      }
+      if (data.configPath) $("#configPathText").textContent = data.configPath;
+      if (data.envStatus) loadedEnvStatus = data.envStatus;
+      applyConfigToForm(data.config || config);
+      $("#lastSyncText").textContent = "保存于 " + new Date().toTimeString().slice(0, 8);
+      showToast("配置已保存并立即生效", "ok");
+      loadStatus();
+    } catch (err) {
+      showToast("保存失败：" + (err.message || "未知错误"), "err");
+    } finally {
+      isSaving = false;
+      $("#saveBtn").textContent = "保存配置";
+      updateDirtyState();
+    }
+  }
+
+  async function testApiConnectivity() {
+    if (isTesting) return;
+    isTesting = true;
+    const btn = $("#testApiBtn");
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+
+    const box = $("#testResultBox");
+    box.className = "test-box show";
+    $("#testResultTitle").textContent = "正在请求网关验证连通性...";
+    $("#testLatencyBadge").textContent = "...";
+    $("#testLatencyBadge").className = "badge";
+    $("#testMetaLine").textContent = "";
+    $("#testReplyPreview").textContent = "";
+
+    const payload = {
+      baseUrl: $("#apiBaseUrl").value.trim() || undefined,
+      model: $("#apiDefaultModel").value.trim() || undefined,
+      apiKeyEnv: $("#apiKeyEnv").value.trim() || undefined
+    };
+    const typedKey = $("#apiKeyInput").value.trim();
+    if (typedKey && !clearApiKeyPending) {
+      payload.apiKey = typedKey;
+    }
+
+    try {
+      const data = await fetchJson("/api/test-api", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      const latency = typeof data.latencyMs === "number" ? `${data.latencyMs} ms` : "—";
+      $("#testLatencyBadge").textContent = latency;
+      if (data && data.ok) {
+        box.className = "test-box show ok";
+        $("#testResultTitle").textContent = "连通性测试通过";
+        $("#testLatencyBadge").className = "badge ok";
+        $("#testMetaLine").textContent = [data.provider, data.model].filter(Boolean).join(" / ") || "响应正常";
+        $("#testReplyPreview").textContent = data.replyPreview || "(空回执)";
+        showToast(`API 连通正常 (${latency})`, "ok");
+      } else {
+        box.className = "test-box show err";
+        $("#testResultTitle").textContent = "连通性测试失败";
+        $("#testLatencyBadge").className = "badge danger";
+        $("#testMetaLine").textContent = [data.provider, data.model].filter(Boolean).join(" / ") || "请检查网关地址、模型名或 API Key";
+        $("#testReplyPreview").textContent = data?.error || "请求返回失败";
+        showToast("API 连通测试失败", "err");
+      }
+    } catch (err) {
+      box.className = "test-box show err";
+      $("#testResultTitle").textContent = "无法发起测试请求";
+      $("#testLatencyBadge").textContent = "ERR";
+      $("#testLatencyBadge").className = "badge danger";
+      $("#testMetaLine").textContent = "请确认设置服务正在运行";
+      $("#testReplyPreview").textContent = err.message || "网络请求异常";
+      showToast("测试请求失败", "err");
+    } finally {
+      isTesting = false;
+      btn.disabled = false;
+      btn.textContent = "测试连通性";
+    }
+  }
+
+  // ===================== ACTION BINDINGS =====================
+  $("#refreshBtn").addEventListener("click", () => refreshAll(true));
+  $("#retryLoadBtn").addEventListener("click", () => refreshAll(false));
+  $("#saveBtn").addEventListener("click", saveConfig);
+  $("#resetBtn").addEventListener("click", () => {
+    applyConfigToForm(loadedConfig);
+    showToast("已还原为上次保存的配置");
+  });
+  $("#testApiBtn").addEventListener("click", testApiConnectivity);
+
+  // Ctrl+S / Cmd+S shortcut
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (isDirty() && !isSaving) saveConfig();
+    }
+  });
+
+  window.addEventListener("beforeunload", (e) => {
+    if (isDirty()) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
+  // ===================== INIT =====================
+  initTheme();
+  renderModelChips();
+  refreshAll(false);
+})();
+</script>
+</body>
+</html>
