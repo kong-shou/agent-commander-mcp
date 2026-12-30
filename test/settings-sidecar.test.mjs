@@ -279,7 +279,7 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
     assert.equal(res.status, 200);
     const data = res.json;
     assert.equal(data.ok, true);
-    assert.equal(data.version, "1.6.4");
+    assert.equal(data.version, "1.6.6");
     assert.deepEqual(
       calls.slice().sort(),
       [
@@ -396,7 +396,7 @@ test("standalone HTTP server serves index, config, test-api, and status routes",
     assert.equal(statusRes.status, 200);
     const statusData = await statusRes.json();
     assert.equal(statusData.ok, true);
-    assert.equal(statusData.version, "1.6.4");
+    assert.equal(statusData.version, "1.6.6");
     assert.equal(statusData.bridge.online, true);
     assert.equal(statusData.doubao.online, false);
     assert.equal(statusData.geminiWeb.online, false);
@@ -513,7 +513,7 @@ test("startManagedSidecar uses mock sidecar_sdk SidecarApp page/api/run contract
     const status = await app.apis.find((a) => a.path === "/api/status" && a.method === "GET").fn();
     const statusBody = await status.json();
     assert.equal(statusBody.ok, true);
-    assert.equal(statusBody.version, "1.6.4");
+    assert.equal(statusBody.version, "1.6.6");
     assert.equal(statusBody.api.configured, true);
     assert.equal(statusBody.bridge.online, true);
   } finally {

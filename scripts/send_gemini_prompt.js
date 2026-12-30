@@ -55,12 +55,6 @@ async (prompt, options = {}) => {
     };
   }
 
-  const escapeHtml = (value) =>
-    String(value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-
   const removeBlankClass = () => {
     try {
       if (textbox.classList && typeof textbox.classList.remove === "function") {
@@ -85,9 +79,11 @@ async (prompt, options = {}) => {
       }
     } catch {}
     try {
-      textbox.innerHTML = "";
+      while (textbox.firstChild) textbox.removeChild(textbox.firstChild);
     } catch {
-      textbox.textContent = "";
+      try {
+        textbox.textContent = "";
+      } catch {}
     }
   };
 
@@ -128,11 +124,19 @@ async (prompt, options = {}) => {
   let wroteDraft = false;
 
   const writeParagraphs = (value, inputType, data) => {
-    const html = String(value)
-      .split("\n")
-      .map((line) => (line === "" ? "<p><br></p>" : `<p>${escapeHtml(line)}</p>`))
-      .join("");
-    textbox.innerHTML = html;
+    while (textbox.firstChild) textbox.removeChild(textbox.firstChild);
+    const lines = String(value).split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const p = document.createElement("p");
+      if (line === "") {
+        const br = document.createElement("br");
+        p.appendChild(br);
+      } else {
+        p.textContent = line;
+      }
+      textbox.appendChild(p);
+    }
     removeBlankClass();
     wroteDraft = true;
     moveCursorToEnd();

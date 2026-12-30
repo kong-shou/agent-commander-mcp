@@ -8,6 +8,7 @@ import {
   releaseByJobKey,
   releaseLease,
 } from "./commander-leases.mjs";
+import { loadConfig } from "./commander-config.mjs";
 
 export class CdpClient {
   constructor(resolveWsUrl) {
@@ -213,11 +214,18 @@ function toIdSet(value) {
   return new Set([String(value)]);
 }
 
-function leaseBlocksGeminiTab(lease, tab, chatId, owner) {
+function leaseIsExpired(lease, nowMs = Date.now()) {
+  if (!lease || lease.expiresAt === undefined || lease.expiresAt === null) {
+    return false;
+  }
+  const expires = Date.parse(String(lease.expiresAt));
+  if (!Number.isFinite(expires)) return true;
+  return expires <= nowMs;
+}
+
+function leaseTargetsGeminiTab(lease, tab, chatId) {
   if (!lease || typeof lease !== "object") return false;
-  const leaseOwner = trimText(lease.conversationId);
-  if (!leaseOwner || leaseOwner === owner) return false;
-  const targetId = trimText(tab.targetId);
+  const targetId = trimText(tab && tab.targetId);
   const resourceKey = trimText(lease.resourceKey);
   const leaseTarget = trimText(lease.targetId);
   const leaseSession = trimText(lease.sessionId);
@@ -240,6 +248,16 @@ function leaseBlocksGeminiTab(lease, tab, chatId, owner) {
     return true;
   }
   return false;
+}
+
+function leaseBlocksGeminiTab(lease, tab, chatId, owner, options = {}) {
+  if (!leaseTargetsGeminiTab(lease, tab, chatId)) return false;
+  if (leaseIsExpired(lease)) return false;
+  const leaseOwner = trimText(lease.conversationId);
+  if (!leaseOwner) return false;
+  if (leaseOwner !== owner) return true;
+  if (!options || options.includeOwnActiveJobs !== true) return false;
+  return Boolean(trimText(lease.jobKey));
 }
 
 function geminiPickSuccess(target, sessionId) {
@@ -271,8 +289,11 @@ function geminiPickFailure(reason, extra = {}) {
  *   - isLeasedByOther(resourceKey, owner): optional lease predicate
  *
  * Default selection skips tabs/chatIds actively leased by ANOTHER
- * conversationId and prefers a free Gemini tab. When every existing tab is
- * busy it returns `{ ok: false, reason: "no_free_gemini_tab" }`.
+ * conversationId OR by the caller's own active jobKey lease, and prefers a
+ * free Gemini tab. When every existing tab is busy it returns
+ * `{ ok: false, reason: "no_free_gemini_tab" }`. Explicit targetId /
+ * urlContains / sessionId keeps the flexible switch / continue behavior for
+ * the caller's own leased sessions.
  */
 export function pickGeminiTarget(tabs, opts = {}) {
   const list = (Array.isArray(tabs) ? tabs : []).filter(
@@ -297,14 +318,17 @@ export function pickGeminiTarget(tabs, opts = {}) {
     : [];
   const occupiedTargets = toIdSet(options.occupiedTargetIds);
   const occupiedSessions = toIdSet(options.occupiedSessionIds);
-  const isBlocked = (tab, chatId) => {
+  const isBlocked = (tab, chatId, blockOptions = {}) => {
+    const includeOwnActiveJobs = blockOptions.includeOwnActiveJobs === true;
     const targetId = trimText(tab.targetId);
     if (targetId && occupiedTargets.has(targetId)) return true;
     if (chatId && occupiedSessions.has(chatId)) return true;
     for (const item of extraOccupied) {
       if (typeof item === "string") {
         if (item === targetId || (chatId && item === chatId)) return true;
-      } else if (leaseBlocksGeminiTab(item, tab, chatId, owner)) {
+      } else if (
+        leaseBlocksGeminiTab(item, tab, chatId, owner, { includeOwnActiveJobs })
+      ) {
         return true;
       }
     }
@@ -319,7 +343,9 @@ export function pickGeminiTarget(tabs, opts = {}) {
       } catch {}
     }
     for (const lease of leases) {
-      if (leaseBlocksGeminiTab(lease, tab, chatId, owner)) return true;
+      if (leaseBlocksGeminiTab(lease, tab, chatId, owner, { includeOwnActiveJobs })) {
+        return true;
+      }
     }
     return false;
   };
@@ -400,7 +426,12 @@ export function pickGeminiTarget(tabs, opts = {}) {
     return geminiPickSuccess(free[0], sessionId);
   }
 
-  const free = list.filter((tab) => !isBlocked(tab, extractGeminiChatId(tab.url)));
+  const free = list.filter(
+    (tab) =>
+      !isBlocked(tab, extractGeminiChatId(tab.url), {
+        includeOwnActiveJobs: true,
+      })
+  );
   if (!free.length) {
     return geminiPickFailure("no_free_gemini_tab", {
       total: list.length,
@@ -430,11 +461,25 @@ const GEMINI_EDITOR_READY_EXPR =
 export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const statusScriptPath = path.join(scriptsDir, "check_gemini_status.js");
   const sendScriptPath = path.join(scriptsDir, "send_gemini_prompt.js");
+  const authScriptPath = path.join(scriptsDir, "authorize_gemini_bridge.js");
   const Cdp = deps.CdpClient || CdpClient;
   const cdp = deps.cdp || new Cdp(() => getChromeWsUrl());
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
+  const loadConfigDep = typeof deps.loadConfig === "function" ? deps.loadConfig : loadConfig;
+
+  function summarizeBridgeAuth(authRes, warning) {
+    const src = authRes && typeof authRes === "object" ? authRes : {};
+    const out = {};
+    if (src.activated === true) out.activated = true;
+    if (src.alreadyActivated === true) out.alreadyActivated = true;
+    if (src.skipped === true) out.skipped = true;
+    if (src.sent === true) out.sent = true;
+    const warn = warning || (src.ok === false ? String(src.reason || "authorize_failed") : "");
+    if (warn) out.warning = String(warn).slice(0, 200);
+    return out;
+  }
 
   function leaseOwnerOf(args = {}) {
     return trimText(
@@ -598,7 +643,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     throw makeTargetError(
       picked.reason,
       picked.reason === "no_free_gemini_tab"
-        ? "All open Gemini tabs/chatIds are leased by other commanders (no_free_gemini_tab). Pass autoOpenTab:true to open a fresh /app tab."
+        ? "All open Gemini tabs/chatIds are actively leased (no_free_gemini_tab; includes the caller's own running jobs). Pass autoOpenTab:true to open a fresh /app tab."
         : `Gemini target unavailable: ${picked.reason}`,
       picked
     );
@@ -639,6 +684,20 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       throw err;
     }
     return { acquired: true, owner, jobKey, keys };
+  }
+
+  function releaseOwnLeasesForTarget(owner, target, sessionId) {
+    if (!owner || !target || !target.targetId) return;
+    const keys = new Set([`gemini-web:tab:${target.targetId}`]);
+    if (sessionId) keys.add(`gemini-web:chat:${sessionId}`);
+    try {
+      for (const lease of listActiveLeases()) {
+        if (lease.worker !== "gemini-web") continue;
+        if (lease.conversationId !== owner) continue;
+        if (!keys.has(lease.resourceKey)) continue;
+        releaseLease(lease.resourceKey, { conversationId: owner });
+      }
+    } catch {}
   }
 
   function releaseSwitchedLeases(provisional, args) {
@@ -729,6 +788,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       );
       let target = null;
       let sessionId = null;
+      let openedNewTab = false;
       let provisional;
       const maxAttempts = canRetrySelection ? 3 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -750,12 +810,18 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           throw err;
         }
         target = resolved.target;
+        openedNewTab =
+          resolved.created === true &&
+          (args.newChat === true || args.autoOpenTab === true);
         sessionId =
           resolved.sessionId ||
           extractGeminiChatId(target.url) ||
           trimText(args.sessionId) ||
           null;
         try {
+          if (!canRetrySelection) {
+            releaseOwnLeasesForTarget(leaseOwnerOf(args), target, sessionId);
+          }
           provisional = acquireProvisionalLeases(
             args,
             target,
@@ -793,6 +859,95 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         provisional.acquired = false;
         provisional.keys = [];
       };
+      let bridgeAuth = null;
+      let cfg = {};
+      try {
+        cfg = loadConfigDep() || {};
+      } catch {
+        cfg = {};
+      }
+      const bridgeAuthEnabled = cfg?.workers?.geminiWeb?.autoAuthorizeBridge !== false;
+      const shouldAuthorizeBridge =
+        args.dryRun !== true &&
+        args.autoAuthorizeBridge !== false &&
+        bridgeAuthEnabled &&
+        (openedNewTab === true || args.autoAuthorizeBridge === true);
+      if (shouldAuthorizeBridge) {
+        try {
+          const authFnSrc = read(authScriptPath);
+          const rawAuthTimeout = Number(args.authorizeTimeoutMs);
+          const authTimeoutMs =
+            Number.isFinite(rawAuthTimeout) && rawAuthTimeout > 0
+              ? Math.min(120000, Math.max(5000, rawAuthTimeout))
+              : 45000;
+          let authRes = await evaluate(
+            cdp,
+            targetId,
+            `(${authFnSrc})(${JSON.stringify({ dryRun: false })})`,
+            authTimeoutMs
+          );
+          bridgeAuth = summarizeBridgeAuth(authRes);
+          if (authRes && authRes.ok === false) {
+            bridgeAuth = summarizeBridgeAuth(authRes, String(authRes.reason || "authorize_failed"));
+          }
+          if (authRes && authRes.sessionId) {
+            sessionId = String(authRes.sessionId);
+          }
+          if (authRes && authRes.sent === true) {
+            const rawAuthWait = Number(args.authWaitMs);
+            const authWaitMs =
+              Number.isFinite(rawAuthWait) && rawAuthWait >= 0
+                ? Math.min(120000, rawAuthWait)
+                : 25000;
+            const rawAuthPoll = Number(args.authPollMs);
+            const authPollMs =
+              Number.isFinite(rawAuthPoll) && rawAuthPoll > 0
+                ? Math.min(5000, rawAuthPoll)
+                : 300;
+            const authDeadline = Date.now() + authWaitMs;
+            let authReady = false;
+            let statusFnSrc = "";
+            try {
+              statusFnSrc = read(statusScriptPath);
+            } catch {}
+            while (true) {
+              if (statusFnSrc) {
+                try {
+                  const st = await evaluate(
+                    cdp,
+                    targetId,
+                    `(${statusFnSrc})(${JSON.stringify({ includeQuota: false })})`,
+                    12000
+                  );
+                  const state = st && typeof st === "object" ? String(st.state || "") : "";
+                  if (
+                    state === "idle" &&
+                    st &&
+                    st.textboxReady !== false &&
+                    st.hasDraft !== true
+                  ) {
+                    authReady = true;
+                    break;
+                  }
+                } catch {}
+              }
+              if (Date.now() >= authDeadline) break;
+              await wait(Math.min(authPollMs, Math.max(0, authDeadline - Date.now())));
+            }
+            if (!authReady) {
+              bridgeAuth = {
+                ...(bridgeAuth || {}),
+                warning: (bridgeAuth && bridgeAuth.warning) || "auth_wait_timeout",
+              };
+            }
+          }
+        } catch (err) {
+          bridgeAuth = summarizeBridgeAuth(
+            null,
+            `authorize_error: ${String(err?.message || err).slice(0, 160)}`
+          );
+        }
+      }
       const options = {
         dryRun: Boolean(args.dryRun),
         clearExisting: args.clearExisting !== false,
@@ -818,6 +973,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           targetId,
           ...(sessionId ? { sessionId } : {}),
           ...(data && typeof data === "object" ? data : { ok: false }),
+          ...(bridgeAuth ? { bridgeAuth } : {}),
         };
       }
       let finalSessionId =
@@ -857,6 +1013,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         ...data,
         sessionId: sessionId || null,
         ...(provisional.acquired ? { leaseJobKey: provisional.jobKey } : {}),
+        ...(bridgeAuth ? { bridgeAuth } : {}),
       };
     },
     close() {

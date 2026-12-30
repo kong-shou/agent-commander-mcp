@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 /**
- * Cross-process runtime leases for agent-commander (v1.6.4).
+ * Cross-process runtime leases for agent-commander (v1.6.5).
  *
  * Leases are deliberately TEMPORARY (default TTL 30 minutes): they only
  * protect active dispatches from concurrent Commanders picking the same
@@ -154,8 +154,14 @@ function isActiveLease(lease, nowMs) {
 /**
  * Acquire (or refresh) an exclusive runtime lease.
  *
- * Returns the saved lease record on success, or `null` when the same
- * resourceKey is actively leased by a different conversationId.
+ * Active leases are protected by owner + jobKey:
+ *   - another conversationId never overwrites an active lease;
+ *   - the same conversationId may refresh its own active lease when it has
+ *     the same jobKey, or when the incoming acquire carries no jobKey
+ *     (the existing jobKey marker is preserved);
+ *   - a different active jobKey conflicts and returns `null`.
+ *
+ * Returns the saved lease record on success, or `null` on conflict.
  */
 export function acquireLease(input = {}, opts = {}) {
   const resourceKey = String(input.resourceKey || "").trim();
@@ -185,17 +191,36 @@ export function acquireLease(input = {}, opts = {}) {
 
   return withLeases((state) => {
     const matching = state.leases.filter((lease) => lease.resourceKey === resourceKey);
-    const conflict = matching.find(
-      (lease) => isActiveLease(lease, now) && lease.conversationId !== conversationId
+    const activeMatching = matching.filter((lease) => isActiveLease(lease, now));
+    const sameOwnerActive = activeMatching.find(
+      (lease) => String(lease.conversationId || "").trim() === conversationId
     );
+    const conflict = activeMatching.find((lease) => {
+      const leaseOwner = String(lease.conversationId || "").trim();
+      if (leaseOwner !== conversationId) return true;
+      if (!jobKey) return false;
+      const leaseJobKey =
+        lease.jobKey !== undefined && lease.jobKey !== null
+          ? String(lease.jobKey).trim()
+          : "";
+      if (!leaseJobKey) return false;
+      return leaseJobKey !== jobKey;
+    });
     if (conflict) return null;
+    const existingJobKey =
+      sameOwnerActive &&
+      sameOwnerActive.jobKey !== undefined &&
+      sameOwnerActive.jobKey !== null
+        ? String(sameOwnerActive.jobKey).trim()
+        : "";
+    const effectiveJobKey = jobKey || existingJobKey;
     const record = {
       resourceKey,
       worker,
       ...(targetId ? { targetId } : {}),
       ...(sessionId ? { sessionId } : {}),
       conversationId,
-      ...(jobKey ? { jobKey } : {}),
+      ...(effectiveJobKey ? { jobKey: effectiveJobKey } : {}),
       acquiredAt,
       expiresAt,
     };

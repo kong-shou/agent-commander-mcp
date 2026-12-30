@@ -30,6 +30,15 @@ description: >-
 2. **禁亲包大施工与大验收**：后端与测试派 `deepseek`，前端与页面派 `gemini-web`，画图与代码分析派 `doubao`，代码审校派 `api_agent(role="reviewer")`，完工核验派 `api_agent(role="judge")`；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。
 3. **默认精简省 Token**：MCP 查询默认精简（无必要不传 `verbose:true`）；`worker_send` 返回 `wake.armed=true` 立即停手等自动唤醒，禁止原地轮询。
 
+## 同平台并发多会话用法（v1.6.5）
+
+可同时派发多个任务，全部完工通知都会送达本会话：
+
+- **`deepseek`**：天然全并发；每次 `worker_send` 自动新建独立 `sessionId` 并同时接收全部完工通知；续聊旧会话传 `sessionId`。
+- **`gemini-web`**：支持同一主管并发开多个会话并同时接收全部完工通知。默认不传 `sessionId` / `newChat` / `targetId` 时自动避开正忙标签页（**包括自己名下正在跑的活跃任务**）挑空闲页；`newChat: true` 强制新开 `/app` 对话；`autoOpenTab: true` 在现有标签页全忙时自动新开；续聊或切换指定会话传永久 `sessionId`（URL `/app/<chatId>`）。完工后租约自动释放，可随时复用或切换。
+- **Gemini-Bridge 自动授权（v1.6.6）**：`gemini-web` 新开 `/app` 会话（`newChat` / `autoOpenTab`）时默认自动点击悬浮岛连接按钮并发送会话票据，收到首轮授权回复后再发正式任务；传 `autoAuthorizeBridge: false` 可跳过，配置 `workers.geminiWeb.autoAuthorizeBridge` 默认 `true`。
+- **`doubao`**：支持多会话并发派发（操作锁防抢路由），但受单窗口 SPA 限制，同时只有一个前台会话的 DOM 可实时读取完工，后台会话需切回前台时检测。
+
 1. 调 `worker_list`：确认各助手是否可用及当前是否在忙。
 2. 拆分任务并按专长派活：
    - 画图 / 配图 / 分析代码 → `doubao`

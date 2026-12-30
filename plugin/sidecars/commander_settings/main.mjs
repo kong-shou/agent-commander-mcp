@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Agent Commander native settings sidecar (Antigravity plugin, v1.6.4).
+ * Agent Commander native settings sidecar (Antigravity plugin, v1.6.6).
  *
  * Routes (aligned with web/index.html):
  *   GET  /                 -> web/index.html (text/html; charset=utf-8)
@@ -32,7 +32,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WEB_DIR = path.join(__dirname, "web");
 const DEFAULT_PORT = 4789;
 const DEFAULT_HOST = "127.0.0.1";
-const VERSION = "1.6.4";
+const VERSION = "1.6.6";
 const MAX_BODY_BYTES = 1024 * 1024;
 
 function isPlainObject(value) {

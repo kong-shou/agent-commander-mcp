@@ -72,6 +72,7 @@ const RAW_DEFAULT_CONFIG = {
       autoContinueOnToolLimit: false,
       maxToolLimitContinues: 3,
       judgeBeforeContinue: true,
+      autoAuthorizeBridge: true,
     },
   },
   policy: {
@@ -413,6 +414,13 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         "judgeBeforeContinue",
         dst.judgeBeforeContinue,
         "workers.geminiWeb.judgeBeforeContinue",
+        strict
+      );
+      dst.autoAuthorizeBridge = readBool(
+        src,
+        "autoAuthorizeBridge",
+        dst.autoAuthorizeBridge,
+        "workers.geminiWeb.autoAuthorizeBridge",
         strict
       );
     }

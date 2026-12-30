@@ -93,15 +93,40 @@ test("leases.json: env override, acquire/conflict/release, releaseByJobKey, and 
     );
     assert.equal(listActiveLeases()[0].conversationId, "conv-1");
 
+    assert.equal(
+      acquireLease({
+        resourceKey: "gemini-web:tab:T1",
+        worker: "gemini-web",
+        targetId: "T1",
+        sessionId: "chatA",
+        conversationId: "conv-1",
+        jobKey: "job-2",
+      }),
+      null,
+      "same conversation must not overwrite an active lease for a different jobKey"
+    );
+    assert.equal(listActiveLeases()[0].jobKey, "job-1");
+    assert.equal(listActiveLeases().length, 1);
+
     const refreshed = acquireLease({
       resourceKey: "gemini-web:tab:T1",
       worker: "gemini-web",
       targetId: "T1",
       sessionId: "chatA",
       conversationId: "conv-1",
-      jobKey: "job-2",
+      jobKey: "job-1",
     });
-    assert.equal(refreshed.jobKey, "job-2");
+    assert.equal(refreshed.jobKey, "job-1");
+    assert.equal(listActiveLeases().length, 1);
+
+    const refreshedWithoutJobKey = acquireLease({
+      resourceKey: "gemini-web:tab:T1",
+      worker: "gemini-web",
+      targetId: "T1",
+      sessionId: "chatA",
+      conversationId: "conv-1",
+    });
+    assert.equal(refreshedWithoutJobKey.jobKey, "job-1");
     assert.equal(listActiveLeases().length, 1);
 
     assert.equal(releaseLease("gemini-web:tab:T1", { conversationId: "conv-2" }), false);
@@ -359,6 +384,9 @@ function createGeminiFake({ tabs = [] } = {}) {
   const evalInTarget = async (cdpArg, targetId, expression) => {
     evalCalls.push({ targetId, expression });
     const state = targetState.get(targetId) || { href: "", title: "Gemini" };
+    if (String(expression).includes("activate-connector")) {
+      return { ok: true, skipped: true, reason: "bridge_button_not_found" };
+    }
     if (String(expression).includes("const tb = document.querySelector")) {
       return { ready: true, href: state.href, title: state.title };
     }
@@ -494,6 +522,275 @@ test("gemini-web adapter: all tabs busy returns no_free_gemini_tab, autoOpenTab 
     assert.equal(fake.createCalls[0].url, "https://gemini.google.com/app");
     assert.equal(opened.targetId, "new-1");
     assert.equal(listActiveLeases().some((lease) => lease.jobKey === "job-auto" && lease.conversationId === "my-conv"), true);
+    adapter.close();
+  });
+});
+
+test("gemini-web v1.6.5: default dispatch avoids the same supervisor's own active jobKey tab", async () => {
+  await withTempLeaseEnv("acm-gemini-own-busy-", async () => {
+    const tabs = [
+      { targetId: "tab-a", url: "https://gemini.google.com/app/chat-a", title: "Gemini" },
+      { targetId: "tab-b", url: "https://gemini.google.com/app/chat-b", title: "Gemini" },
+    ];
+    acquireLease({
+      resourceKey: "gemini-web:tab:tab-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:chat-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+
+    const picked = pickGeminiTarget(tabs, {
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(picked.ok, true);
+    assert.equal(picked.targetId, "tab-b");
+    assert.equal(picked.sessionId, "chat-b");
+
+    const fake = createGeminiFake({ tabs });
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      sleep: async () => {},
+    });
+    const sent = await adapter.send({
+      prompt: "second task",
+      conversationId: "conv-1",
+      jobKey: "job-2",
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.targetId, "tab-b");
+    assert.equal(sent.sessionId, "chat-b");
+    const leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:tab:tab-b" &&
+          lease.jobKey === "job-2" &&
+          lease.conversationId === "conv-1"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:tab:tab-a" &&
+          lease.jobKey === "job-1" &&
+          lease.conversationId === "conv-1"
+      ),
+      true,
+      "first job's lease stays intact"
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web v1.6.5: only own leased tab returns no_free_gemini_tab and autoOpenTab opens /app", async () => {
+  await withTempLeaseEnv("acm-gemini-own-only-", async () => {
+    const tabs = [
+      { targetId: "tab-a", url: "https://gemini.google.com/app/chat-a", title: "Gemini" },
+    ];
+    acquireLease({
+      resourceKey: "gemini-web:tab:tab-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:chat-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+
+    const picked = pickGeminiTarget(tabs, {
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(picked.ok, false);
+    assert.equal(picked.reason, "no_free_gemini_tab");
+
+    const fake = createGeminiFake({ tabs });
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      sleep: async () => {},
+    });
+    const busy = await adapter.send({
+      prompt: "second task",
+      conversationId: "conv-1",
+      jobKey: "job-2",
+    });
+    assert.equal(busy.ok, false);
+    assert.equal(busy.reason, "no_free_gemini_tab");
+    assert.equal(fake.createCalls.length, 0);
+
+    const opened = await adapter.send({
+      prompt: "second task",
+      conversationId: "conv-1",
+      jobKey: "job-2",
+      autoOpenTab: true,
+    });
+    assert.equal(opened.ok, true);
+    assert.equal(fake.createCalls.length, 1);
+    assert.equal(fake.createCalls[0].url, "https://gemini.google.com/app");
+    assert.equal(opened.targetId, "new-1");
+    const leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:new-1" && lease.jobKey === "job-2"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tab-a" && lease.jobKey === "job-1"
+      ),
+      true
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web v1.6.5: explicit sessionId/targetId is not blocked by the same supervisor's lease", async () => {
+  await withTempLeaseEnv("acm-gemini-explicit-own-", async () => {
+    const tabs = [
+      { targetId: "tab-a", url: "https://gemini.google.com/app/chat-a", title: "Gemini" },
+      { targetId: "tab-b", url: "https://gemini.google.com/app/chat-b", title: "Gemini" },
+    ];
+    acquireLease({
+      resourceKey: "gemini-web:tab:tab-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:chat-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+
+    const bySession = pickGeminiTarget(tabs, {
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(bySession.ok, true);
+    assert.equal(bySession.targetId, "tab-a");
+    const byTarget = pickGeminiTarget(tabs, {
+      targetId: "tab-a",
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(byTarget.ok, true);
+    assert.equal(byTarget.targetId, "tab-a");
+
+    const fake = createGeminiFake({ tabs });
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      sleep: async () => {},
+    });
+    const sentByTarget = await adapter.send({
+      prompt: "continue via targetId",
+      targetId: "tab-a",
+      conversationId: "conv-1",
+      jobKey: "job-2",
+    });
+    assert.equal(sentByTarget.ok, true);
+    assert.equal(sentByTarget.targetId, "tab-a");
+    assert.equal(sentByTarget.sessionId, "chat-a");
+    assert.equal(
+      listActiveLeases().some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tab-a" && lease.jobKey === "job-2"
+      ),
+      true
+    );
+
+    const sentBySession = await adapter.send({
+      prompt: "continue via sessionId",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-3",
+    });
+    assert.equal(sentBySession.ok, true);
+    assert.equal(sentBySession.targetId, "tab-a");
+    assert.equal(sentBySession.sessionId, "chat-a");
+    adapter.close();
+  });
+});
+
+test("gemini-web v1.6.5: releasing the active lease makes the tab selectable again", async () => {
+  await withTempLeaseEnv("acm-gemini-own-release-", async () => {
+    const tabs = [
+      { targetId: "tab-a", url: "https://gemini.google.com/app/chat-a", title: "Gemini" },
+      { targetId: "tab-b", url: "https://gemini.google.com/app/chat-b", title: "Gemini" },
+    ];
+    acquireLease({
+      resourceKey: "gemini-web:tab:tab-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:chat-a",
+      worker: "gemini-web",
+      targetId: "tab-a",
+      sessionId: "chat-a",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+    });
+    const busyPick = pickGeminiTarget(tabs, {
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(busyPick.ok, true);
+    assert.equal(busyPick.targetId, "tab-b");
+
+    assert.equal(releaseByJobKey("job-1"), true);
+    const reused = pickGeminiTarget(tabs, {
+      conversationId: "conv-1",
+      leases: listActiveLeases(),
+    });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.targetId, "tab-a");
+    assert.equal(reused.sessionId, "chat-a");
+
+    const fake = createGeminiFake({ tabs });
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      sleep: async () => {},
+    });
+    const sent = await adapter.send({
+      prompt: "reuse tab-a",
+      conversationId: "conv-1",
+      jobKey: "job-2",
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.targetId, "tab-a");
+    assert.equal(sent.sessionId, "chat-a");
     adapter.close();
   });
 });

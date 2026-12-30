@@ -10,6 +10,7 @@ import "./deepseek.test.mjs";
 import "./server.test.mjs";
 import "./pipeline-snapshot.test.mjs";
 import "./gemini-scripts.test.mjs";
+import "./gemini-bridge-auth.test.mjs";
 import "./commander-config.test.mjs";
 import "./api-worker.test.mjs";
 import "./commander-jobs.test.mjs";

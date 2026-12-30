@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>agent-commander-mcp v1.5.0 — 全链路多智能体指挥官架构展示</title>
+<title>agent-commander-mcp v1.6.5 — 全链路多智能体指挥官架构展示</title>
 <style>
   :root {
     --bg: #080b12;
@@ -25,6 +25,7 @@
     --glow-cyan: rgba(56, 189, 248, 0.18);
     --glow-indigo: rgba(129, 140, 248, 0.18);
     --glow-emerald: rgba(52, 211, 153, 0.16);
+    --glow-purple: rgba(192, 132, 252, 0.18);
     --shadow: 0 12px 36px rgba(0, 0, 0, 0.36);
     --radius: 14px;
     --radius-sm: 9px;
@@ -53,6 +54,7 @@
     --glow-cyan: rgba(2, 132, 199, 0.10);
     --glow-indigo: rgba(79, 70, 229, 0.10);
     --glow-emerald: rgba(5, 150, 105, 0.10);
+    --glow-purple: rgba(124, 58, 237, 0.10);
     --shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
   }
 
@@ -128,6 +130,7 @@
   .badge.cyan { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 38%, transparent); background: var(--glow-cyan); }
   .badge.emerald { color: var(--emerald); border-color: color-mix(in srgb, var(--emerald) 38%, transparent); background: var(--glow-emerald); }
   .badge.indigo { color: var(--indigo); border-color: color-mix(in srgb, var(--indigo) 38%, transparent); background: var(--glow-indigo); }
+  .badge.purple { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 38%, transparent); background: var(--glow-purple); }
   .badge.amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 38%, transparent); background: color-mix(in srgb, var(--amber) 12%, transparent); }
   .badge.rose { color: var(--rose); border-color: color-mix(in srgb, var(--rose) 38%, transparent); background: color-mix(in srgb, var(--rose) 12%, transparent); }
 
@@ -339,14 +342,14 @@
   }
   .topo-svg-wrap {
     flex: 1;
-    min-height: 455px;
+    min-height: 510px;
     position: relative;
     padding: 8px;
   }
   svg#topoSvg {
     width: 100%;
     height: 100%;
-    min-height: 440px;
+    min-height: 495px;
     display: block;
     user-select: none;
   }
@@ -378,6 +381,8 @@
   }
   .topo-edge.return-edge.active { stroke: var(--emerald); }
   .topo-edge.warn-edge.active { stroke: var(--amber); }
+  .topo-edge.purple-edge.active { stroke: var(--purple); }
+  .topo-edge.rose-edge.active { stroke: var(--rose); }
   @keyframes dashFlow { to { stroke-dashoffset: -22; } }
 
   .step-progress {
@@ -413,6 +418,8 @@
   }
   .log-item.ret { border-left-color: var(--emerald); }
   .log-item.warn { border-left-color: var(--amber); }
+  .log-item.api { border-left-color: var(--purple); }
+  .log-item.err { border-left-color: var(--rose); }
   .log-meta {
     display: flex;
     justify-content: space-between;
@@ -459,6 +466,76 @@
   .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
   .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+  .gate-banner {
+    margin-bottom: 16px;
+    padding: 16px 18px;
+    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--rose) 42%, var(--border));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--rose) 8%, var(--bg-card)), color-mix(in srgb, var(--amber) 6%, var(--bg-card)));
+    box-shadow: var(--shadow);
+  }
+  .gate-grid {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 16px;
+    align-items: start;
+    margin-top: 10px;
+  }
+  .gate-rules {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    font-size: 12px;
+  }
+  .gate-rule {
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--bg-code) 88%, transparent);
+    border: 1px solid var(--border);
+    line-height: 1.45;
+  }
+  .gate-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12px;
+  }
+  .gate-check-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--bg-code) 88%, transparent);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.2s;
+  }
+  .gate-check-item:hover { border-color: var(--amber); }
+  .gate-check-item input { margin-top: 3px; accent-color: var(--emerald); }
+  .role-card.api-role { grid-column: 1 / -1; border-style: dashed; border-color: color-mix(in srgb, var(--purple) 42%, var(--border)); }
+  .role-card.api-role.matched { border-style: solid; border-color: var(--purple); background: color-mix(in srgb, var(--bg-code) 84%, var(--purple) 16%); box-shadow: 0 8px 24px var(--glow-purple); }
+  .sidecar-strip-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    background: var(--bg-code);
+    font-size: 12px;
+  }
+  .sidecar-num { font-family: var(--font-mono); font-size: 10.5px; font-weight: 800; color: var(--purple); }
+  .sidecar-name { font-weight: 700; font-size: 12.5px; margin: 2px 0 3px; color: var(--text); }
+  .sidecar-sub { font-size: 11.2px; color: var(--text-muted); line-height: 1.4; }
+  .note-strip {
+    font-size: 12px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--indigo) 10%, var(--bg-code));
+    border: 1px solid color-mix(in srgb, var(--indigo) 30%, transparent);
+    color: var(--text-muted);
+    margin-top: 14px;
+    line-height: 1.5;
+  }
 
   .meter-bar {
     height: 10px;
@@ -597,7 +674,9 @@
   }
   .sm-box.active { border-color: var(--cyan); box-shadow: 0 0 18px var(--glow-cyan); }
   .sm-box.done { border-color: var(--emerald); background: color-mix(in srgb, var(--bg-code) 86%, var(--emerald) 14%); }
-  .sm-box.skipped { border-color: var(--amber); opacity: 0.65; }
+  .sm-box.skipped { border-color: var(--amber); opacity: 0.72; }
+  .sm-box.retry { border-color: var(--purple); background: color-mix(in srgb, var(--bg-code) 85%, var(--purple) 15%); }
+  .sm-box.abort { border-color: var(--rose); background: color-mix(in srgb, var(--bg-code) 85%, var(--rose) 15%); }
   .sm-num { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); }
   .sm-title { font-weight: 700; font-size: 13px; margin: 3px 0; }
   .sm-sub { font-size: 11.5px; color: var(--text-muted); }
@@ -665,12 +744,12 @@
   .switch.on::after { left: 20px; background: var(--cyan); }
 
   @media (max-width: 1060px) {
-    .hero-grid, .topo-layout, .grid-2 { grid-template-columns: 1fr; }
-    .grid-4, .sm-steps { grid-template-columns: repeat(2, 1fr); }
+    .hero-grid, .topo-layout, .grid-2, .gate-grid { grid-template-columns: 1fr; }
+    .grid-4, .sm-steps, .grid-5 { grid-template-columns: repeat(2, 1fr); }
     .grid-3 { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 640px) {
-    .grid-4, .grid-3, .sm-steps, .kpi-grid { grid-template-columns: 1fr; }
+    .grid-4, .grid-3, .grid-5, .sm-steps, .kpi-grid, .gate-rules { grid-template-columns: 1fr; }
     .hero { padding: 20px; }
     .container { padding: 18px 14px 60px; }
   }
@@ -693,18 +772,18 @@
       <div>
         <div class="brand-title">
           agent-commander-mcp
-          <span class="badge cyan">v1.5.0</span>
+          <span class="badge cyan">v1.6.5</span>
           <span class="badge emerald">Zero-Dep</span>
         </div>
       </div>
     </a>
     <nav class="nav-links">
       <a href="#topology">全链路沙盘</a>
-      <a href="#compact-lab">紧凑输出实验室</a>
-      <a href="#router-playground">路由与工具构造</a>
+      <a href="#compact-lab">紧凑输出 &amp; API</a>
+      <a href="#router-playground">硬门禁 &amp; 工具构造</a>
       <a href="#bridge-target">DSH桥 &amp; 豆包选页</a>
-      <a href="#inbox-wake">双通道防重唤醒</a>
-      <a href="#modules">模块全景</a>
+      <a href="#inbox-wake">唤醒 &amp; 续跑状态机</a>
+      <a href="#modules">模块 &amp; 设置页</a>
     </nav>
     <div class="top-actions">
       <button class="btn sm" id="themeToggleBtn" title="切换浅色/深色主题">☀ 光学白昼</button>
@@ -721,20 +800,22 @@
       <div>
         <div class="hero-tags">
           <span class="badge cyan">stdio JSON-RPC 2.0 MCP</span>
-          <span class="badge indigo">Node.js &gt;= 22 Built-ins Only</span>
+          <span class="badge purple">opencode-go API Micro-Agents</span>
+          <span class="badge amber">Judge AutoGate</span>
+          <span class="badge emerald">jobs.json 持久化</span>
+          <span class="badge indigo">leases.json 多主管租约</span>
           <span class="badge emerald">DSH Bridge v1.1.3</span>
-          <span class="badge amber">Exactly-Once Auto-Wake</span>
+          <span class="badge cyan">Exactly-Once Auto-Wake</span>
+          <span class="badge">Node.js &gt;= 22</span>
         </div>
         <h1>单指挥官统一调度多端 AI：<br /><span class="grad">完整端到端协作链路</span></h1>
         <p class="hero-sub">
-          <code>agent-commander-mcp v1.5.0</code> 是一个零第三方依赖的本地统一 stdio MCP 服务，将
-          <strong>Antigravity 指挥官</strong> 与 <strong>Gemini Web、豆包桌面端、DeepSeek Harness (dsh)、Codex CLI</strong>
-          打通为一条「按专长自动派活 → 一键工作区/权限拉满 → 紧凑单行 JSON 低 Token 回传 → 双通道防重自动唤醒」的闭环流水线。
+          <code>agent-commander-mcp v1.6.5</code> 是零第三方依赖的本地统一 stdio MCP 服务，在原有四端执行专员（<strong>Gemini Web、豆包桌面端、DeepSeek Harness、Codex CLI</strong>）之上新增 <strong>API 微代理层</strong>（<code>scout / judge / reviewer / ask</code>）、<code>config.json</code> 热加载配置中心与原生设置页 Sidecar、<code>jobs.json</code> 重启恢复持久化、<code>leases.json</code> 跨进程多主管租约并发隔离、以及 <code>Judge autoGate</code> 与 Gemini <code>tool_limit</code> 硬信号自动续跑闭环。
         </p>
         <div class="hero-cta">
           <a class="btn primary" href="#topology">进入全链路交互沙盘 ↓</a>
-          <a class="btn" href="#compact-lab">体验 v1.5.0 紧凑输出对比</a>
-          <a class="btn" href="#router-playground">MCP 工具构造器</a>
+          <a class="btn" href="#compact-lab">紧凑输出 &amp; 微代理省 Token</a>
+          <a class="btn" href="#router-playground">硬门禁 &amp; MCP 构造器</a>
         </div>
       </div>
 
@@ -745,19 +826,19 @@
           <div class="kpi-sub">WebSocket / fetch / node:test</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-val">4 Workers</div>
-          <div class="kpi-lbl">CDP + HTTP Bridge + Native CLI</div>
-          <div class="kpi-sub">gemini / doubao / deepseek / codex</div>
+          <div class="kpi-val">4+1 层</div>
+          <div class="kpi-lbl">4 端执行专员 + API 微代理层</div>
+          <div class="kpi-sub">gemini / doubao / dsh / codex + api_agent</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-val">~68% ↓</div>
-          <div class="kpi-lbl">v1.5.0 默认紧凑输出 Token 压缩</div>
-          <div class="kpi-sub">compactValue + 1200字尾截断</div>
+          <div class="kpi-val">3 Stores</div>
+          <div class="kpi-lbl">原子锁 + tmp rename 状态三件套</div>
+          <div class="kpi-sub">inbox / jobs / leases (+ config.json)</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-val">2-Channel</div>
-          <div class="kpi-lbl">Hook 注入 + 4s 闲置泵精确一次</div>
-          <div class="kpi-sub">inbox.json 原子锁 + 消费抑制</div>
+          <div class="kpi-val">AutoGate</div>
+          <div class="kpi-lbl">防重唤醒 · 自动打回 · 并发隔离</div>
+          <div class="kpi-sub">Hook + 4s 泵 · tool_limit CONTINUE</div>
         </div>
       </div>
     </div>
@@ -768,9 +849,9 @@
   <section id="topology">
     <div class="sec-head">
       <div>
-        <div class="sec-kicker">01 · End-to-End Pipeline Simulator</div>
+        <div class="sec-kicker">01 · End-to-End Pipeline Simulator (v1.6.5)</div>
         <h2 class="sec-title">全链路动态拓扑与实时推演沙盘</h2>
-        <p class="sec-desc">选择任意真实业务场景点击「运行链路推演」，观察数据包沿 JSON-RPC、CDP、DSH Bridge 与双通道收件箱流动；点击任意架构节点可查看源码职责与 v1.5.0 细节。</p>
+        <p class="sec-desc">新增 API 微代理层（<code>api-worker.mjs</code>）、<code>jobs.json</code> 重启恢复监控与 <code>leases.json</code> 跨进程租约节点；点击场景体验多主管并发多开、<code>Judge autoGate</code> 自动打回、权限弹窗早醒过滤与 <code>tool_limit</code> 硬信号续跑全流程。</p>
       </div>
     </div>
 
@@ -791,13 +872,16 @@
         </div>
 
         <div class="topo-svg-wrap">
-          <svg id="topoSvg" viewBox="0 0 820 460" role="img" aria-label="agent-commander-mcp v1.5.0 全链路拓扑图">
+          <svg id="topoSvg" viewBox="0 0 900 545" role="img" aria-label="agent-commander-mcp v1.6.5 全链路拓扑图">
             <defs>
               <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--cyan)" />
               </marker>
               <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--emerald)" />
+              </marker>
+              <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--purple)" />
               </marker>
               <marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
                 <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--text-dim)" />
@@ -808,106 +892,146 @@
               </filter>
             </defs>
 
-            <text x="20" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">COMMANDER LAYER</text>
-            <text x="268" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">MCP ORCHESTRATOR (v1.5.0)</text>
-            <text x="580" y="22" font-size="10.5" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">SPECIALIZED WORKERS</text>
+            <text x="18" y="22" font-size="10.2" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">COMMANDER &amp; HOOK LAYER</text>
+            <text x="248" y="22" font-size="10.2" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">MCP ORCHESTRATOR &amp; STATE (v1.6.5)</text>
+            <text x="616" y="22" font-size="10.2" font-weight="700" fill="var(--text-dim)" font-family="var(--font-mono)">WORKERS &amp; API MICRO-AGENTS</text>
 
-            <path id="edge-cmd-mcp" class="topo-edge" d="M 196 140 C 232 140, 232 140, 268 140" marker-end="url(#arrowMuted)" />
-            <path id="edge-mcp-gemini" class="topo-edge" d="M 484 105 C 532 105, 532 68, 578 68" marker-end="url(#arrowMuted)" />
-            <path id="edge-mcp-doubao" class="topo-edge" d="M 484 130 C 530 130, 530 148, 578 148" marker-end="url(#arrowMuted)" />
-            <path id="edge-mcp-deepseek" class="topo-edge" d="M 484 156 C 530 156, 530 228, 578 228" marker-end="url(#arrowMuted)" />
-            <path id="edge-mcp-codex" class="topo-edge" d="M 484 176 C 526 176, 526 306, 578 306" marker-end="url(#arrowMuted)" />
+            <path id="edge-cmd-mcp" class="topo-edge" d="M 196 125 L 248 125" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-gemini" class="topo-edge" d="M 540 88 C 578 88, 578 72, 616 72" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-doubao" class="topo-edge" d="M 540 116 C 578 116, 578 160, 616 160" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-deepseek" class="topo-edge" d="M 540 144 C 578 144, 578 246, 616 246" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-codex" class="topo-edge" d="M 540 166 C 572 166, 572 328, 616 328" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-api" class="topo-edge purple-edge" d="M 540 182 C 564 182, 564 416, 616 416" marker-end="url(#arrowMuted)" />
 
-            <path id="edge-mcp-inbox" class="topo-edge return-edge" d="M 376 206 L 376 286" marker-end="url(#arrowMuted)" />
-            <path id="edge-inbox-hook" class="topo-edge return-edge" d="M 278 332 C 235 332, 235 378, 196 378" marker-end="url(#arrowMuted)" />
-            <path id="edge-inbox-pump" class="topo-edge warn-edge" d="M 376 364 L 376 392" marker-end="url(#arrowMuted)" />
-            <path id="edge-hook-cmd" class="topo-edge return-edge" d="M 108 342 L 108 206" marker-end="url(#arrowMuted)" />
-            <path id="edge-pump-cmd" class="topo-edge warn-edge" d="M 278 424 C 195 424, 150 412, 150 206" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-jobs" class="topo-edge warn-edge" d="M 314 192 L 314 218" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-leases" class="topo-edge purple-edge" d="M 474 192 L 474 218" marker-end="url(#arrowMuted)" />
+            <path id="edge-mcp-inbox" class="topo-edge return-edge" d="M 394 192 L 394 332" marker-end="url(#arrowMuted)" />
+            <path id="edge-jobs-inbox" class="topo-edge warn-edge" d="M 314 296 L 314 332" marker-end="url(#arrowMuted)" />
+            <path id="edge-leases-inbox" class="topo-edge rose-edge" d="M 474 296 L 474 332" marker-end="url(#arrowMuted)" />
 
-            <text x="206" y="131" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">stdio RPC</text>
-            <text x="494" y="76" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CDP</text>
-            <text x="494" y="138" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CDP:9223</text>
-            <text x="490" y="216" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">HTTP:8788</text>
-            <text x="494" y="294" font-size="9.5" fill="var(--text-dim)" font-family="var(--font-mono)">CLI exec</text>
-            <text x="384" y="252" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">write event</text>
-            <text x="16" y="276" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">injectSteps</text>
-            <text x="180" y="438" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">4s IDLE → agentapi send-message</text>
+            <path id="edge-inbox-hook" class="topo-edge return-edge" d="M 248 370 L 196 370" marker-end="url(#arrowMuted)" />
+            <path id="edge-inbox-pump" class="topo-edge warn-edge" d="M 394 408 L 394 442" marker-end="url(#arrowMuted)" />
+            <path id="edge-pump-api" class="topo-edge purple-edge" d="M 540 472 C 578 472, 578 462, 616 462" marker-end="url(#arrowMuted)" />
+            <path id="edge-hook-cmd" class="topo-edge return-edge" d="M 107 342 L 107 196" marker-end="url(#arrowMuted)" />
+            <path id="edge-pump-cmd" class="topo-edge warn-edge" d="M 248 478 L 218 478 L 218 172 L 196 172" marker-end="url(#arrowMuted)" />
+
+            <text x="200" y="116" font-size="9" fill="var(--text-dim)" font-family="var(--font-mono)">stdio</text>
+            <text x="556" y="70" font-size="9" fill="var(--text-dim)" font-family="var(--font-mono)">CDP</text>
+            <text x="558" y="142" font-size="9" fill="var(--text-dim)" font-family="var(--font-mono)">:9223</text>
+            <text x="558" y="216" font-size="9" fill="var(--text-dim)" font-family="var(--font-mono)">:8788</text>
+            <text x="564" y="314" font-size="9" fill="var(--text-dim)" font-family="var(--font-mono)">CLI</text>
+            <text x="556" y="405" font-size="9" fill="var(--purple)" font-family="var(--font-mono)">HTTPS</text>
+            <text x="550" y="485" font-size="9" fill="var(--purple)" font-family="var(--font-mono)">autoGate</text>
+            <text x="200" y="362" font-size="9" fill="var(--emerald)" font-family="var(--font-mono)">drain</text>
+            <text x="20" y="274" font-size="9" fill="var(--emerald)" font-family="var(--font-mono)">injectSteps</text>
+            <text x="250" y="527" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">4s RUN_IDLE → agentapi send-message · 90s force fallback · tool_limit CONTINUE</text>
 
             <g class="topo-node selected" id="node-commander" data-node="commander">
-              <rect class="node-box" x="20" y="78" width="176" height="126" rx="12" />
-              <rect x="20" y="78" width="176" height="4" rx="2" fill="var(--indigo)" />
-              <text x="34" y="103" font-size="13" font-weight="700" fill="var(--text)">Antigravity 指挥官</text>
-              <text x="34" y="121" font-size="10.5" fill="var(--text-muted)">Zero-Reminder 调度主脑</text>
-              <text x="34" y="143" font-size="10" fill="var(--indigo)" font-family="var(--font-mono)">• rules/AGENTS.md</text>
-              <text x="34" y="159" font-size="10" fill="var(--indigo)" font-family="var(--font-mono)">• MCP INSTRUCTIONS</text>
-              <text x="34" y="175" font-size="10" fill="var(--text-dim)" font-family="var(--font-mono)">• ConversationService</text>
-              <text id="badge-commander" x="34" y="194" font-size="9.5" font-weight="700" fill="var(--cyan)" font-family="var(--font-mono)">STATE: IDLE</text>
-            </g>
-
-            <g class="topo-node" id="node-mcp" data-node="mcp">
-              <rect class="node-box" x="268" y="74" width="216" height="132" rx="12" />
-              <rect x="268" y="74" width="216" height="4" rx="2" fill="var(--cyan)" />
-              <text x="282" y="99" font-size="13.5" font-weight="700" fill="var(--text)">agent-commander-mcp</text>
-              <text x="282" y="117" font-size="10.5" fill="var(--cyan)" font-family="var(--font-mono)">server.mjs · v1.5.0</text>
-              <text x="282" y="139" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• compactValue 单行紧凑 JSON</text>
-              <text x="282" y="155" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• workspace / provider/model</text>
-              <text x="282" y="171" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">• resolvePostSendBaseline</text>
-              <text id="badge-mcp" x="282" y="193" font-size="9.5" font-weight="700" fill="var(--emerald)" font-family="var(--font-mono)">7 TOOLS + 3 ALIASES READY</text>
-            </g>
-
-            <g class="topo-node" id="node-gemini" data-node="gemini">
-              <rect class="node-box" x="578" y="36" width="222" height="66" rx="11" />
-              <rect x="578" y="36" width="5" height="66" rx="2" fill="var(--cyan)" />
-              <text x="594" y="57" font-size="12.5" font-weight="700" fill="var(--text)">gemini-web · 前端+审核</text>
-              <text x="594" y="74" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">Chrome DevToolsActivePort</text>
-              <text id="badge-gemini" x="594" y="91" font-size="9.5" fill="var(--cyan)" font-family="var(--font-mono)">GraphQL 配额 + Gemini-Bridge</text>
-            </g>
-
-            <g class="topo-node" id="node-doubao" data-node="doubao">
-              <rect class="node-box" x="578" y="114" width="222" height="68" rx="11" />
-              <rect x="578" y="114" width="5" height="68" rx="2" fill="var(--purple)" />
-              <text x="594" y="135" font-size="12.5" font-weight="700" fill="var(--text)">doubao · 画图+代码分析</text>
-              <text x="594" y="152" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">Desktop CDP :9223 · newChat=true</text>
-              <text id="badge-doubao" x="594" y="169" font-size="9.5" fill="var(--purple)" font-family="var(--font-mono)">pickDoubaoTarget + 项目工作区</text>
-            </g>
-
-            <g class="topo-node" id="node-deepseek" data-node="deepseek">
-              <rect class="node-box" x="578" y="194" width="222" height="68" rx="11" />
-              <rect x="578" y="194" width="5" height="68" rx="2" fill="var(--emerald)" />
-              <text x="594" y="215" font-size="12.5" font-weight="700" fill="var(--text)">deepseek (dsh) · 后端+测试</text>
-              <text x="594" y="232" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">DSH Bridge v1.1.3 (:8788)</text>
-              <text id="badge-deepseek" x="594" y="249" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">danger-full-access + 404回退</text>
-            </g>
-
-            <g class="topo-node" id="node-codex" data-node="codex">
-              <rect class="node-box" x="578" y="274" width="222" height="64" rx="11" />
-              <rect x="578" y="274" width="5" height="64" rx="2" fill="var(--amber)" />
-              <text x="594" y="295" font-size="12.5" font-weight="700" fill="var(--text)">codex · 通用重构兜底</text>
-              <text x="594" y="312" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">codex exec 后台异步任务</text>
-              <text id="badge-codex" x="594" y="328" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">PATH / CODEX_BIN 自动探测</text>
-            </g>
-
-            <g class="topo-node" id="node-inbox" data-node="inbox">
-              <rect class="node-box" x="278" y="286" width="196" height="78" rx="11" />
-              <rect x="278" y="286" width="196" height="4" rx="2" fill="var(--emerald)" />
-              <text x="292" y="309" font-size="12.5" font-weight="700" fill="var(--text)">Completion Inbox</text>
-              <text x="292" y="326" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">antigravity-commander/inbox.json</text>
-              <text id="badge-inbox" x="292" y="348" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">锁文件 + 原子重命名 (EXACTLY-ONCE)</text>
+              <rect class="node-box" x="18" y="68" width="178" height="128" rx="12" />
+              <rect x="18" y="68" width="178" height="4" rx="2" fill="var(--indigo)" />
+              <text x="32" y="93" font-size="12.8" font-weight="700" fill="var(--text)">Antigravity 指挥官</text>
+              <text x="32" y="110" font-size="10.2" fill="var(--text-muted)">Zero-Reminder 调度主脑</text>
+              <text x="32" y="131" font-size="9.6" fill="var(--rose)" font-family="var(--font-mono)">• 专长硬门禁 + 3问自检</text>
+              <text x="32" y="147" font-size="9.6" fill="var(--indigo)" font-family="var(--font-mono)">• conversationId 归属</text>
+              <text x="32" y="163" font-size="9.6" fill="var(--text-dim)" font-family="var(--font-mono)">• rules/AGENTS.md</text>
+              <text id="badge-commander" x="32" y="184" font-size="9.3" font-weight="700" fill="var(--cyan)" font-family="var(--font-mono)">STATE: IDLE</text>
             </g>
 
             <g class="topo-node" id="node-hook" data-node="hook">
-              <rect class="node-box" x="20" y="342" width="176" height="68" rx="11" />
-              <rect x="20" y="342" width="4" height="68" rx="2" fill="var(--emerald)" />
-              <text x="34" y="363" font-size="12" font-weight="700" fill="var(--text)">Channel 1 · Plugin Hook</text>
-              <text x="34" y="379" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">inbox-hook.mjs</text>
-              <text id="badge-hook" x="34" y="396" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">Pre/PostInvocation / Stop</text>
+              <rect class="node-box" x="18" y="342" width="178" height="74" rx="11" />
+              <rect x="18" y="342" width="4" height="74" rx="2" fill="var(--emerald)" />
+              <text x="32" y="364" font-size="11.8" font-weight="700" fill="var(--text)">Channel 1 · Plugin Hook</text>
+              <text x="32" y="381" font-size="9.5" fill="var(--text-muted)" font-family="var(--font-mono)">inbox-hook.mjs</text>
+              <text id="badge-hook" x="32" y="401" font-size="9.2" fill="var(--emerald)" font-family="var(--font-mono)">Pre/PostInvocation / Stop</text>
+            </g>
+
+            <g class="topo-node" id="node-mcp" data-node="mcp">
+              <rect class="node-box" x="248" y="58" width="292" height="134" rx="12" />
+              <rect x="248" y="58" width="292" height="4" rx="2" fill="var(--cyan)" />
+              <text x="262" y="83" font-size="13.5" font-weight="700" fill="var(--text)">agent-commander-mcp</text>
+              <text x="262" y="101" font-size="10.2" fill="var(--cyan)" font-family="var(--font-mono)">server.mjs · v1.6.5 · config.json 热重载</text>
+              <text x="262" y="122" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">• compactValue 单行紧凑 JSON + applyDispatchPolicy</text>
+              <text x="262" y="138" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">• workspace 一步创建 / provider/model 简写</text>
+              <text x="262" y="154" font-size="9.8" fill="var(--text-muted)" font-family="var(--font-mono)">• restorePendingJobs / resumeWorkerForAutoGate</text>
+              <text id="badge-mcp" x="262" y="178" font-size="9.4" font-weight="700" fill="var(--emerald)" font-family="var(--font-mono)">8 CORE TOOLS (+ api_agent) + 3 ALIASES</text>
+            </g>
+
+            <g class="topo-node" id="node-jobs" data-node="jobs">
+              <rect class="node-box" x="248" y="218" width="132" height="78" rx="11" />
+              <rect x="248" y="218" width="132" height="4" rx="2" fill="var(--amber)" />
+              <text x="260" y="241" font-size="11.6" font-weight="700" fill="var(--text)">jobs.json</text>
+              <text x="260" y="257" font-size="9.1" fill="var(--text-muted)" font-family="var(--font-mono)">重启恢复监控</text>
+              <text x="260" y="271" font-size="8.7" fill="var(--text-dim)" font-family="var(--font-mono)">toolLimitContinues</text>
+              <text id="badge-jobs" x="260" y="286" font-size="8.7" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">7d TTL · ≤100</text>
+            </g>
+
+            <g class="topo-node" id="node-leases" data-node="leases">
+              <rect class="node-box" x="408" y="218" width="132" height="78" rx="11" />
+              <rect x="408" y="218" width="132" height="4" rx="2" fill="var(--purple)" />
+              <text x="420" y="241" font-size="11.6" font-weight="700" fill="var(--text)">leases.json</text>
+              <text x="420" y="257" font-size="9.1" fill="var(--text-muted)" font-family="var(--font-mono)">多主管临时租约</text>
+              <text x="420" y="271" font-size="8.7" fill="var(--text-dim)" font-family="var(--font-mono)">jobKey + doubao-ui</text>
+              <text id="badge-leases" x="420" y="286" font-size="8.7" font-weight="700" fill="var(--purple)" font-family="var(--font-mono)">30m TTL · MUTEX</text>
+            </g>
+
+            <g class="topo-node" id="node-inbox" data-node="inbox">
+              <rect class="node-box" x="248" y="332" width="292" height="76" rx="11" />
+              <rect x="248" y="332" width="292" height="4" rx="2" fill="var(--emerald)" />
+              <text x="262" y="355" font-size="12.5" font-weight="700" fill="var(--text)">Completion Inbox</text>
+              <text x="262" y="372" font-size="9.6" fill="var(--text-muted)" font-family="var(--font-mono)">~/.gemini/antigravity-commander/inbox.json</text>
+              <text id="badge-inbox" x="262" y="394" font-size="9.3" fill="var(--emerald)" font-family="var(--font-mono)">锁文件 + 原子重命名 (EXACTLY-ONCE)</text>
             </g>
 
             <g class="topo-node" id="node-pump" data-node="pump">
-              <rect class="node-box" x="278" y="392" width="196" height="54" rx="11" />
-              <rect x="278" y="392" width="4" height="54" rx="2" fill="var(--amber)" />
-              <text x="292" y="413" font-size="12" font-weight="700" fill="var(--text)">Channel 2 · Idle Wake Pump</text>
-              <text id="badge-pump" x="292" y="431" font-size="9.5" fill="var(--amber)" font-family="var(--font-mono)">4s 探活 IDLE → agentapi 唤醒</text>
+              <rect class="node-box" x="248" y="442" width="292" height="66" rx="11" />
+              <rect x="248" y="442" width="4" height="66" rx="2" fill="var(--amber)" />
+              <text x="262" y="464" font-size="12" font-weight="700" fill="var(--text)">Channel 2 · Wake Manager &amp; Pump</text>
+              <text x="262" y="481" font-size="9.2" fill="var(--text-muted)" font-family="var(--font-mono)">antigravity-wake.mjs · 权限早醒过滤</text>
+              <text id="badge-pump" x="262" y="497" font-size="9.2" fill="var(--amber)" font-family="var(--font-mono)">4s IDLE → agentapi · autoGate · continue</text>
+            </g>
+
+            <g class="topo-node" id="node-gemini" data-node="gemini">
+              <rect class="node-box" x="616" y="38" width="266" height="76" rx="11" />
+              <rect x="616" y="38" width="5" height="76" rx="2" fill="var(--cyan)" />
+              <text x="632" y="59" font-size="12.2" font-weight="700" fill="var(--text)">gemini-web · 前端+审核</text>
+              <text x="632" y="75" font-size="9.4" fill="var(--text-muted)" font-family="var(--font-mono)">永久 /app/&lt;chatId&gt; · newChat / autoOpenTab</text>
+              <text id="badge-gemini" x="632" y="92" font-size="9.1" fill="var(--cyan)" font-family="var(--font-mono)">避让正忙页(含自身jobKey) + 权限过滤</text>
+              <text x="632" y="106" font-size="8.8" fill="var(--text-dim)" font-family="var(--font-mono)">state:tool_limit 硬信号自动续跑</text>
+            </g>
+
+            <g class="topo-node" id="node-doubao" data-node="doubao">
+              <rect class="node-box" x="616" y="126" width="266" height="74" rx="11" />
+              <rect x="616" y="126" width="5" height="74" rx="2" fill="var(--indigo)" />
+              <text x="632" y="147" font-size="12.2" font-weight="700" fill="var(--text)">doubao · 画图+代码分析</text>
+              <text x="632" y="164" font-size="9.4" fill="var(--text-muted)" font-family="var(--font-mono)">Desktop CDP :9223 · newChat=true</text>
+              <text id="badge-doubao" x="632" y="182" font-size="9.1" fill="var(--indigo)" font-family="var(--font-mono)">doubao-ui 短互斥锁 + 归属防串窗</text>
+            </g>
+
+            <g class="topo-node" id="node-deepseek" data-node="deepseek">
+              <rect class="node-box" x="616" y="212" width="266" height="74" rx="11" />
+              <rect x="616" y="212" width="5" height="74" rx="2" fill="var(--emerald)" />
+              <text x="632" y="233" font-size="12.2" font-weight="700" fill="var(--text)">deepseek (dsh) · 后端+测试</text>
+              <text x="632" y="250" font-size="9.4" fill="var(--text-muted)" font-family="var(--font-mono)">Bridge v1.1.3 (:8788) · 天然全并发</text>
+              <text id="badge-deepseek" x="632" y="268" font-size="9.1" fill="var(--emerald)" font-family="var(--font-mono)">danger-full-access + 自动新 sessionId</text>
+            </g>
+
+            <g class="topo-node" id="node-codex" data-node="codex">
+              <rect class="node-box" x="616" y="298" width="266" height="66" rx="11" />
+              <rect x="616" y="298" width="5" height="66" rx="2" fill="var(--amber)" />
+              <text x="632" y="319" font-size="12.2" font-weight="700" fill="var(--text)">codex · 通用重构兜底</text>
+              <text x="632" y="336" font-size="9.4" fill="var(--text-muted)" font-family="var(--font-mono)">codex exec 后台异步任务</text>
+              <text id="badge-codex" x="632" y="352" font-size="9.1" fill="var(--amber)" font-family="var(--font-mono)">PATH / CODEX_BIN 自动探测</text>
+            </g>
+
+            <g class="topo-node" id="node-api" data-node="api">
+              <rect class="node-box" x="616" y="382" width="266" height="116" rx="11" />
+              <rect x="616" y="382" width="5" height="116" rx="2" fill="var(--purple)" />
+              <text x="632" y="404" font-size="12.4" font-weight="700" fill="var(--text)">API 微代理层 · api-worker.mjs</text>
+              <text x="632" y="421" font-size="9.2" fill="var(--purple)" font-family="var(--font-mono)">opencode-go/deepseek-v4.1-flash</text>
+              <text x="632" y="438" font-size="9.1" fill="var(--text-muted)" font-family="var(--font-mono)">• scout ≤350字精准坐标卡 (file:line)</text>
+              <text x="632" y="454" font-size="9.1" fill="var(--text-muted)" font-family="var(--font-mono)">• judge autoGate + continue_check</text>
+              <text x="632" y="470" font-size="9.1" fill="var(--text-muted)" font-family="var(--font-mono)">• reviewer 红队审校 (p0/p1/p2)</text>
+              <text id="badge-api" x="632" y="487" font-size="9.0" font-weight="700" fill="var(--purple)" font-family="var(--font-mono)">HEADER: x-opencode-session · KEY 脱敏</text>
             </g>
 
             <circle id="packetDot" r="6" cx="-20" cy="-20" fill="var(--cyan)" filter="url(#packetGlow)" opacity="0" />
@@ -915,7 +1039,7 @@
         </div>
 
         <div class="step-progress">
-          <div id="simStepDesc" style="color:var(--text-muted)">点击「运行推演」或任意节点开始探索完整链路。</div>
+          <div id="simStepDesc" style="color:var(--text-muted)">点击「运行推演」或任意节点开始探索 v1.6.5 完整链路。</div>
           <div class="badge" id="simStepCounter">0 / 0</div>
         </div>
       </div>
@@ -931,29 +1055,29 @@
 
         <div class="card" style="flex:1;display:flex;flex-direction:column;">
           <div class="card-head">
-            <div class="card-title">📡 实时协议报文流 (JSON-RPC / Bridge / Inbox)</div>
+            <div class="card-title">📡 实时协议报文流 (JSON-RPC / API / Leases / Jobs)</div>
             <button class="btn sm" id="clearLogBtn">清空</button>
           </div>
           <div class="console-log" id="simConsole">
-            <div style="color:var(--text-dim);padding:12px 4px;">等待推演启动… 选择上方场景后点击「运行推演」或「单步推进」，即可逐帧查看真实 v1.5.0 紧凑报文。</div>
+            <div style="color:var(--text-dim);padding:12px 4px;">等待推演启动… 选择上方场景后点击「运行推演」或「单步推进」，即可逐帧查看真实 v1.6.5 紧凑报文。</div>
           </div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- SECTION 2: v1.5.0 COMPACT VS VERBOSE LAB -->
+  <!-- SECTION 2: v1.6.5 COMPACT VS VERBOSE & MICRO-PROXY LAB -->
   <section id="compact-lab">
     <div class="sec-head">
       <div>
-        <div class="sec-kicker">02 · v1.5.0 Token Economy Lab</div>
-        <h2 class="sec-title">紧凑单行 JSON vs Verbose 诊断输出对比实验室</h2>
-        <p class="sec-desc">v1.5.0 引入 <code>adapters/compact.mjs</code>（<code>compactValue</code> 裁剪 <code>null / undefined / "" / []</code>，保留有意义的 <code>false / 0</code>，并将文本尾默认截断在 1200 字），大幅节省指挥官上下文窗口。</p>
+        <div class="sec-kicker">02 · Token Economy &amp; Micro-Proxy Lab</div>
+        <h2 class="sec-title">紧凑单行 JSON vs Verbose 与 API 微代理省 Token 实验室</h2>
+        <p class="sec-desc">保留 <code>adapters/compact.mjs</code>（<code>compactValue</code> 裁剪 <code>null / undefined / "" / []</code>，保留 <code>false / 0</code>，热读取 <code>config.json</code> 的 <code>tailLimit</code> / <code>verboseTailLimit</code>）并新增 <code>api_agent</code> 微代理 <code>scout ≤350字坐标卡</code> 与 <code>judge continue_check</code> 压缩对比。</p>
       </div>
       <div class="toggle-wrap" id="compactToggleWrap">
         <span>Verbose 全量模式</span>
         <div class="switch on" id="compactSwitch"></div>
-        <span style="color:var(--cyan)">v1.5.0 默认紧凑模式</span>
+        <span style="color:var(--cyan)">v1.6.5 默认紧凑模式</span>
       </div>
     </div>
 
@@ -987,9 +1111,32 @@
   <section id="router-playground">
     <div class="sec-head">
       <div>
-        <div class="sec-kicker">03 · Smart Role Router &amp; MCP Tool Builder</div>
-        <h2 class="sec-title">按专长智能路由 &amp; MCP 工具调用构造器</h2>
-        <p class="sec-desc">左侧输入任意需求体验 <code>adapters/worker-roles.mjs</code> 的分工路由；右侧实时拼装 v1.5.0 全参数 JSON-RPC <code>tools/call</code> 报文。</p>
+        <div class="sec-kicker">03 · Hard Specialty Gate, Role Router &amp; Tool Builder</div>
+        <h2 class="sec-title">专长硬门禁 · 按专长路由 &amp; MCP 工具调用构造器</h2>
+        <p class="sec-desc">同步 <code>plugin/rules/AGENTS.md</code> 与 <code>server.mjs</code>：置顶展示「专长派活硬门禁 / 派前 3 问自检」；构造器新增 <code>api_agent</code>（6 种 role）及 <code>worker_send</code> 新参数（<code>sessionId</code>、<code>newChat</code>、<code>autoOpenTab</code>、<code>goal</code>、<code>permission</code>）。</p>
+      </div>
+    </div>
+
+    <div class="gate-banner">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;font-weight:800;font-size:14.5px">
+          <span class="badge rose">最高优先级</span>
+          专长派活硬门禁 / 防串岗铁律 &amp; 派前 3 问自检
+        </div>
+        <span class="badge amber" id="gateStatusBadge">已自检 0 / 3</span>
+      </div>
+      <div class="gate-grid">
+        <div class="gate-rules">
+          <div class="gate-rule">🎨 <strong>前端 / UI / HTML / CSS / 双主题 / 视觉修复</strong><br />必派 <span style="color:var(--cyan);font-family:var(--font-mono)">gemini-web</span>（严禁派给 <code>deepseek</code> 或总指挥包办）</div>
+          <div class="gate-rule">⚙️ <strong>后端 / API / CLI / 脚本 / 构建修复 / 全量单测</strong><br />必派 <span style="color:var(--emerald);font-family:var(--font-mono)">deepseek</span>（可见 DSH 会话，默认完全权限）</div>
+          <div class="gate-rule">🖼️ <strong>画图 / 配图 / 图像处理 / 读代码出分析清单</strong><br />必派 <span style="color:var(--indigo);font-family:var(--font-mono)">doubao</span>（默认新任务，防污染原聊天）</div>
+          <div class="gate-rule">⚡ <strong>查结构 / 读 &gt;100 行源码 / 审校 / 核验</strong><br />先调 <span style="color:var(--purple);font-family:var(--font-mono)">api_agent(scout/reviewer/judge)</span>（禁亲啃大源码）</div>
+        </div>
+        <div class="gate-checks" id="gateChecklist">
+          <label class="gate-check-item"><input type="checkbox" data-gc="1" /><span><strong>① 归类：</strong>属于 <code>gemini-web</code> / <code>deepseek</code> / <code>doubao</code> / <code>api_agent</code> 哪一类？</span></label>
+          <label class="gate-check-item"><input type="checkbox" data-gc="2" /><span><strong>② 防越位与串岗：</strong>我是否打算自己翻大源码，或把前端 UI 误塞给了 <code>deepseek</code>？如果是 → 立即改派！</span></label>
+          <label class="gate-check-item"><input type="checkbox" data-gc="3" /><span><strong>③ 文件边界：</strong>并行派活是否划清了写入边界？（严禁两助手同时改同一文件 / 同一 UI 目录）</span></label>
+        </div>
       </div>
     </div>
 
@@ -997,12 +1144,12 @@
       <div class="card">
         <div class="card-head">
           <div class="card-title">🧭 专长路由决策模拟器</div>
-          <span class="badge indigo">adapters/worker-roles.mjs</span>
+          <span class="badge indigo">adapters/worker-roles.mjs + api_agent</span>
         </div>
         <div class="card-body">
           <div class="field-group">
             <label class="field-label" for="routerInput"><span>输入任务意图（实时匹配）</span><span style="font-family:var(--font-mono);color:var(--cyan)" id="routerMatchLabel">推荐: gemini-web</span></label>
-            <input type="text" id="routerInput" value="设计一个高颜值双主题交互式架构展示页并审核前端代码" placeholder="例如：写 Rust 后端接口并跑全量单测 / 画一张赛璐璐立绘..." />
+            <input type="text" id="routerInput" value="设计一个高颜值双主题交互式架构展示页并审核前端代码" placeholder="例如：定位 >100 行源码 / 写后端单测 / 红队 diff 审校 / 画立绘..." />
           </div>
           <div class="chip-row" style="margin-bottom:14px" id="routerPresets"></div>
 
@@ -1025,8 +1172,9 @@
             <div class="field-group">
               <label class="field-label" for="toolSelect">MCP Tool</label>
               <select id="toolSelect">
-                <option value="worker_send">worker_send（派发任务）</option>
-                <option value="worker_list">worker_list（列出可用助手）</option>
+                <option value="worker_send">worker_send（派发任务 · v1.6.5 全参）</option>
+                <option value="api_agent">api_agent（低 Token 微代理 · 新增）</option>
+                <option value="worker_list">worker_list（可用助手 + apiAgent 简报）</option>
                 <option value="worker_status">worker_status（查询紧凑状态）</option>
                 <option value="worker_wait">worker_wait（阻塞等待完成）</option>
                 <option value="dsh_control">dsh_control（DSH 桌面桥控制）</option>
@@ -1036,10 +1184,21 @@
             <div class="field-group" id="workerFieldWrap">
               <label class="field-label" for="builderWorker">Target Worker</label>
               <select id="builderWorker">
+                <option value="gemini-web">gemini-web (网页版 Gemini)</option>
                 <option value="deepseek">deepseek (dsh)</option>
                 <option value="doubao">doubao (豆包)</option>
-                <option value="gemini-web">gemini-web (网页版 Gemini)</option>
                 <option value="codex">codex (Codex CLI)</option>
+              </select>
+            </div>
+            <div class="field-group" id="apiRoleWrap" style="display:none">
+              <label class="field-label" for="builderApiRole">api_agent Role</label>
+              <select id="builderApiRole">
+                <option value="scout">scout（≤350字坐标卡）</option>
+                <option value="judge">judge（完工核验 / continue_check）</option>
+                <option value="reviewer">reviewer（红队 diff 审校）</option>
+                <option value="ask">ask（极速直答）</option>
+                <option value="status">status（脱敏配置状态）</option>
+                <option value="test">test（/chat/completions 连通测试）</option>
               </select>
             </div>
           </div>
@@ -1047,16 +1206,19 @@
           <div id="builderDynamicFields"></div>
 
           <div style="display:flex;gap:14px;flex-wrap:wrap;margin:6px 0 12px">
-            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="builderVerbose" /> <code>verbose: true</code>（全量诊断）
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.2px;cursor:pointer">
+              <input type="checkbox" id="builderVerbose" /> <code>verbose: true</code>
             </label>
-            <label id="builderNewChatWrap" style="display:none;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="builderNewChat" checked /> <code>newChat: true</code>（独立新任务）
+            <label id="builderNewChatWrap" style="display:none;align-items:center;gap:6px;font-size:12.2px;cursor:pointer">
+              <input type="checkbox" id="builderNewChat" /> <code id="builderNewChatLabel">newChat: true</code>
+            </label>
+            <label id="builderAutoOpenWrap" style="display:none;align-items:center;gap:6px;font-size:12.2px;cursor:pointer">
+              <input type="checkbox" id="builderAutoOpenTab" /> <code>autoOpenTab: true</code>
             </label>
           </div>
 
           <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">GENERATED JSON-RPC 2.0 REQUEST</div>
-          <pre class="code-box" id="builderOutput" style="max-height:220px"></pre>
+          <pre class="code-box" id="builderOutput" style="max-height:230px"></pre>
         </div>
       </div>
     </div>
@@ -1106,37 +1268,57 @@
         </div>
       </div>
     </div>
+
+    <div class="note-strip">
+      🔒 <strong>v1.6.4–v1.6.5 多主管并发隔离护栏：</strong>
+      ① <strong><code>deepseek</code></strong> 天然全并发，每次 <code>worker_send</code> 自动新建可见 <code>sessionId</code>；
+      ② <strong><code>gemini-web</code></strong> 默认避开<strong>所有活跃租约</strong>（含调用方自身活跃 <code>jobKey</code> 标签页），支持永久 <code>/app/&lt;chatId&gt;</code> <code>sessionId</code>、<code>newChat:true</code>、<code>autoOpenTab:true</code>（全忙防报 <code>no_free_gemini_tab</code>），显式指定则刷新自身租约；
+      ③ <strong><code>doubao</code></strong> 通过 <code>withOperationLock("doubao-ui")</code> 串行保护发消息与非 <code>tabs</code> 路由操作，并由 <code>isForeignSessionSnapshot</code> 拦截单窗口 SPA 切窗造成的串窗误完工。
+    </div>
   </section>
 
   <!-- SECTION 5: EXACTLY-ONCE INBOX & WAKE STATE MACHINE -->
   <section id="inbox-wake">
     <div class="sec-head">
       <div>
-        <div class="sec-kicker">05 · Exactly-Once Completion Delivery</div>
-        <h2 class="sec-title">完工收件箱与双通道防重自动唤醒状态机</h2>
-        <p class="sec-desc">无需闹钟轮询：子助手完工后只写 1 条记录到 <code>~/.gemini/antigravity-commander/inbox.json</code>，由 <strong>Plugin Hook</strong> 与 <strong>4s Idle Wake Pump</strong> 共享 <code>deliveredAt / consumedAt</code> 原子状态，确保零漏报、零重复。</p>
+        <div class="sec-kicker">05 · Exactly-Once Wake, AutoGate &amp; Tool-Limit State Machine</div>
+        <h2 class="sec-title">完工收件箱、Judge 自动打回与 tool_limit 续跑状态机</h2>
+        <p class="sec-desc">在双通道防重唤醒（<strong>Plugin Hook</strong> + <strong>4s Idle Wake Pump</strong>）之上，补入 <code>Judge autoGate</code> 自动打回闭环、<code>tool_limit</code> 硬信号对照原 <code>goal</code> 的 <code>CONTINUE / DONE / ABORT</code> 裁判分支，以及 <code>jobs.json</code> 持久化状态视图。</p>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn sm active" data-race="hook">分支 A：指挥官 RUNNING → Hook 抢先注入</button>
-          <button class="btn sm" data-race="pump">分支 B：指挥官 IDLE → 4s 后 Idle Pump 唤醒</button>
-          <button class="btn sm" data-race="consume">分支 C：指挥官主动 worker_wait → 消费抑制</button>
+        <div style="display:flex;gap:7px;flex-wrap:wrap" id="raceTabs">
+          <button class="btn sm active" data-race="hook">分支 A：Hook 抢先注入</button>
+          <button class="btn sm" data-race="pump">分支 B：4s Idle Pump 唤醒</button>
+          <button class="btn sm" data-race="consume">分支 C：worker_wait 消费抑制</button>
+          <button class="btn sm" data-race="autogate">分支 D：Judge autoGate 自动打回</button>
+          <button class="btn sm" data-race="toollimit">分支 E：tool_limit 自动续跑/终止</button>
         </div>
-        <button class="btn sm primary" id="runRaceBtn">▶ 演练该竞态分支</button>
+        <button class="btn sm primary" id="runRaceBtn">▶ 演练该分支</button>
       </div>
       <div class="card-body">
+        <div id="toolLimitSubBar" style="display:none;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:8px 12px;border-radius:9px;background:var(--glow-purple);border:1px solid color-mix(in srgb,var(--purple) 34%,transparent)">
+          <span style="font-size:12px;font-weight:700;color:var(--purple)">continue_check 裁判分支：</span>
+          <button class="btn sm active" data-tl="CONTINUE">CONTINUE（未完成 · 自动续跑）</button>
+          <button class="btn sm" data-tl="DONE">DONE（已达标 · 忽略礼貌扩项）</button>
+          <button class="btn sm" data-tl="ABORT">ABORT（达上限 / 重复尾部 / 超时 fail-open）</button>
+        </div>
+
         <div class="sm-steps" id="smSteps"></div>
-        <div class="grid-2">
+        <div class="grid-3">
           <div>
-            <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">~/.gemini/antigravity-commander/inbox.json (LIVE RECORD)</div>
-            <pre class="code-box" id="inboxJsonPreview" style="max-height:230px"></pre>
+            <div style="font-size:11px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">inbox.json (EXACTLY-ONCE RECORD)</div>
+            <pre class="code-box" id="inboxJsonPreview" style="max-height:245px"></pre>
           </div>
           <div>
-            <div style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">DELIVERY &amp; SUPPRESSION VERDICT</div>
-            <pre class="code-box" id="inboxVerdictPreview" style="max-height:230px"></pre>
+            <div style="font-size:11px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">jobs.json (PERSISTED MONITOR)</div>
+            <pre class="code-box" id="jobsJsonPreview" style="max-height:245px"></pre>
+          </div>
+          <div>
+            <div style="font-size:11px;font-family:var(--font-mono);color:var(--text-dim);margin-bottom:6px">DELIVERY &amp; GATE VERDICT</div>
+            <pre class="code-box" id="inboxVerdictPreview" style="max-height:245px"></pre>
           </div>
         </div>
       </div>
@@ -1147,35 +1329,49 @@
   <section id="modules">
     <div class="sec-head">
       <div>
-        <div class="sec-kicker">06 · Codebase Architecture &amp; CLI</div>
-        <h2 class="sec-title">源码模块全景与一键运维命令</h2>
-        <p class="sec-desc">严格同步自 <code>AGENT_MAP.md</code> 与 <code>package.json</code>，零外部依赖，全套测试运行在单进程 <code>node:test</code> 中。</p>
+        <div class="sec-kicker">06 · Codebase Architecture, Settings Sidecar &amp; CLI</div>
+        <h2 class="sec-title">源码模块全景、原生设置页卡片与一键运维命令</h2>
+        <p class="sec-desc">严格同步自 <code>AGENT_MAP.md</code> 与 <code>package.json (v1.6.5)</code>，补齐统一配置、API 微代理、持久化监控、多主管租约与原生设置页 Sidecar（卡片 01–05）。</p>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap" id="modFilterBar"></div>
     </div>
 
     <div class="grid-3" id="modGrid" style="margin-bottom:18px"></div>
 
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div class="card-title">🎛️ Antigravity 原生设置页 Sidecar · plugin/sidecars/commander_settings/</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span class="badge purple">GET/POST /api/config</span>
+          <span class="badge cyan">POST /api/test-api</span>
+          <span class="badge emerald">GET /api/status (≤1200ms)</span>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="grid-5" id="sidecarCardsGrid"></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
-        <div class="card-title">⚡ 常用部署、语法检查与零依赖测试命令</div>
+        <div class="card-title">⚡ 常用部署、设置页启动、语法检查与零依赖测试命令</div>
         <span class="badge emerald">Node.js &gt;= 22.0.0 · MIT</span>
       </div>
       <div class="card-body">
-        <div class="grid-4" id="cmdGrid"></div>
+        <div class="grid-3" id="cmdGrid"></div>
       </div>
     </div>
   </section>
 
   <footer class="footer">
-    <div><strong>agent-commander-mcp v1.5.0</strong> · Single-File Offline Interactive Architecture Showcase</div>
-    <div>零外部 CDN / 零字体外链 / 纯静态 HTML+CSS+SVG+JS · 可直接双击离线打开</div>
+    <div><strong>agent-commander-mcp v1.6.5</strong> · Single-File Offline Interactive Architecture Showcase</div>
+    <div>零外部 CDN / 零字体外链 / 纯静态 HTML+CSS+SVG+JS · 完整保留实时快照注入槽位</div>
   </footer>
 </main>
 
 <div class="toast" id="toast">已复制到剪贴板</div>
 
-<script id="live-snapshot-data" type="application/json">{"version":"1.5.0","generatedAt":"2026-12-30T10:44:52.674Z","bridge":{"status":"online","online":true,"version":"1.1.3","port":8788,"workspaces":6},"doubao":{"status":"online","online":true,"reachable":true,"chatOpen":true,"title":"agent-commander-mcp 核心调用链路分析清单 - 豆包","url":"doubao://doubao-chat/chat/38462838992443394","pages":1},"geminiWeb":{"status":"online","online":true,"devToolsActivePort":true},"tests":{"files":9,"count":75}}</script>
+<script id="live-snapshot-data" type="application/json">{"version":"1.6.6","generatedAt":"2026-12-30T16:11:41.886Z","bridge":{"status":"online","online":true,"version":"1.1.3","port":8788,"workspaces":8},"doubao":{"status":"offline","online":false,"reachable":false,"chatOpen":false,"title":null,"url":null,"pages":0},"geminiWeb":{"status":"online","online":true,"devToolsActivePort":true},"tests":{"files":15,"count":154}}</script>
 <script>
 (() => {
   "use strict";
@@ -1183,6 +1379,7 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const loopbackUrl = (port) => "http:" + "//127.0.0.1:" + port;
+  const geminiBase = "https:" + "//gemini.google.com/app";
   const dbHost = ["www", "doubao", "com"].join(".");
 
   let toastTimer = null;
@@ -1261,151 +1458,313 @@
       title: "Antigravity 指挥官（主会话）",
       file: "plugin/rules/AGENTS.md + rules/agent-commander.md",
       transport: "stdio JSON-RPC 2.0 + ConversationService",
-      summary: "双层零提醒机制（MCP initialize instructions + always_on 全局规则），自动先查 worker_list 再按专长静默派活，完工后无需人工催促即可接收上下文注入。",
-      highlights: ["trigger: always_on 自动委派", "支持多 AI 并行派发", "运行中优先收 Hook，闲置时由 Pump 唤醒"]
+      summary: "最高优先级内置「专长派活硬门禁 / 防串岗铁律」与派前 3 问自检：大源码先调 scout，前端必派 gemini-web，后端测试必派 deepseek，画图分析必派 doubao。",
+      highlights: ["trigger: always_on 自动委派", "conversationId 拥有运行期租约", "支持同主管多会话并发派活"]
     },
     mcp: {
       tag: "MCP CORE",
-      title: "agent-commander-mcp v1.5.0",
-      file: "server.mjs + adapters/compact.mjs",
+      title: "agent-commander-mcp v1.6.5",
+      file: "server.mjs + adapters/compact.mjs + adapters/commander-config.mjs",
       transport: "Node >= 22 stdio JSON-RPC 2.0",
-      summary: "统一编排中枢，暴露 worker_list / worker_status / worker_send / worker_wait / dsh_control / doubao_control 及 gemini_* 兼容别名。",
-      highlights: ["默认单行紧凑 JSON（compactValue 裁剪空值）", "统一 workspace 一步匹配/自动创建", "切换会话自动重建 responseCountBefore 基线"]
+      summary: "统一编排中枢，暴露 worker_list / worker_status / worker_send / worker_wait / dsh_control / doubao_control / api_agent 及 gemini_* 兼容别名。热读取 config.json 与策略注入（applyDispatchPolicy）。",
+      highlights: ["api_agent 微代理统一入口", "restorePendingJobs 启动自动续挂监控", "handleWorkerSend 按 arg→env→auto 归属主管"]
+    },
+    jobs: {
+      tag: "PERSISTENCE",
+      title: "Wake Jobs 持久化存储（jobs.json）",
+      file: "adapters/commander-jobs.mjs",
+      transport: "~/.gemini/antigravity-commander/jobs.json",
+      summary: "文件锁 + 原子 tmp rename 持久化每次 armed 监听任务，含 toolLimitContinues、lastToolLimitTail、autoRetryCount、goal、baseline 与 sessionId。MCP 重启后自动重挂，避免丢失完工通知。",
+      highlights: ["AGENT_COMMANDER_JOBS 环境变量可覆盖", "终态标记 done/observed/expired", "7 天 TTL · 保留 30 已完成 · ≤100 总上限"]
+    },
+    leases: {
+      tag: "ISOLATION",
+      title: "跨进程临时租约（leases.json）",
+      file: "adapters/commander-leases.mjs",
+      transport: "~/.gemini/antigravity-commander/leases.json",
+      summary: "仅在任务运行期保护共享网页/桌面窗口的临时租约（默认 30 分钟 TTL），绝非永久绑定；另一主管或同主管不同活跃 jobKey 均返回冲突，完工/观测/切换/超时即刻 releaseByJobKey。",
+      highlights: ["withOperationLock('doubao-ui') 短互斥锁", "默认避让含自身活跃 jobKey 的 Gemini 标签页", "过期租约读取时自动清理"]
+    },
+    api: {
+      tag: "MICRO-PROXY",
+      title: "API 微代理层（api-worker.mjs）",
+      file: "adapters/api-worker.mjs + adapters/commander-config.mjs",
+      transport: "OpenAI-compatible /chat/completions (opencode-go)",
+      summary: "默认走 opencode-go/deepseek-v4.1-flash 并自动注入稳定 x-opencode-session 头；提供 scout（≤350字坐标卡）、judge（完工判决 + autoGate + continue_check）、reviewer（红队 p0/p1/p2）、ask/status/test。",
+      highlights: ["路径穿越校验 + diff/输出上限保护", "continue_check 忽略礼貌扩项，fail-open ABORT", "API Key 全链路脱敏，永不回显或入日志"]
     },
     gemini: {
       tag: "CHROME CDP",
       title: "gemini-web（网页版 Gemini）",
       file: "adapters/gemini-web.mjs + scripts/*_gemini_*.js",
       transport: "Chrome DevToolsActivePort WebSocket CDP",
-      summary: "专长前端页面设计、UI 细节打磨与代码审核；搭配 Gemini-Bridge 访问本机文件与命令，内置官方 GraphQL 配额查询，零浏览器扩展依赖。",
-      highlights: ["直连 Chrome DevToolsActivePort", "官方 GraphQL 实时配额探测", "targetId / urlContains 精准选页防干扰"]
+      summary: "专长前端/UI/双主题与代码审核。v1.6.4–v1.6.5 支持永久 /app/<chatId> sessionId、newChat:true、autoOpenTab:true；默认挑页避让全部活跃租约（含自己名下正在跑的任务），完工即释放可复用。",
+      highlights: ["leaseBlocksGeminiTab 避让正忙标签页", "权限弹窗 waiting_permission 早醒过滤", "state:'tool_limit' 硬信号触发自动续跑"]
     },
     doubao: {
       tag: "DESKTOP CDP",
       title: "doubao（豆包桌面端）",
       file: "adapters/doubao.mjs + scripts/*doubao*.js",
       transport: "Doubao.exe --remote-debugging-port=9223",
-      summary: "专长画图/图像处理与代码逻辑分析。v1.5.0 默认开启新工作任务（newChat=true, chatMode='task'）避免污染用户聊天，支持项目工作区自动创建与跳转跟踪。",
-      highlights: ["pickDoubaoTarget 自动过滤 background/launcher/preheat", "读取 React Fiber 驱动项目工作区", "跟踪 /chat → /chat/<newSessionId> 跳转"]
+      summary: "专长画图/图像处理与代码分析。默认开启新任务（newChat=true, chatMode='task'），send() 与非 tabs control() 走 withOperationLock('doubao-ui') 短互斥锁防抢路由。",
+      highlights: ["pickDoubaoTarget 排除后台/启动器/预热页", "isForeignSessionSnapshot 防单窗 SPA 串窗误报", "热联动 cdpPort / defaultNewChat / autoLaunch"]
     },
     deepseek: {
       tag: "HTTP BRIDGE",
       title: "deepseek（DeepSeek Harness / dsh）",
       file: "adapters/deepseek.mjs + dsh-bridge/lib/index.js",
-      transport: "127.0.0.1:8788 (dsh-commander-bridge v1.1.3) / dsh headless 回退",
-      summary: "专长后端开发与全量回归测试。直连桌面端热加载插件创建可见 DSH 会话，新会话默认 danger-full-access，支持 provider/model 简写与旧桥 404 自动回退。",
-      highlights: ["可见 DSH 侧栏会话，用户可实时围观", "workspaceId → cwd 自动回填 (v1.1.2)", "permissionPresets 原生控制 + 404 /send 回退 (v1.1.3)"]
+      transport: "127.0.0.1:8788 (dsh-commander-bridge v1.1.3) / headless 回退",
+      summary: "专长后端与全量测试。天然支持同主管全并发多开：每次 worker_send 自动新建可见 sessionId（默认 danger-full-access），冷查 /state?sessionId= 支撑重启恢复。",
+      highlights: ["workspaceId → cwd 自动回填 (v1.1.2)", "permissionPresets 原生控制 + 404 回退 (v1.1.3)", "多会话完工通知并行送达原主管"]
     },
     codex: {
       tag: "NATIVE CLI",
       title: "codex（Codex CLI 兜底）",
       file: "adapters/codex.mjs",
-      transport: "Child Process (`codex exec`) 后台异步作业",
-      summary: "通用编码、重构与命令行杂项兜底执行器。自动探测 PATH 或 CODEX_BIN，不可用时在 worker_list 中清晰提示安装方式。",
-      highlights: ["非阻塞后台 job 生命周期管理", "支持指定 cwd 工作目录", "与 worker_wait / inbox 统一复用状态契约"]
+      transport: "Child Process (codex exec) 后台异步作业",
+      summary: "通用编码、重构与命令行杂项兜底执行器。自动探测 PATH 或 CODEX_BIN，与 worker_wait / jobs.json / inbox 复用同一状态契约。",
+      highlights: ["非阻塞后台 job 生命周期管理", "支持指定 cwd 工作目录", "不可用时在 worker_list 清晰提示"]
     },
     inbox: {
       tag: "EXACTLY-ONCE",
       title: "Completion Inbox（原子完工收件箱）",
       file: "adapters/commander-inbox.mjs",
       transport: "~/.gemini/antigravity-commander/inbox.json",
-      summary: "锁文件保护 + 原子 rename 写入，7 天 / 300 条自动清理。所有通道共享 deliveredAt 与 consumedAt 状态，保证每条完工通知精确投递一次。",
-      highlights: ["AGENT_COMMANDER_INBOX 环境变量可覆盖（单测隔离）", "inboxAppendEvent / inboxDrainPending / inboxConsumeEvent", "防重复唤醒核心单一事实源"]
+      summary: "锁文件保护 + 原子 rename 写入，7 天 / 300 条自动清理。所有通道共享 deliveredAt 与 consumedAt 状态，保证每条完工/autoGate/aborted 通知精确投递一次。",
+      highlights: ["AGENT_COMMANDER_INBOX 环境变量可覆盖", "inboxAppendEvent / inboxDrainPending / inboxConsumeEvent", "防重复唤醒核心单一事实源"]
     },
     hook: {
       tag: "CHANNEL 1",
       title: "Antigravity Plugin Hook（主通道）",
       file: "plugin/hooks.json + plugin/scripts/inbox-hook.mjs",
       transport: "PreInvocation / PostInvocation / Stop Hook",
-      summary: "指挥官仍在 RUNNING 回合时，直接在工具调用前后或 Stop 阶段把待处理通知作为 injectSteps.systemMessage 注入上下文并标记 deliveredAt。",
-      highlights: ["零新回合延迟，直接注入当前上下文", "出错时 fail-open 返回 {} 不阻塞主流程", "安装器自动同步 plugin/lib/commander-inbox.mjs"]
+      summary: "指挥官处于 RUNNING 回合时，把待处理通知作为 injectSteps.systemMessage 直接注入上下文并标记 deliveredAt，同时抑制 4s Pump。",
+      highlights: ["零新回合延迟，直接注入当前上下文", "出错时 fail-open 返回 {} 不阻塞主流程", "安装器自动同步 plugin/lib/ 五大共享库"]
     },
     pump: {
       tag: "CHANNEL 2",
-      title: "Idle Wake Pump（4秒兜底唤醒泵）",
+      title: "Wake Manager & Idle Pump（调度泵）",
       file: "adapters/antigravity-wake.mjs",
       transport: "ConversationService + agentapi send-message",
-      summary: "完工写入收件箱后延迟 4 秒检查会话状态：若已变为 RUN_IDLE 则拉起 agentapi send-message 启动新回合；若 RUNNING 则等待 Hook（90秒兜底）；非 Antigravity 环境安全降级 armed=false。",
-      highlights: ["自动发现父进程匹配的 hub_*.json", "Hook 已投递或 worker_wait 已消费即刻取消", "零轮询闹钟，全自动闭环"]
+      summary: "统筹监听轮询、权限弹窗早醒过滤、isForeignSessionSnapshot 守卫、Judge autoGate 打回、tool_limit 自动续跑（直发不经派发策略）以及 4s IDLE 唤醒（90s 兜底）。",
+      highlights: ["完工/观测/超时自动 releaseByJobKey", "continueCheck 传回原 conversationId", "非 Antigravity 环境降级 armed=false"]
     }
   };
 
   const SCENARIOS = [
     {
-      id: "parallel3",
-      name: "① 三 AI 并行联调派活",
+      id: "parallel-api",
+      name: "① 三 AI 并行 + API 侦察审校",
       steps: [
         {
           edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
-          title: "指挥官检查可用子助手（紧凑 worker_list）",
-          badge: { commander: "STATE: RUNNING", mcp: "HANDLING worker_list" },
-          payload: { tool: "worker_list", result: [{ worker: "gemini-web", available: true, mode: "browser-cdp", role: "前端设计与代码审核" }, { worker: "doubao", available: true, mode: "desktop-cdp", role: "画图 + 分析代码" }, { worker: "deepseek", available: true, mode: "dsh-bridge", role: "写后端代码 + 全量测试" }] }
+          title: "先调 worker_list 获取四端状态与 apiAgent 脱敏简报",
+          badge: { commander: "STATE: RUNNING", mcp: "HARD GATE ACTIVE" },
+          payload: { tool: "worker_list", apiAgent: { available: true, configured: true, keySource: "config", provider: "opencode-go", model: "deepseek-v4.1-flash", enabledRoles: ["scout", "judge", "reviewer", "ask"] } }
+        },
+        {
+          edge: "edge-mcp-api", nodes: ["mcp", "api"], dir: "MCP → API SCOUT", kind: "api",
+          title: "先派 api_agent(scout) 拿 ≤350 字坐标卡（禁亲啃大源码）",
+          badge: { api: "x-opencode-session · SCOUT" },
+          payload: { tool: "api_agent", args: { role: "scout", cwd: "D:\\Gemini work\\agent-commander-mcp", pattern: "acquireLease" }, card: "adapters/commander-leases.mjs:159 acquireLease(input, opts) | 冲突: 他主管或不同活跃 jobKey 返回 null | TTL 30m" }
         },
         {
           edge: "edge-mcp-gemini", nodes: ["mcp", "gemini"], dir: "MCP → GEMINI-WEB", kind: "req",
-          title: "并行派发 #1：Gemini Web 负责前端展示页设计与实现",
-          badge: { gemini: "CDP SENT · RUNNING" },
-          payload: { tool: "worker_send", args: { worker: "gemini-web", prompt: "实现 agent-commander-mcp v1.5.0 完整链路展示页 HTML" }, resp: { ok: true, sent: true, wake: { armed: true } } }
+          title: "并行派发 #1：前端展示页升级硬派 gemini-web",
+          badge: { gemini: "LEASED · /app/c9a1f" },
+          payload: { tool: "worker_send", args: { worker: "gemini-web", newChat: true, goal: "docs/showcase.html 升级到 v1.6.5" }, wake: { armed: true } }
         },
         {
           edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → DEEPSEEK", kind: "req",
-          title: "并行派发 #2：DeepSeek 通过 DSH Bridge 写后端并跑全量测试",
-          badge: { deepseek: "SESSION CREATED · FULL PERM" },
-          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "agent-commander-mcp", model: "opencode-go/deepseek-v4.1-flash", prompt: "补齐 /permission 单测并跑 npm test" }, resp: { ok: true, sessionId: "sess_94a1", permission: "danger-full-access", wake: { armed: true } } }
+          title: "并行派发 #2：后端/单测硬派 deepseek（自动新 sessionId）",
+          badge: { deepseek: "CONCURRENT · FULL PERM" },
+          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "agent-commander-mcp", permission: "danger-full-access" }, sessionId: "dsh_b22" }
         },
         {
-          edge: "edge-mcp-doubao", nodes: ["mcp", "doubao"], dir: "MCP → DOUBAO", kind: "req",
-          title: "并行派发 #3：豆包自动新建独立任务绘制配图",
-          badge: { doubao: "NEW TASK · /chat/384629" },
-          payload: { tool: "worker_send", args: { worker: "doubao", newChat: true, chatMode: "task", prompt: "绘制扁平光学美学架构图标" }, resp: { ok: true, sessionId: "3846290314", wake: { armed: true } } }
+          edge: "edge-mcp-jobs", nodes: ["mcp", "jobs"], dir: "MCP → JOBS.JSON", kind: "warn",
+          title: "写入持久化监控记录，防止 MCP 重启丢唤醒",
+          badge: { jobs: "PENDING: 2 JOBS" },
+          payload: { file: "jobs.json", keys: ["gemini-web:c9a1f", "deepseek:dsh_b22"], toolLimitContinues: 0, state: "pending" }
         },
         {
-          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "WAKE → INBOX", kind: "ret",
-          title: "DeepSeek 率先完工，写入 1 条原子完工事件到 inbox.json",
-          badge: { deepseek: "IDLE · DONE", inbox: "PENDING: 1 EVENT" },
-          payload: { eventId: "evt_019", worker: "deepseek", sessionId: "sess_94a1", status: "completed", tail: "42 tests passed (0 failed), npm run check ok." }
+          edge: "edge-mcp-api", nodes: ["mcp", "api"], dir: "MCP → REVIEWER", kind: "api",
+          title: "施工完成后调 api_agent(reviewer) 执行独立红队 diff 审校",
+          badge: { api: "REVIEWER · CLEAN" },
+          payload: { role: "reviewer", status: "clean", p0: [], p1: [], p2: ["补充 jobs.json 边界注释"], summary: "无阻塞缺陷" }
         },
         {
           edge: "edge-inbox-hook", nodes: ["inbox", "hook"], dir: "INBOX → HOOK", kind: "ret",
-          title: "Channel 1：Plugin Hook (PostInvocation) 原子签收并标记 deliveredAt",
-          badge: { hook: "DRAINED & MARKED", inbox: "DELIVERED (HOOK)" },
-          payload: { hook: "PostInvocation", deliveredBy: "plugin-hook", injectSteps: [{ systemMessage: "【子助手完工通知】DeepSeek 助手 (dsh) 已完成：42 tests passed..." }] }
+          title: "Plugin Hook 原子注入完工摘要并触发租约释放",
+          badge: { hook: "DRAINED", inbox: "DELIVERED (HOOK)", leases: "RELEASED" },
+          payload: { deliveredBy: "plugin-hook:PostInvocation", releasedLease: "gemini-web:c9a1f", exactlyOnce: true }
+        }
+      ]
+    },
+    {
+      id: "judge-autogate",
+      name: "② Judge AutoGate 自动打回闭环",
+      steps: [
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → DEEPSEEK", kind: "req",
+          title: "派发任务并携带 goal 供自动验收裁判比对",
+          badge: { deepseek: "RUNNING · dsh_j01" },
+          payload: { tool: "worker_send", args: { worker: "deepseek", goal: "新增 lease jobKey 冲突单测并确保 npm test 全绿", prompt: "实现 v1.6.5 租约校验并补单测" } }
         },
         {
-          edge: "edge-hook-cmd", nodes: ["hook", "commander"], dir: "HOOK → CMD", kind: "ret",
-          title: "指挥官无缝收到上下文注入，Idle Pump 检测到已投递自动取消",
-          badge: { commander: "RECEIVED · MERGING", pump: "SUPPRESSED (ALREADY DELIVERED)" },
-          payload: { exactlyOnce: true, duplicateWakePrevented: true, nextAction: "汇总三路子助手成果向用户交付" }
+          edge: "edge-mcp-jobs", nodes: ["mcp", "jobs"], dir: "JOBS RECORD", kind: "warn",
+          title: "jobs.json 落盘 goal 与 autoRetryCount: 0",
+          badge: { jobs: "autoRetryCount: 0" },
+          payload: { key: "deepseek:dsh_j01", goal: "新增 lease jobKey 冲突单测并确保 npm test 全绿", autoRetryCount: 0, state: "pending" }
+        },
+        {
+          edge: "edge-pump-api", nodes: ["pump", "api"], dir: "PUMP → JUDGE", kind: "api",
+          title: "DeepSeek 首次完工，AutoGate 自动调 judge 核验 git diff --stat 与输出",
+          badge: { api: "VERDICT: NEEDS_FIX" },
+          payload: { role: "judge", verdict: "NEEDS_FIX", issues: ["缺少同主管不同 jobKey 冲突断言"], nextAction: "补齐 commander-leases.test.mjs 用例" }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["pump", "deepseek"], dir: "AUTO-FIX → DSH", kind: "warn",
+          title: "buildFixPrompt 自动打回原 sessionId（不惊动总指挥），autoRetryCount → 1",
+          badge: { deepseek: "RETRYING #1", jobs: "autoRetryCount: 1" },
+          payload: { action: "resumeWorkerForAutoGate", sessionId: "dsh_j01", autoRetryCount: 1, prompt: "autoGate 判决 NEEDS_FIX：请补齐同主管不同 jobKey 冲突断言并重跑 npm test" }
+        },
+        {
+          edge: "edge-pump-api", nodes: ["pump", "api"], dir: "RE-JUDGE → PASS", kind: "ret",
+          title: "二次完工再次核验，Judge 判定 PASS",
+          badge: { api: "VERDICT: PASS" },
+          payload: { role: "judge", verdict: "PASS", summary: "diff 与 142 项单测均符合原目标" }
+        },
+        {
+          edge: "edge-inbox-hook", nodes: ["inbox", "hook"], dir: "BANNER → CMD", kind: "ret",
+          title: "formatJudgeBanner 附带 [judge: PASS] 写入 inbox 并唤醒指挥官",
+          badge: { inbox: "DELIVERED", jobs: "STATE: done" },
+          payload: { preview: "[judge: PASS] diff 与 142 项单测均符合原目标\n142 tests passed (0 failed)." }
+        }
+      ]
+    },
+    {
+      id: "tool-limit-continue",
+      name: "③ 权限过滤 & tool_limit 自动续跑",
+      steps: [
+        {
+          edge: "edge-mcp-gemini", nodes: ["mcp", "gemini"], dir: "GEMINI POLL #1", kind: "warn",
+          title: "拦截 Gemini Bridge 权限确认卡片（「要允许 Gemini 使用…允许一次」），禁止早醒",
+          badge: { gemini: "WAITING_PERMISSION", pump: "FILTERED (TRANSIENT)" },
+          payload: { state: "waiting_permission", hasPendingPermission: true, filterPermissionWake: true, action: "skip_wake_continue_polling" }
+        },
+        {
+          edge: "edge-mcp-gemini", nodes: ["mcp", "gemini"], dir: "GEMINI POLL #2", kind: "err",
+          title: "命中硬信号 state:'tool_limit'（绝不按普通 idle 礼貌问句误触发）",
+          badge: { gemini: "STATE: tool_limit" },
+          payload: { state: "tool_limit", hasToolLimit: true, toolLimitContinues: 0, maxToolLimitContinues: 3 }
+        },
+        {
+          edge: "edge-pump-api", nodes: ["pump", "api"], dir: "JUDGE continue_check", kind: "api",
+          title: "调 continue_check 对照原 goal 判断是否未完成",
+          badge: { api: "VERDICT: CONTINUE" },
+          payload: { role: "judge", mode: "continue_check", reason: "tool_limit", verdict: "CONTINUE", summary: "仅完成前 3 节，第 4-6 节尚未写回" }
+        },
+        {
+          edge: "edge-mcp-gemini", nodes: ["pump", "gemini"], dir: "DIRECT CONTINUE", kind: "warn",
+          title: "绕过派发策略直发固定单行续跑提示，toolLimitContinues → 1 并重挂监听",
+          badge: { gemini: "CONTINUING (1/3)", jobs: "continues: 1" },
+          payload: { bypassPolicy: true, prompt: "请仅继续完成原任务中尚未完成的部分，不要重复已完成内容，也不要扩展任何未要求的新功能或优化。", baselineRefreshed: true }
+        },
+        {
+          edge: "edge-leases-inbox", nodes: ["leases", "inbox"], dir: "DONE & RELEASE", kind: "ret",
+          title: "最终完工写入收件箱，释放租约并标记 jobs.json 为 done",
+          badge: { leases: "RELEASED", jobs: "STATE: done", inbox: "EVENT WRITTEN" },
+          payload: { state: "idle", toolLimitContinues: 1, leaseReleased: true, wake: "injected" }
+        }
+      ]
+    },
+    {
+      id: "multi-commander-leases",
+      name: "④ 多主管并发与租约避让",
+      steps: [
+        {
+          edge: "edge-mcp-leases", nodes: ["mcp", "leases"], dir: "LEASE CHECK #1", kind: "api",
+          title: "同一主管 conv_A 并发派发第 1 个 Gemini 任务，锁定 /app/c111",
+          badge: { leases: "LOCK c111 (job1)" },
+          payload: { resourceKey: "gemini-web:chat:c111", conversationId: "conv_A", jobKey: "job1", ttlMs: 1800000 }
+        },
+        {
+          edge: "edge-mcp-gemini", nodes: ["mcp", "gemini"], dir: "PICK AVOID OWN BUSY", kind: "warn",
+          title: "conv_A 紧接着派第 2 个任务：默认避让含自身活跃 jobKey 的 c111，无空闲则报 no_free_gemini_tab 或 autoOpenTab 新开",
+          badge: { gemini: "AUTO-OPEN /app/c222" },
+          payload: { caller: "conv_A", skipped: ["c111 (active own jobKey:job1)"], autoOpenTab: true, opened: geminiBase, assignedChatId: "c222" }
+        },
+        {
+          edge: "edge-mcp-doubao", nodes: ["mcp", "doubao"], dir: "DOUBAO MUTEX", kind: "req",
+          title: "并发调用豆包时获取跨进程短互斥锁 withOperationLock('doubao-ui')",
+          badge: { doubao: "LOCK: doubao-ui" },
+          payload: { lockName: "doubao-ui", foreignSnapshotGuard: "isForeignSessionSnapshot(boundId, snap)", singleWindowSpaCaveat: true }
+        },
+        {
+          edge: "edge-leases-inbox", nodes: ["leases", "inbox"], dir: "FOREIGN GUARD", kind: "err",
+          title: "若豆包前台被切至他人会话，isForeignSessionSnapshot 跳过快照不误报完工",
+          badge: { doubao: "SKIP FOREIGN SNAP", leases: "PROTECTED" },
+          payload: { boundSessionId: "384629001", polledSessionId: "384629999", ignored: true, reason: "foreign_session_snapshot" }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "DSH PARALLEL", kind: "ret",
+          title: "DeepSeek 天然全并发：每次 worker_send 自动新建独立 sessionId 并并行回传",
+          badge: { deepseek: "2 SESSIONS PARALLEL" },
+          payload: { parallelSessions: ["dsh_a1", "dsh_a2"], allNotifiedTo: "conv_A" }
+        }
+      ]
+    },
+    {
+      id: "jobs-restart",
+      name: "⑤ jobs.json 进程重启恢复监控",
+      steps: [
+        {
+          edge: "edge-mcp-jobs", nodes: ["mcp", "jobs"], dir: "PERSIST PENDING", kind: "warn",
+          title: "派发 DeepSeek 耗时任务时已写入 jobs.json (state:'pending')",
+          badge: { jobs: "PERSISTED: dsh_r9" },
+          payload: { key: "deepseek:dsh_r9", worker: "deepseek", sessionId: "dsh_r9", state: "pending" }
+        },
+        {
+          edge: "edge-mcp-jobs", nodes: ["jobs", "mcp"], dir: "RESTART → RESTORE", kind: "req",
+          title: "MCP 服务重启，启动期调用 restorePendingJobs() 重新读取未完成任务",
+          badge: { mcp: "RESTORING 1 JOB" },
+          payload: { action: "restorePendingJobs", foundPending: 1, reattached: ["deepseek:dsh_r9"] }
+        },
+        {
+          edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "COLD /state PROBE", kind: "req",
+          title: "适配器冷查 DSH Bridge GET /state?sessionId=dsh_r9（返回 exitCode + lastReply）",
+          badge: { deepseek: "IDLE · EXIT 0" },
+          payload: { bridgeCall: "GET /state?sessionId=dsh_r9", running: false, exitCode: 0, stdoutTail: "all checks green" }
+        },
+        {
+          edge: "edge-jobs-inbox", nodes: ["jobs", "inbox"], dir: "FINALIZE & WAKE", kind: "ret",
+          title: "jobs.json 标记 state:'done'，补发唯一完工通知到原 conversationId",
+          badge: { jobs: "STATE: done", inbox: "RECOVERED EVENT" },
+          payload: { jobState: "done", finishedAt: "2026-12-30T15:30:02Z", zeroLostNotice: true }
         }
       ]
     },
     {
       id: "dsh-v113",
-      name: "② DeepSeek 一步工作区+权限拉满",
+      name: "⑥ DeepSeek 一步工作区+权限拉满",
       steps: [
         {
           edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
           title: "指挥官仅传 workspace 名与 provider/model 简写",
           badge: { commander: "STATE: RUNNING", mcp: "RESOLVING SHORTCUTS" },
-          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "D:\\Gemini work\\SandroneTask", model: "opencode-go/deepseek-v4.1-flash", prompt: "运行 cargo test 并输出报告" } }
+          payload: { tool: "worker_send", args: { worker: "deepseek", workspace: "D:\\Gemini work\\SandroneTask", model: "opencode-go/deepseek-v4.1-flash" } }
         },
         {
           edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → DSH BRIDGE", kind: "req",
-          title: "DSH Bridge 自动匹配/创建工作区 + 回填 cwd + 切模型 + 设 danger-full-access",
+          title: "自动匹配/创建工作区 + 回填 cwd + 切模型 + 设 danger-full-access",
           badge: { deepseek: "BRIDGE v1.1.3 · ACTIVE" },
-          payload: { bridgeCalls: ["GET /workspaces (id→title→path)", "POST /workspace/create (if missing)", "POST /session/create {workspaceId, provider, model, permission:'danger-full-access'}", "POST /send"], response: { ok: true, sessionId: "dsh_s77", cwd: "D:\\Gemini work\\SandroneTask", permission: "danger-full-access" } }
-        },
-        {
-          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "SESSION/EVENT → INBOX", kind: "ret",
-          title: "监听 session/event (turn/end) 捕获最终回复并落盘收件箱",
-          badge: { deepseek: "TURN/END CACHED", inbox: "EVENT WRITTEN" },
-          payload: { source: "dsh-commander-bridge", event: "turn/end", lastResponseTail: "test result: ok. 7 passed; 0 failed; clippy 0 warnings" }
+          payload: { sessionId: "dsh_s77", cwd: "D:\\Gemini work\\SandroneTask", permission: "danger-full-access" }
         },
         {
           edge: "edge-inbox-pump", nodes: ["inbox", "pump"], dir: "INBOX → PUMP (4s)", kind: "warn",
           title: "指挥官已进入 RUN_IDLE，4 秒后 Idle Wake Pump 接管",
           badge: { commander: "STATE: RUN_IDLE", pump: "FIRING agentapi" },
-          payload: { conversationState: "RUN_IDLE", delayMs: 4000, transport: "agentapi send-message --title=子助手完工通知" }
+          payload: { conversationState: "RUN_IDLE", delayMs: 4000, transport: "agentapi send-message" }
         },
         {
           edge: "edge-pump-cmd", nodes: ["pump", "commander"], dir: "AGENTAPI → CMD", kind: "warn",
@@ -1417,79 +1776,49 @@
     },
     {
       id: "dsh-fallback",
-      name: "③ DSH 旧桥 404 权限降级",
+      name: "⑦ DSH 旧桥 404 权限降级",
       steps: [
         {
           edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
-          title: "指挥官调用 dsh_control 切换活跃会话权限为 workspace-write",
+          title: "调用 dsh_control 切换活跃会话权限为 workspace-write",
           badge: { commander: "CALLING dsh_control", mcp: "NORMALIZING PERM" },
           payload: { tool: "dsh_control", args: { action: "permission_set", sessionId: "dsh_old_12", permission: "workspace" } }
         },
         {
           edge: "edge-mcp-deepseek", nodes: ["mcp", "deepseek"], dir: "MCP → OLD BRIDGE", kind: "warn",
-          title: "原生 POST /permission 返回 HTTP 404（旧版桌面桥未升级）",
+          title: "原生 POST /permission 返回 HTTP 404，自动降级 /send '/permission workspace-write'",
           badge: { deepseek: "404 → /send FALLBACK" },
-          payload: { attempt1: "POST /permission → 404 Not Found", fallback: "POST /send { sessionId: 'dsh_old_12', text: '/permission workspace-write' }", ok: true, fallbackUsed: true }
+          payload: { attempt1: "POST /permission → 404", fallback: "POST /send '/permission workspace-write'", ok: true }
         },
         {
           edge: "edge-cmd-mcp", nodes: ["mcp", "commander"], dir: "MCP → CMD", kind: "ret",
-          title: "无缝返回规范化权限结果，上层指挥官零报错感知",
+          title: "无缝返回规范化权限结果，上层零报错感知",
           badge: { mcp: "COMPACT OK", commander: "PERM UPDATED" },
           payload: { ok: true, sessionId: "dsh_old_12", permission: "workspace-write", via: "slash-command-fallback" }
         }
       ]
     },
     {
-      id: "doubao-switch",
-      name: "④ 豆包新任务 & 跳转基线重建",
-      steps: [
-        {
-          edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
-          title: "派发豆包代码分析任务并指定 workspace 名称",
-          badge: { commander: "DISPATCHING DOUBAO", mcp: "MATCHING WORKSPACE" },
-          payload: { tool: "worker_send", args: { worker: "doubao", workspace: "SandroneTask", prompt: "分析 src/core/gpu.rs WDDM 结构体对齐风险" } }
-        },
-        {
-          edge: "edge-mcp-doubao", nodes: ["mcp", "doubao"], dir: "MCP → DOUBAO CDP", kind: "req",
-          title: "pickDoubaoTarget 排除 doubao-background → 打开项目 → 触发新建任务并发送",
-          badge: { doubao: "/chat/workspace → /chat/newId" },
-          payload: { target: "chrome://doubao-chat/chat", newChat: true, responseCountBefore: 0, lastResponseTailBefore: "", redirectedUrl: "chrome://doubao-chat/chat/99182736" }
-        },
-        {
-          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "WAKE BASELINE", kind: "ret",
-          title: "resolvePostSendBaseline 用发送前快照重建基线，非空 tailChanged 判定真实完工",
-          badge: { mcp: "BASELINE REBUILT", inbox: "EVENT LOGGED" },
-          payload: { baseline: { responseCount: 0, tail: "" }, detected: { responseCount: 1, tailChanged: true, nonEmptyTail: true } }
-        },
-        {
-          edge: "edge-inbox-hook", nodes: ["inbox", "hook"], dir: "INBOX → HOOK", kind: "ret",
-          title: "通过 Hook 注入分析要点清单，不污染原对话",
-          badge: { hook: "INJECTED", commander: "GOT ANALYSIS" },
-          payload: { ok: true, notice: "豆包已完成代码分析：未发现 x64 对齐偏移问题，建议增加节点上限校验。" }
-        }
-      ]
-    },
-    {
       id: "consume-suppress",
-      name: "⑤ worker_wait 消费抑制防重",
+      name: "⑧ worker_wait 消费抑制 + 租约释放",
       steps: [
         {
           edge: "edge-cmd-mcp", nodes: ["commander", "mcp"], dir: "CMD → MCP", kind: "req",
-          title: "派发任务后指挥官主动调用 worker_wait 同步等待结果",
+          title: "指挥官主动调用 worker_wait 同步等待结果",
           badge: { commander: "WAITING (worker_wait)", mcp: "POLLING STATUS" },
-          payload: { tool: "worker_wait", args: { worker: "codex", jobId: "job_c09", timeoutSec: 60 } }
+          payload: { tool: "worker_wait", args: { worker: "codex", jobId: "job_c09", timeoutMs: 60000 } }
         },
         {
           edge: "edge-mcp-codex", nodes: ["mcp", "codex"], dir: "MCP → CODEX", kind: "req",
           title: "codex exec 后台作业执行完成，退出码 0",
           badge: { codex: "EXIT 0 · DONE" },
-          payload: { jobId: "job_c09", state: "completed", exitCode: 0, stdoutTail: "Refactored 3 files cleanly." }
+          payload: { jobId: "job_c09", state: "completed", exitCode: 0 }
         },
         {
-          edge: "edge-mcp-inbox", nodes: ["mcp", "inbox"], dir: "OBSERVE SUPPRESS", kind: "ret",
-          title: "worker_wait 消费结果的同时将 inbox 事件标记 consumedAt，取消 Pump 并跳过 Hook",
-          badge: { inbox: "CONSUMED · SUPPRESSED", hook: "SKIPPED", pump: "CANCELLED" },
-          payload: { consumedAt: "2026-12-30T10:35:12Z", consumedBy: "worker_wait", hookAction: "skip", pumpAction: "cancel" }
+          edge: "edge-leases-inbox", nodes: ["leases", "inbox"], dir: "OBSERVE SUPPRESS", kind: "ret",
+          title: "标记 inbox consumedAt + jobs observed + releaseByJobKey，取消 Pump 并跳过 Hook",
+          badge: { inbox: "CONSUMED", jobs: "observed", leases: "RELEASED", hook: "SKIPPED", pump: "CANCELLED" },
+          payload: { consumedBy: "worker_wait", jobState: "observed", leaseReleased: true, duplicateWake: false }
         }
       ]
     }
@@ -1573,10 +1902,17 @@
     $("#simStepCounter").textContent = `0 / ${currentScenario.steps.length}`;
     $("#simConsole").innerHTML = `<div style="color:var(--text-dim);padding:10px 4px;">就绪：${escapeHtml(currentScenario.name)}（共 ${currentScenario.steps.length} 帧）</div>`;
     $("#badge-commander").textContent = "STATE: IDLE";
-    $("#badge-mcp").textContent = "7 TOOLS + 3 ALIASES READY";
+    $("#badge-mcp").textContent = "8 CORE TOOLS (+ api_agent) + 3 ALIASES";
+    $("#badge-jobs").textContent = "7d TTL · ≤100";
+    $("#badge-leases").textContent = "30m TTL · MUTEX";
     $("#badge-inbox").textContent = "锁文件 + 原子重命名 (EXACTLY-ONCE)";
     $("#badge-hook").textContent = "Pre/PostInvocation / Stop";
-    $("#badge-pump").textContent = "4s 探活 IDLE → agentapi 唤醒";
+    $("#badge-pump").textContent = "4s IDLE → agentapi · autoGate · continue";
+    $("#badge-api").textContent = "HEADER: x-opencode-session · KEY 脱敏";
+    $("#badge-gemini").textContent = "避让正忙页(含自身jobKey) + 权限过滤";
+    $("#badge-doubao").textContent = "doubao-ui 短互斥锁 + 归属防串窗";
+    $("#badge-deepseek").textContent = "danger-full-access + 自动新 sessionId";
+    $("#badge-codex").textContent = "PATH / CODEX_BIN 自动探测";
   }
 
   function runOneStep() {
@@ -1608,7 +1944,7 @@
       });
     }
 
-    const packetColor = step.kind === "ret" ? "var(--emerald)" : step.kind === "warn" ? "var(--amber)" : "var(--cyan)";
+    const packetColor = step.kind === "ret" ? "var(--emerald)" : step.kind === "warn" ? "var(--amber)" : step.kind === "api" ? "var(--purple)" : step.kind === "err" ? "var(--rose)" : "var(--cyan)";
     animatePacket(step.edge, packetColor);
 
     $("#simStepDesc").textContent = `Step ${simStepIdx + 1}: ${step.title}`;
@@ -1620,7 +1956,7 @@
     if (simStepIdx === 0) consoleEl.innerHTML = "";
     const ts = new Date().toTimeString().slice(0, 8);
     const item = document.createElement("div");
-    item.className = `log-item ${step.kind === "ret" ? "ret" : step.kind === "warn" ? "warn" : ""}`;
+    item.className = `log-item ${step.kind === "ret" ? "ret" : step.kind === "warn" ? "warn" : step.kind === "api" ? "api" : step.kind === "err" ? "err" : ""}`;
     item.innerHTML = `
       <div class="log-meta"><span>[${ts}] #${simStepIdx + 1} ${escapeHtml(step.dir)}</span><span>${step.kind.toUpperCase()}</span></div>
       <div class="log-title">${escapeHtml(step.title)}</div>
@@ -1689,14 +2025,15 @@
   const COMPACT_SAMPLES = [
     {
       id: "worker_list",
-      label: "worker_list",
+      label: "worker_list (+apiAgent)",
       compact: {
         workers: [
           { worker: "gemini-web", available: true, mode: "browser-cdp", role: "前端设计与代码审核" },
           { worker: "doubao", available: true, mode: "desktop-cdp", role: "画图 + 分析代码" },
           { worker: "deepseek", available: true, mode: "dsh-bridge", role: "写后端代码 + 全量测试", activeJobs: 1 },
           { worker: "codex", available: false, mode: "cli-exec", role: "通用编码 + 重构兜底", note: "Not installed in PATH yet." }
-        ]
+        ],
+        apiAgent: { available: true, configured: true, keySource: "config", provider: "opencode-go", model: "deepseek-v4.1-flash", enabledRoles: ["scout", "judge", "reviewer", "ask"] }
       },
       verbose: {
         workers: [
@@ -1705,12 +2042,61 @@
           { worker: "deepseek", label: "DeepSeek 助手 (dsh)", short: "dsh", kind: "dsh-bridge", mode: "dsh-bridge", available: true, role: "写后端代码 + 全量测试", duties: ["后端接口、服务与数据层实现", "脚本/自动化", "编写并跑全量测试与回归"], bridgeUrl: loopbackUrl(8788), activeJobs: 1, note: "Connected to running dsh-commander-bridge v1.1.3.", warnings: [] },
           { worker: "codex", label: "Codex 助手", short: "Codex", kind: "cli-exec", mode: "cli-exec", available: false, role: "通用编码 + 重构兜底", duties: ["通用功能实现、修 bug、重构", "命令行与工程杂项", "以上专长不匹配或不可用时兜底"], binary: null, activeJobs: 0, note: "Not installed in PATH yet. Install Codex CLI or set CODEX_BIN to activate.", warnings: [] }
         ],
+        apiAgent: { available: true, configured: true, apiEnabled: true, keySource: "config", apiKeyMasked: "sk-****7a2c", provider: "opencode-go", model: "deepseek-v4.1-flash", baseUrl: "https:" + "//opencode.ai/inference/go/openai/v1", enabledRoles: ["scout", "judge", "reviewer", "ask"], timeoutMs: 60000, maxOutputChars: 1200, maxDiffChars: 60000 },
         routingTable: [
           { worker: "doubao", label: "豆包", role: "画图、配图/图像处理 + 代码分析" },
           { worker: "deepseek", label: "DeepSeek (dsh)", role: "写后端代码 + 全量测试" },
           { worker: "gemini-web", label: "Gemini（网页版）", role: "前端设计与前端实现 + 代码审核" },
           { worker: "codex", label: "Codex", role: "通用编码、重构、命令行杂项（兜底）" }
         ]
+      }
+    },
+    {
+      id: "api_scout",
+      label: "api_agent (scout 坐标卡)",
+      compact: {
+        ok: true,
+        role: "scout",
+        model: "deepseek-v4.1-flash",
+        card: "adapters/commander-leases.mjs:159 acquireLease(input, opts) | 冲突: 他主管或不同活跃 jobKey 返回 null | 同主管同 jobKey 可刷新\nadapters/commander-leases.mjs:318 withOperationLock(name, fn) | doubao-ui 短互斥锁\n约束: default TTL=30m; AGENT_COMMANDER_LEASES 可覆盖",
+        usage: { promptTokens: 1480, completionTokens: 112 }
+      },
+      verbose: {
+        ok: true,
+        role: "scout",
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+        rawFilesScanned: [
+          "adapters/commander-leases.mjs (382 lines, 12899 bytes — skipped raw dump into Commander context!)",
+          "adapters/gemini-web.mjs (710 lines — leaseBlocksGeminiTab lines 122..180)",
+          "adapters/doubao.mjs (645 lines — withOperationLock('doubao-ui') call sites)",
+          "server.mjs (1257 lines — handleWorkerSend lease acquisition & releaseByJobKey)"
+        ],
+        warning: "若总指挥直接连续 read_file 四份大源码，将消耗 >8500 输入 tokens；改用 api_agent(scout) 仅回传 <=350 字精准坐标卡，节省 90%+ 主会话上下文。",
+        card: "adapters/commander-leases.mjs:159 acquireLease(input, opts) | 冲突: 他主管或不同活跃 jobKey 返回 null | 同主管同 jobKey 可刷新\nadapters/commander-leases.mjs:318 withOperationLock(name, fn) | doubao-ui 短互斥锁\n约束: default TTL=30m; AGENT_COMMANDER_LEASES 可覆盖",
+        usage: { promptTokens: 1480, completionTokens: 112, estimatedMainContextSavedTokens: 7800 }
+      }
+    },
+    {
+      id: "api_continue",
+      label: "api_agent (continue_check)",
+      compact: {
+        ok: true,
+        verdict: "CONTINUE",
+        summary: "原目标要求更新6个模块，当前仅完成前3节，因 tool_limit 中断",
+        usage: { totalTokens: 640 }
+      },
+      verbose: {
+        ok: true,
+        role: "judge",
+        mode: "continue_check",
+        reason: "tool_limit",
+        goal: "把 docs/showcase.html 从 v1.5.0 升级到 v1.6.5 并用 vm.Script 校验写回",
+        workerOutputExcerpt: "...已完成 Hero 与拓扑 SVG，接下来触发工具调用上限，未写回最终校验。顺便要不要我再帮你生成一份英文版？",
+        rulesApplied: ["忽略礼貌性扩展建议（如英文版）", "硬信号 state==='tool_limit' 才允许调用", "解析失败/超时 fail-open 返回 ABORT"],
+        verdict: "CONTINUE",
+        summary: "原目标要求更新6个模块，当前仅完成前3节，因 tool_limit 中断",
+        usage: { promptTokens: 590, completionTokens: 50, totalTokens: 640 }
       }
     },
     {
@@ -1737,82 +2123,42 @@
         workspaceTitle: "agent-commander-mcp",
         model: { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" },
         permission: "danger-full-access",
-        promptPreview: "请为 dsh-bridge /permission 补充 404 降级单测并执行 npm test...",
+        goal: "补齐 /permission 404 降级单测并跑 npm test",
         bridge: { url: loopbackUrl(8788), version: "1.1.3", pid: 41088, healthy: true },
         pendingInput: null,
         error: null,
         warnings: [],
-        wake: { armed: true, conversationId: "conv_8f21a9", transport: "antigravity-ls", inboxPath: "C:\\Users\\34982\\.gemini\\antigravity-commander\\inbox.json", reason: "" }
+        wake: { armed: true, conversationId: "conv_8f21a9", transport: "antigravity-ls", jobsPath: "~/.gemini/antigravity-commander/jobs.json", reason: "" }
       }
     },
     {
       id: "worker_status",
-      label: "worker_status (Doubao)",
+      label: "worker_status (Gemini tool_limit)",
       compact: {
-        worker: "doubao",
-        state: "idle",
-        sessionId: "38462903149612802",
-        workspaceId: "ws_sandrone",
-        inWorkspace: true,
-        responseCount: 1,
-        lastResponseTail: "已完成 SandroneTask gpu.rs 结构体分析：1) D3DKMT_QUERYSTATISTICS_RESULT 776B 对齐正确；2) 建议给 node_count 增加上限守卫…"
+        worker: "gemini-web",
+        state: "tool_limit",
+        hasToolLimit: true,
+        sessionId: "c9a1f2e0",
+        responseCount: 2,
+        lastResponseTail: "已定位 3 处模块差异，达到工具调用上限…"
       },
       verbose: {
-        worker: "doubao",
+        worker: "gemini-web",
         targetId: "832CEDF3F8B48D41BA7144C36638ADEA",
-        state: "idle",
-        title: "SandroneTask 代码分析 - 豆包",
-        url: "chrome://doubao-chat/chat/38462903149612802",
-        sessionId: "38462903149612802",
-        workspaceId: "ws_sandrone",
-        inWorkspace: true,
+        state: "tool_limit",
+        hasToolLimit: true,
+        hasPendingPermission: false,
+        title: "showcase v1.6.5 升级 - Gemini",
+        url: geminiBase + "/c9a1f2e0",
+        sessionId: "c9a1f2e0",
         textboxReady: true,
-        hasDraft: false,
-        canSend: false,
         stopBtn: false,
         isGenerating: false,
         errorBanner: "",
         attachments: [],
-        responseCount: 1,
-        lastResponseTail: "已完成 SandroneTask gpu.rs 结构体分析：1) D3DKMT_QUERYSTATISTICS_RESULT 776B 对齐正确；2) 建议给 node_count 增加上限守卫…（verbose 模式保留最多 4000 字符完整尾部与页面诊断字段）"
-      }
-    },
-    {
-      id: "dsh_control",
-      label: "dsh_control (models/commands)",
-      compact: {
-        ok: true,
-        models: [
-          { provider: "opencode-go", ids: ["deepseek-v4.1-flash (low|medium|high)", "deepseek-r2 (medium|high)"] },
-          { provider: "anthropic", ids: ["claude-sonnet-4-6 (low|medium|high)"] }
-        ],
-        commands: ["/compact: 压缩当前会话上下文", "/permission: 查看或切换会话权限预设", "/clear: 清空当前对话上下文"]
-      },
-      verbose: {
-        ok: true,
-        bridgeUrl: loopbackUrl(8788),
-        models: [
-          {
-            provider: "opencode-go",
-            label: "OpenCode Go",
-            models: [
-              { id: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash", contextWindow: 128000, supportsVision: false, reasoningEfforts: ["low", "medium", "high"], description: "Fast reasoning & coding model" },
-              { id: "deepseek-r2", displayName: "DeepSeek R2", contextWindow: 128000, supportsVision: false, reasoningEfforts: ["medium", "high"], description: "Deep reasoning model" }
-            ]
-          },
-          {
-            provider: "anthropic",
-            label: "Anthropic",
-            models: [
-              { id: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", contextWindow: 200000, supportsVision: true, reasoningEfforts: ["low", "medium", "high"], description: "Balanced engineering model" }
-            ]
-          }
-        ],
-        commands: [
-          { name: "compact", slash: "/compact", source: "builtin", description: "压缩当前会话上下文", args: [] },
-          { name: "permission", slash: "/permission", source: "builtin", description: "查看或切换会话权限预设", args: ["preset"] },
-          { name: "clear", slash: "/clear", source: "builtin", description: "清空当前对话上下文", args: [] }
-        ]
+        responseCount: 2,
+        quota: { remainingPct: 84, model: "pro" },
+        lastResponseTail: "已定位 3 处模块差异，达到工具调用上限…（verbose 模式保留最多 4000 字符完整尾部与诊断字段）"
       }
     }
   ];
@@ -1845,7 +2191,7 @@
     $("#statBytes").textContent = `${bytes} B`;
     $("#statTokens").textContent = `~${estTokens(activeStr)} tok`;
     $("#statBaseBytes").textContent = `${baseBytes} B`;
-    $("#statTailCap").textContent = isCompactMode ? "1200 chars (默认)" : "4000 chars (verbose)";
+    $("#statTailCap").textContent = isCompactMode ? "1200 chars (可配置)" : "4000 chars (verbose)";
     $("#statPruneNote").textContent = isCompactMode ? "单行 JSON · 裁剪 null/\"\"/[] · 保留 false/0" : "完整格式化 JSON · 保留全部诊断与目录字段";
     $("#compactSavingsBadge").textContent = isCompactMode ? `-${saved}% 体积压缩` : "Verbose 100% 原始体积";
     $("#compactSavingsBadge").className = isCompactMode ? "badge emerald" : "badge amber";
@@ -1862,46 +2208,62 @@
     const str = isCompactMode
       ? JSON.stringify(activeCompactSample.compact)
       : JSON.stringify(activeCompactSample.verbose, null, 2);
-    copyText(str, isCompactMode ? "已复制 v1.5.0 单行紧凑 JSON" : "已复制 Verbose 全量 JSON");
+    copyText(str, isCompactMode ? "已复制单行紧凑 JSON" : "已复制 Verbose 全量 JSON");
   });
   renderCompactLab();
 
-  // ===================== 03. ROLE ROUTER & TOOL BUILDER =====================
+  // ===================== 03. HARD GATE, ROLE ROUTER & TOOL BUILDER =====================
+  $$("#gateChecklist input[type='checkbox']").forEach(cb => {
+    cb.addEventListener("change", () => {
+      const done = $$("#gateChecklist input[type='checkbox']:checked").length;
+      const b = $("#gateStatusBadge");
+      b.textContent = `已自检 ${done} / 3`;
+      b.className = done === 3 ? "badge emerald" : "badge amber";
+    });
+  });
+
   const ROLES = [
     {
-      id: "gemini-web", label: "Gemini（网页版）", badge: "cyan",
-      role: "前端设计与代码审核",
-      duties: ["前端页面设计、布局与交互实现", "UI 细节打磨与响应式动效", "代码审核与评审意见"],
-      keywords: ["前端", "页面", "html", "css", "ui", "布局", "交互", "展示", "审核", "review", "评审", "样式", "组件", "设计"]
+      id: "gemini-web", label: "Gemini（网页版）", badge: "cyan", tool: "worker_send",
+      role: "前端设计 + UI 实现 + 代码审核",
+      duties: ["HTML/CSS/布局/配色/双主题/视觉修复", "严禁误派 deepseek 或总指挥包办", "支持 /app/<chatId>、newChat、autoOpenTab"],
+      keywords: ["前端", "页面", "html", "css", "ui", "布局", "交互", "展示", "审核", "样式", "双主题", "配色", "排版", "组件"]
     },
     {
-      id: "deepseek", label: "DeepSeek 助手 (dsh)", badge: "emerald",
+      id: "deepseek", label: "DeepSeek 助手 (dsh)", badge: "emerald", tool: "worker_send",
       role: "写后端代码 + 全量测试",
-      duties: ["后端接口、服务与数据层实现", "脚本/自动化与协议桥接", "编写并跑全量测试与回归"],
-      keywords: ["后端", "接口", "api", "测试", "单测", "回归", "数据库", "服务", "rust", "node", "bridge", "server", "cargo", "npm test"]
+      duties: ["后端接口、API、CLI、脚本、数据层", "构建报错修复与全量单元测试", "天然全并发，新会话默认完全权限"],
+      keywords: ["后端", "接口", "测试", "单测", "回归", "数据库", "服务", "rust", "node", "bridge", "server", "cargo", "npm test", "构建"]
     },
     {
-      id: "doubao", label: "豆包", badge: "indigo",
-      role: "画图 + 分析代码",
-      duties: ["画图、配图、图像处理与创意草图", "阅读代码做逻辑/问题分析", "把分析写成要点清单"],
+      id: "doubao", label: "豆包", badge: "indigo", tool: "worker_send",
+      role: "画图 + 图像处理 + 分析代码",
+      duties: ["画图、配图、图像处理与视觉素材", "阅读代码做逻辑/问题分析清单", "doubao-ui 互斥锁 + 防串窗"],
       keywords: ["画图", "立绘", "配图", "图像", "插画", "图标", "分析", "逻辑", "梳理", "要点", "阅读代码", "草图"]
     },
     {
-      id: "codex", label: "Codex 助手", badge: "amber",
+      id: "codex", label: "Codex 助手", badge: "amber", tool: "worker_send",
       role: "通用编码 + 重构兜底",
       duties: ["通用功能实现、修 bug、重构", "命令行与工程杂项", "以上专长不匹配或不可用时兜底"],
-      keywords: ["重构", "bug", "cli", "命令行", "脚本", "杂项", "兜底", "rename", "迁移"]
+      keywords: ["重构", "bug", "cli", "命令行", "杂项", "兜底", "rename", "迁移"]
+    },
+    {
+      id: "api_agent", label: "API 微代理层（api-worker.mjs）", badge: "purple", tool: "api_agent", isApi: true,
+      role: "scout ≤350字坐标卡 · judge 核验 · reviewer 红队审校 · ask",
+      duties: ["查仓库结构 / 定位接口 / 读 >100 行大源码先调 scout", "红队 diff 缺陷审校调 reviewer，完工核验与 tool_limit 防扩项调 judge", "默认走 opencode-go/deepseek-v4.1-flash + x-opencode-session 头，极低 Token"],
+      keywords: ["scout", "侦察", "定位", "仓库结构", "大源码", "100行", "reviewer", "红队", "diff", "审校", "judge", "核验", "验收", "判决", "continue_check", "tool_limit"]
     }
   ];
 
   const ROUTER_PRESETS = [
     "设计双主题交互式前端展示页并审核代码",
+    "查仓库结构定位 acquireLease（读 >100 行大源码）",
+    "对本次 git diff 做红队审校并输出 p0/p1/p2",
     "写 Rust 后端采集接口并跑全量回归测试",
-    "画一张桑多涅透明底赛璐璐立绘并分析代码结构",
-    "批量重构遗留命令行工具脚本"
+    "画一张透明底赛璐璐立绘并分析代码结构"
   ];
 
-  let lastMatchedWorker = "gemini-web";
+  let lastMatchedRole = ROLES[0];
 
   function routeTask(text) {
     const q = (text || "").toLowerCase();
@@ -1916,10 +2278,10 @@
   function renderRouter() {
     const text = $("#routerInput").value;
     const matched = routeTask(text);
-    lastMatchedWorker = matched.role.id;
+    lastMatchedRole = matched.role;
     $("#routerMatchLabel").textContent = `推荐: ${matched.role.id}`;
     $("#roleCardsGrid").innerHTML = ROLES.map(r => `
-      <div class="role-card ${r.id === matched.role.id ? "matched" : ""}">
+      <div class="role-card ${r.isApi ? "api-role" : ""} ${r.id === matched.role.id ? "matched" : ""}">
         <div class="role-head">
           <span class="role-name">${escapeHtml(r.label)}</span>
           <span class="badge ${r.badge}">${escapeHtml(r.id)}</span>
@@ -1930,7 +2292,7 @@
     `).join("");
     $("#routerExplain").innerHTML = matched.score > 0
       ? `命中关键词 <code>${matched.hits.map(escapeHtml).join(" / ")}</code> → 路由至 <strong>${escapeHtml(matched.role.label)}</strong>`
-      : `未命中特定专长关键词 → 自动落入兜底助手 <strong>Codex (codex)</strong>`;
+      : `未命中特定专长关键词 → 落入兜底助手 <strong>Codex (codex)</strong>`;
   }
 
   $("#routerPresets").innerHTML = ROUTER_PRESETS.map(p =>
@@ -1942,32 +2304,96 @@
   $("#routerInput").addEventListener("input", renderRouter);
   renderRouter();
 
-  // MCP Tool Builder
+  // MCP Tool Builder (v1.6.5: api_agent + worker_send new params)
   const builderState = {
-    prompt: "为 dsh-bridge /permission 补充 404 降级单测并跑 npm test",
+    prompt: "将 docs/showcase.html 增量升级到 v1.6.5 并校验内联 JS",
+    goal: "完成全部 6 项升级且保留 live-snapshot-data 与双主题交互",
     workspace: "agent-commander-mcp",
     model: "opencode-go/deepseek-v4.1-flash",
     permission: "danger-full-access",
     chatMode: "task",
-    sessionId: "sess_94a1f2",
+    sessionId: "c9a1f2e0",
     dshAction: "permission_set",
     doubaoAction: "workspaces",
-    limit: "8"
+    limit: "8",
+    apiMode: "",
+    apiCwd: "D:\\Gemini work\\agent-commander-mcp",
+    apiPattern: "acquireLease",
+    apiFocus: "检查并发租约竞争、路径穿越与 Key 脱敏",
+    apiWorkerOutput: "已更新前 3 节，达到工具调用上限",
+    apiSessionId: "ac-showcase-v165"
   };
 
   function renderBuilderFields() {
     const tool = $("#toolSelect").value;
     const worker = $("#builderWorker").value;
+    const apiRole = $("#builderApiRole").value;
     const showWorker = ["worker_send", "worker_status", "worker_wait"].includes(tool);
     $("#workerFieldWrap").style.display = showWorker ? "flex" : "none";
-    $("#builderNewChatWrap").style.display = (tool === "worker_send" && worker === "doubao") ? "inline-flex" : "none";
+    $("#apiRoleWrap").style.display = tool === "api_agent" ? "flex" : "none";
+
+    const showNewChat =
+      (tool === "worker_send" && (worker === "doubao" || worker === "gemini-web")) ||
+      ((tool === "worker_status" || tool === "worker_wait") && worker === "gemini-web");
+    $("#builderNewChatWrap").style.display = showNewChat ? "inline-flex" : "none";
+    if (showNewChat) {
+      $("#builderNewChatLabel").textContent = worker === "gemini-web" ? "newChat: true（新开 /app）" : "newChat: true（新开工作任务）";
+      $("#builderNewChat").checked = worker === "doubao";
+    }
+    const showAutoOpen = ["worker_send", "worker_status", "worker_wait"].includes(tool) && worker === "gemini-web";
+    $("#builderAutoOpenWrap").style.display = showAutoOpen ? "inline-flex" : "none";
 
     let html = "";
-    if (tool === "worker_send") {
+    if (tool === "api_agent") {
+      if (apiRole === "scout") {
+        html = `
+          <div class="grid-2" style="gap:10px">
+            <div class="field-group"><label class="field-label">cwd</label><input type="text" data-bf="apiCwd" value="${escapeHtml(builderState.apiCwd)}" /></div>
+            <div class="field-group"><label class="field-label">pattern（定位关键词/正则）</label><input type="text" data-bf="apiPattern" value="${escapeHtml(builderState.apiPattern)}" /></div>
+          </div>
+          <div class="field-group"><label class="field-label">query / prompt（可选）</label><input type="text" data-bf="prompt" value="${escapeHtml(builderState.prompt)}" /></div>`;
+      } else if (apiRole === "judge") {
+        html = `
+          <div class="grid-2" style="gap:10px">
+            <div class="field-group"><label class="field-label">mode</label>
+              <select data-bf="apiMode">
+                <option value="" ${builderState.apiMode === "" ? "selected" : ""}>default（完工核验 / autoGate）</option>
+                <option value="continue_check" ${builderState.apiMode === "continue_check" ? "selected" : ""}>continue_check（tool_limit 防扩项裁判）</option>
+              </select>
+            </div>
+            <div class="field-group"><label class="field-label">sessionId（x-opencode-session）</label><input type="text" data-bf="apiSessionId" value="${escapeHtml(builderState.apiSessionId)}" /></div>
+          </div>
+          <div class="field-group"><label class="field-label">goal（原验收目标）</label><input type="text" data-bf="goal" value="${escapeHtml(builderState.goal)}" /></div>
+          <div class="field-group"><label class="field-label">workerOutput</label><input type="text" data-bf="apiWorkerOutput" value="${escapeHtml(builderState.apiWorkerOutput)}" /></div>`;
+      } else if (apiRole === "reviewer") {
+        html = `
+          <div class="grid-2" style="gap:10px">
+            <div class="field-group"><label class="field-label">cwd（自动取受控 git diff）</label><input type="text" data-bf="apiCwd" value="${escapeHtml(builderState.apiCwd)}" /></div>
+            <div class="field-group"><label class="field-label">sessionId（x-opencode-session）</label><input type="text" data-bf="apiSessionId" value="${escapeHtml(builderState.apiSessionId)}" /></div>
+          </div>
+          <div class="field-group"><label class="field-label">focus（可选审校重点）</label><input type="text" data-bf="apiFocus" value="${escapeHtml(builderState.apiFocus)}" /></div>`;
+      } else if (apiRole === "ask") {
+        html = `
+          <div class="field-group"><label class="field-label">query / prompt</label><input type="text" data-bf="prompt" value="${escapeHtml(builderState.prompt)}" /></div>
+          <div class="field-group"><label class="field-label">sessionId（x-opencode-session）</label><input type="text" data-bf="apiSessionId" value="${escapeHtml(builderState.apiSessionId)}" /></div>`;
+      } else {
+        html = `<div style="font-size:12px;color:var(--text-muted);padding:8px 0"><code>${apiRole}</code> 无需必填参数（返回脱敏状态或发起短 <code>/chat/completions</code> 连通性测试）。</div>`;
+      }
+    } else if (tool === "worker_send") {
       html += `
         <div class="field-group">
-          <label class="field-label">prompt</label>
+          <label class="field-label"><span>prompt</span>${worker === "gemini-web" ? '<span style="color:var(--amber)">单行/分号串联最稳</span>' : ""}</label>
           <input type="text" data-bf="prompt" value="${escapeHtml(builderState.prompt)}" />
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field-group">
+            <label class="field-label">sessionId（续聊 / 永久 /app/&lt;id&gt;）</label>
+            <input type="text" data-bf="sessionId" placeholder="留空则按默认/newChat 处理" value="${escapeHtml(builderState.sessionId)}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">goal（Judge autoGate 验收目标）</label>
+            <input type="text" data-bf="goal" value="${escapeHtml(builderState.goal)}" />
+          </div>
         </div>`;
       if (worker === "deepseek" || worker === "doubao") {
         html += `
@@ -2006,7 +2432,7 @@
     } else if (tool === "worker_status" || tool === "worker_wait") {
       html += `
         <div class="field-group">
-          <label class="field-label">sessionId / jobId（可选，DeepSeek 互通）</label>
+          <label class="field-label">sessionId / jobId（deepseek / gemini-web / doubao）</label>
           <input type="text" data-bf="sessionId" value="${escapeHtml(builderState.sessionId)}" />
         </div>`;
     } else if (tool === "dsh_control") {
@@ -2021,7 +2447,7 @@
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label">sessionId / permission</label>
+            <label class="field-label">sessionId</label>
             <input type="text" data-bf="sessionId" value="${escapeHtml(builderState.sessionId)}" />
           </div>
         </div>`;
@@ -2054,30 +2480,64 @@
   function buildRpcPayload() {
     const tool = $("#toolSelect").value;
     const worker = $("#builderWorker").value;
+    const apiRole = $("#builderApiRole").value;
     const verbose = $("#builderVerbose").checked;
     const args = {};
 
-    if (tool === "worker_list") {
+    if (tool === "api_agent") {
+      args.role = apiRole;
+      if (apiRole === "scout") {
+        if (builderState.apiCwd.trim()) args.cwd = builderState.apiCwd.trim();
+        if (builderState.apiPattern.trim()) args.pattern = builderState.apiPattern.trim();
+        if (builderState.prompt.trim()) args.query = builderState.prompt.trim();
+      } else if (apiRole === "judge") {
+        if (builderState.apiMode === "continue_check") {
+          args.mode = "continue_check";
+          args.reason = "tool_limit";
+        }
+        if (builderState.goal.trim()) args.goal = builderState.goal.trim();
+        if (builderState.apiWorkerOutput.trim()) args.workerOutput = builderState.apiWorkerOutput.trim();
+        if (builderState.apiSessionId.trim()) args.sessionId = builderState.apiSessionId.trim();
+      } else if (apiRole === "reviewer") {
+        if (builderState.apiCwd.trim()) args.cwd = builderState.apiCwd.trim();
+        if (builderState.apiFocus.trim()) args.focus = builderState.apiFocus.trim();
+        if (builderState.apiSessionId.trim()) args.sessionId = builderState.apiSessionId.trim();
+      } else if (apiRole === "ask") {
+        args.query = builderState.prompt;
+        if (builderState.apiSessionId.trim()) args.sessionId = builderState.apiSessionId.trim();
+      }
+      if (verbose) args.verbose = true;
+    } else if (tool === "worker_list") {
       if (verbose) args.verbose = true;
     } else if (tool === "worker_send") {
       args.worker = worker;
       args.prompt = builderState.prompt;
+      if (builderState.sessionId.trim()) args.sessionId = builderState.sessionId.trim();
+      if (builderState.goal.trim()) args.goal = builderState.goal.trim();
       if ((worker === "deepseek" || worker === "doubao") && builderState.workspace.trim()) {
         args.workspace = builderState.workspace.trim();
       }
       if (worker === "deepseek") {
         if (builderState.model.trim()) args.model = builderState.model.trim();
-        if (builderState.permission !== "danger-full-access") args.permission = builderState.permission;
+        if (builderState.permission) args.permission = builderState.permission;
       }
       if (worker === "doubao") {
         args.newChat = $("#builderNewChat").checked;
         args.chatMode = builderState.chatMode;
       }
+      if (worker === "gemini-web") {
+        if ($("#builderNewChat").checked) args.newChat = true;
+        if ($("#builderAutoOpenTab").checked) args.autoOpenTab = true;
+      }
       if (verbose) args.verbose = true;
     } else if (tool === "worker_status" || tool === "worker_wait") {
       args.worker = worker;
-      if (worker === "deepseek" && builderState.sessionId.trim()) args.sessionId = builderState.sessionId.trim();
-      if (tool === "worker_wait") args.timeoutSec = 60;
+      if (builderState.sessionId.trim()) args.sessionId = builderState.sessionId.trim();
+      if (worker === "gemini-web") {
+        if ($("#builderNewChat").checked) args.newChat = true;
+        if ($("#builderAutoOpenTab").checked) args.autoOpenTab = true;
+      }
+      if (tool === "worker_wait") args.timeoutMs = 60000;
       if (verbose) args.verbose = true;
     } else if (tool === "dsh_control") {
       args.action = builderState.dshAction;
@@ -2109,14 +2569,22 @@
 
   $("#toolSelect").addEventListener("change", renderBuilderFields);
   $("#builderWorker").addEventListener("change", renderBuilderFields);
+  $("#builderApiRole").addEventListener("change", renderBuilderFields);
   $("#builderVerbose").addEventListener("change", updateBuilderOutput);
   $("#builderNewChat").addEventListener("change", updateBuilderOutput);
+  $("#builderAutoOpenTab").addEventListener("change", updateBuilderOutput);
   $("#applyRouteToBuilderBtn").addEventListener("click", () => {
-    $("#toolSelect").value = "worker_send";
-    $("#builderWorker").value = lastMatchedWorker;
+    if (lastMatchedRole.tool === "api_agent") {
+      $("#toolSelect").value = "api_agent";
+      const q = ($("#routerInput").value || "").toLowerCase();
+      $("#builderApiRole").value = /review|红队|diff|审校/.test(q) ? "reviewer" : /judge|核验|验收|continue_check|tool_limit/.test(q) ? "judge" : "scout";
+    } else {
+      $("#toolSelect").value = "worker_send";
+      $("#builderWorker").value = lastMatchedRole.id;
+    }
     builderState.prompt = $("#routerInput").value || builderState.prompt;
     renderBuilderFields();
-    showToast(`已将任务路由到 ${lastMatchedWorker} 并填入构造器`);
+    showToast(`已填入 ${lastMatchedRole.id} 调用参数`);
   });
   $("#copyRpcBtn").addEventListener("click", () => copyText(JSON.stringify(buildRpcPayload(), null, 2), "已复制 MCP JSON-RPC 请求"));
   renderBuilderFields();
@@ -2128,7 +2596,7 @@
     { method: "GET", path: "/permission", note: "v1.1.3 新增：优先调用注入的 permissionPresets.current() + catalog，返回当前预设与可选项。", resp: { ok: true, sessionId: "dsh_s881", current: "danger-full-access", defaultPreset: "workspace-write", options: ["read-only", "workspace-write", "auto", "danger-full-access"] } },
     { method: "POST", path: "/permission", note: "v1.1.3 原生切换会话权限预设；若命中旧版未升级桥返回 404，adapter 自动改发 /send '/permission <preset>'。", resp: { ok: true, sessionId: "dsh_s881", current: "workspace-write", appliedBy: "permissionPresets.set" } },
     { method: "POST", path: "/send", note: "向可见 DSH 会话发送 prompt；支持 mode:'steer' 中途插话；斜杠命令如 /compact 自动路由至 ctx.commands.execute。", resp: { ok: true, sessionId: "dsh_s881", accepted: true, routedAsCommand: false } },
-    { method: "GET", path: "/state", note: "结合 sessionController.state() 与监听 session/event (turn/end) 缓存的最后助手文本，供完工收件箱提取回复预览。", resp: { ok: true, sessionId: "dsh_s881", running: false, state: "idle", lastAssistantText: "42 tests passed in 1.18s (0 failed)." } },
+    { method: "GET", path: "/state", note: "结合 sessionController.state() 与缓存的最后助手文本，支撑重启恢复（restorePendingJobs）冷查完工状态与 preview。", resp: { ok: true, sessionId: "dsh_s881", running: false, state: "idle", lastAssistantText: "142 tests passed (0 failed)." } },
     { method: "POST", path: "/subagent", note: "通过 hmr.executing.exit(...) 逃逸热重载 AsyncLocalStorage，带 revision 乐观锁持久化修改 maxDepth / maxActiveSubagents。", resp: { ok: true, maxDepth: 1, maxActiveSubagents: 6, revision: 14, persisted: true } },
     { method: "GET", path: "/models", note: "列出桌面端真实配置的全部 Provider 与模型推理档位，adapter 默认压缩为紧凑分组列表。", resp: { ok: true, groups: [{ provider: "opencode-go", models: ["deepseek-v4.1-flash", "deepseek-r2"] }, { provider: "anthropic", models: ["claude-sonnet-4-6"] }] } }
   ];
@@ -2209,92 +2677,170 @@
   }
   renderDoubaoTargets();
 
-  // ===================== 05. INBOX & WAKE STATE MACHINE =====================
+  // ===================== 05. INBOX, JOBS, AUTOGATE & TOOL_LIMIT =====================
   const RACE_MODES = {
     hook: {
       steps: [
-        { num: "01", title: "worker_send 武装监听", sub: "记录 pre-send 基线，返回 wake:{armed:true}", state: "done" },
-        { num: "02", title: "子助手完工落盘", sub: "lock + atomic rename 写入 inbox.json", state: "done" },
-        { num: "03", title: "Channel 1 Hook 触发", sub: "指挥官 RUNNING → Pre/PostInvocation 注入", state: "done" },
-        { num: "04", title: "Channel 2 Pump 抑制", sub: "4s 后读到 deliveredAt 非空 → 自动放弃", state: "skipped" }
+        { num: "01", title: "armed + 落盘 jobs.json", sub: "记录基线与 conversationId，返回 wake:{armed:true}", state: "done" },
+        { num: "02", title: "完工写 inbox + 释租约", sub: "原子写入事件并 releaseByJobKey", state: "done" },
+        { num: "03", title: "Channel 1 Hook 注入", sub: "RUNNING → Pre/PostInvocation 标记 deliveredAt", state: "done" },
+        { num: "04", title: "Channel 2 Pump 抑制", sub: "4s 后已投递 → 放弃重复唤醒", state: "skipped" }
       ],
       inbox: {
-        id: "evt_019",
-        conversationId: "conv_8f21a9",
-        worker: "deepseek",
-        sessionId: "sess_94a1",
-        status: "completed",
-        createdAt: "2026-12-30T10:31:02.114Z",
-        deliveredAt: "2026-12-30T10:31:02.480Z",
-        deliveredBy: "plugin-hook:PostInvocation",
-        consumedAt: null,
-        summary: "42 tests passed (0 failed)"
+        id: "evt_019", conversationId: "conv_8f21a9", worker: "deepseek", sessionId: "sess_94a1",
+        status: "completed", deliveredAt: "2026-12-30T15:31:02.480Z", deliveredBy: "plugin-hook:PostInvocation", consumedAt: null
+      },
+      jobs: {
+        key: "deepseek:sess_94a1", state: "done", autoRetryCount: 0, toolLimitContinues: 0, lastToolLimitTail: "", finishedAt: "2026-12-30T15:31:02.114Z"
       },
       verdict: {
-        channelUsed: "Channel 1 — plugin/scripts/inbox-hook.mjs",
-        injectMethod: "injectSteps.systemMessage (force_continue: true)",
-        idlePumpAction: "SKIPPED (event already has deliveredAt)",
-        duplicateNoticeRisk: "0% (Exactly-Once Guaranteed)"
+        channelUsed: "Channel 1 — inbox-hook.mjs",
+        injectMethod: "injectSteps.systemMessage",
+        idlePumpAction: "SKIPPED (deliveredAt set)",
+        leaseAction: "RELEASED (releaseByJobKey)",
+        duplicateNoticeRisk: "0% (Exactly-Once)"
       }
     },
     pump: {
       steps: [
-        { num: "01", title: "worker_send 武装监听", sub: "捕获父进程 hub_*.json 与 RUNNING 会话 ID", state: "done" },
-        { num: "02", title: "子助手完工落盘", sub: "写入 1 条 pending 事件，启动 4 秒延迟泵", state: "done" },
-        { num: "03", title: "Channel 1 Hook 未触发", sub: "指挥官回合已结束 (RUN_IDLE)，无 Hook 回调", state: "skipped" },
+        { num: "01", title: "armed + 落盘 jobs.json", sub: "捕获父进程 hub_*.json 与 RUNNING 会话 ID", state: "done" },
+        { num: "02", title: "完工落盘 inbox.json", sub: "写入 pending 事件并启动 4 秒延迟泵", state: "done" },
+        { num: "03", title: "Channel 1 Hook 未触发", sub: "指挥官已 RUN_IDLE，无 Hook 回调", state: "skipped" },
         { num: "04", title: "Channel 2 Pump 唤醒", sub: "调用 agentapi send-message 启动新回合", state: "done" }
       ],
       inbox: {
-        id: "evt_020",
-        conversationId: "conv_8f21a9",
-        worker: "doubao",
-        sessionId: "3846290314",
-        status: "completed",
-        createdAt: "2026-12-30T10:34:10.002Z",
-        deliveredAt: "2026-12-30T10:34:14.129Z",
-        deliveredBy: "agentapi-wake",
-        consumedAt: null,
-        summary: "已完成代码分析要点清单（5 项优化建议）"
+        id: "evt_020", conversationId: "conv_8f21a9", worker: "doubao", sessionId: "3846290314",
+        status: "completed", deliveredAt: "2026-12-30T15:34:14.129Z", deliveredBy: "agentapi-wake", consumedAt: null
+      },
+      jobs: {
+        key: "doubao:3846290314", state: "done", autoRetryCount: 0, toolLimitContinues: 0, lastToolLimitTail: "", finishedAt: "2026-12-30T15:34:10.002Z"
       },
       verdict: {
-        channelUsed: "Channel 2 — adapters/antigravity-wake.mjs",
-        conversationState: "RUN_IDLE (verified via ConversationService)",
-        command: "agentapi send-message --title=子助手完工通知 conv_8f21a9 ...",
-        fallbackAfter90s: "Even if stuck RUNNING > 90s, pump force-delivers once"
+        channelUsed: "Channel 2 — antigravity-wake.mjs",
+        conversationState: "RUN_IDLE (via ConversationService)",
+        command: "agentapi send-message --title=子助手完工通知 ...",
+        fallbackAfter90s: "stuck RUNNING > 90s force-delivers once"
       }
     },
     consume: {
       steps: [
-        { num: "01", title: "worker_send 武装监听", sub: "同时允许指挥官主动调用 worker_wait", state: "done" },
-        { num: "02", title: "worker_wait 拿到终态", sub: "同步返回结果给指挥官并触发 observe suppression", state: "done" },
-        { num: "03", title: "inbox 标记 consumedAt", sub: "原子更新 consumedAt，表明结果已被消费", state: "done" },
-        { num: "04", title: "双通道静默取消", sub: "Hook 跳过 + Idle Pump 立即取消定时", state: "skipped" }
+        { num: "01", title: "armed + 落盘 jobs.json", sub: "同时允许指挥官主动调用 worker_wait", state: "done" },
+        { num: "02", title: "worker_wait 拿到终态", sub: "同步返回结果并触发 observe 抑制", state: "done" },
+        { num: "03", title: "原子更新三态", sub: "inbox consumedAt + jobs observed + releaseLease", state: "done" },
+        { num: "04", title: "双通道静默取消", sub: "Hook 跳过 + Idle Pump 立即取消", state: "skipped" }
       ],
       inbox: {
-        id: "evt_021",
-        conversationId: "conv_8f21a9",
-        worker: "codex",
-        jobId: "job_c09",
-        status: "completed",
-        createdAt: "2026-12-30T10:36:00.200Z",
-        deliveredAt: null,
-        deliveredBy: null,
-        consumedAt: "2026-12-30T10:36:00.205Z",
-        consumedBy: "worker_wait"
+        id: "evt_021", conversationId: "conv_8f21a9", worker: "codex", jobId: "job_c09",
+        status: "completed", deliveredAt: null, consumedAt: "2026-12-30T15:36:00.205Z", consumedBy: "worker_wait"
+      },
+      jobs: {
+        key: "codex:job_c09", state: "observed", autoRetryCount: 0, toolLimitContinues: 0, finishedAt: "2026-12-30T15:36:00.205Z"
       },
       verdict: {
         channelUsed: "Direct Observe (worker_wait / worker_status)",
         hookAction: "SKIPPED (consumedAt !== null)",
         idlePumpAction: "CANCELLED immediately",
-        duplicateNoticeRisk: "0% (Zero Noise in Context)"
+        leaseAction: "RELEASED"
+      }
+    },
+    autogate: {
+      steps: [
+        { num: "01", title: "首次完工触发 Judge", sub: "apiWorker.run({role:'judge'}) 核验 diff+goal", state: "retry" },
+        { num: "02", title: "NEEDS_FIX 自动打回", sub: "buildFixPrompt 直返原 sessionId，retry+1", state: "retry" },
+        { num: "03", title: "二次完工重判 PASS", sub: "未超过 maxAutoRetries 且无阻塞缺陷", state: "done" },
+        { num: "04", title: "附 Banner 唤醒主管", sub: "[judge: PASS] 写入 inbox，释放租约", state: "done" }
+      ],
+      inbox: {
+        id: "evt_022", conversationId: "conv_8f21a9", worker: "deepseek", sessionId: "dsh_j01",
+        status: "completed", summary: "[judge: PASS] 补齐单测后 142/142 全绿", deliveredBy: "plugin-hook:PostInvocation"
+      },
+      jobs: {
+        key: "deepseek:dsh_j01", state: "done", goal: "新增 jobKey 冲突单测并全绿",
+        autoRetryCount: 1, toolLimitContinues: 0, lastToolLimitTail: "", finishedAt: "2026-12-30T15:40:18.000Z"
+      },
+      verdict: {
+        autoGate: true,
+        attempt1: "NEEDS_FIX -> buildFixPrompt() sent straight back",
+        attempt2: "PASS -> formatJudgeBanner() prepended to notice",
+        commanderInterruptedDuringRetry: false
+      }
+    }
+  };
+
+  const TOOL_LIMIT_BRANCHES = {
+    CONTINUE: {
+      steps: [
+        { num: "01", title: "过滤权限卡片", sub: "waiting_permission / 允许一次 → 禁止早醒", state: "skipped" },
+        { num: "02", title: "命中硬信号 tool_limit", sub: "state==='tool_limit'，且未达上限/未重复尾部", state: "retry" },
+        { num: "03", title: "continue_check → CONTINUE", sub: "对照原 goal 确认任务未完，忽视礼貌扩项", state: "retry" },
+        { num: "04", title: "直发续跑并重挂监听", sub: "绕过策略发单行提示，continues+1，不惊动主管", state: "done" }
+      ],
+      inbox: { status: "NOT_WRITTEN_YET", reason: "Auto-continued silently without waking Commander early" },
+      jobs: {
+        key: "gemini-web:c9a1f", state: "pending", goal: "升级 showcase.html 至 v1.6.5 并校验写回",
+        toolLimitContinues: 1, maxToolLimitContinues: 3, lastToolLimitTail: "已更新前 3 节，达到工具调用上限…"
+      },
+      verdict: {
+        hardSignalOnly: true,
+        judgeVerdict: "CONTINUE",
+        bypassDispatchPolicy: true,
+        promptSent: "请仅继续完成原任务中尚未完成的部分，不要重复已完成内容，也不要扩展任何未要求的新功能或优化。"
+      }
+    },
+    DONE: {
+      steps: [
+        { num: "01", title: "命中硬信号 tool_limit", sub: "回复末尾出现工具上限提示 + 礼貌扩项问句", state: "retry" },
+        { num: "02", title: "continue_check → DONE", sub: "对照原 goal 已达标，铁律忽略「要不要…」扩项", state: "done" },
+        { num: "03", title: "终止续跑并落盘收件箱", sub: "jobs.json 标记 done，不额外烧 Token", state: "done" },
+        { num: "04", title: "释放租约 & 通知主管", sub: "releaseByJobKey，正常唤醒验收", state: "done" }
+      ],
+      inbox: {
+        id: "evt_023", worker: "gemini-web", sessionId: "c9a1f", status: "completed",
+        summary: "[tool_limit: DONE] 原目标已完整达成，已忽略额外扩展建议"
+      },
+      jobs: {
+        key: "gemini-web:c9a1f", state: "done", toolLimitContinues: 1, maxToolLimitContinues: 3, finishedAt: "2026-12-30T15:42:05.000Z"
+      },
+      verdict: {
+        judgeVerdict: "DONE",
+        autoContinueStopped: true,
+        politeExpansionIgnored: true,
+        leaseAction: "RELEASED"
+      }
+    },
+    ABORT: {
+      steps: [
+        { num: "01", title: "命中停止守卫条件", sub: "达 maxToolLimitContinues / 重复相似尾部 / 超时", state: "abort" },
+        { num: "02", title: "fail-open 返回 ABORT", sub: "绝不死循环烧额度，也不盲发续跑", state: "abort" },
+        { num: "03", title: "写入 aborted 摘要", sub: "[tool_limit: aborted] 落盘 inbox 并标 done", state: "done" },
+        { num: "04", title: "释放租约 & 交回主管", sub: "交由 Antigravity 指挥官决策后续步骤", state: "done" }
+      ],
+      inbox: {
+        id: "evt_024", worker: "gemini-web", sessionId: "c9a1f", status: "completed",
+        summary: "[tool_limit: aborted] 已达续跑上限 3 次或检测到高度相似尾部，请人工/主管接管"
+      },
+      jobs: {
+        key: "gemini-web:c9a1f", state: "done", toolLimitContinues: 3, maxToolLimitContinues: 3,
+        lastToolLimitTail: "已定位 3 处模块差异，达到工具调用上限…"
+      },
+      verdict: {
+        judgeVerdict: "ABORT (fail-open)",
+        stopTriggers: ["toolLimitContinues >= maxToolLimitContinues (1..10)", "isSimilarToolLimitTail() === true", "continue_check parse/timeout error"],
+        leaseAction: "RELEASED"
       }
     }
   };
 
   let activeRace = "hook";
+  let activeTlBranch = "CONTINUE";
+
   function renderRace(animate = false) {
-    const data = RACE_MODES[activeRace];
+    const isTl = activeRace === "toollimit";
+    const data = isTl ? TOOL_LIMIT_BRANCHES[activeTlBranch] : RACE_MODES[activeRace];
     $$("[data-race]").forEach(b => b.classList.toggle("active", b.dataset.race === activeRace));
+    $("#toolLimitSubBar").style.display = isTl ? "flex" : "none";
+    $$("[data-tl]").forEach(b => b.classList.toggle("active", b.dataset.tl === activeTlBranch));
+
     const stepsEl = $("#smSteps");
     stepsEl.innerHTML = data.steps.map((s, i) => `
       <div class="sm-box ${animate ? "" : s.state}" id="smBox${i}">
@@ -2316,29 +2862,52 @@
       });
     }
     $("#inboxJsonPreview").innerHTML = highlightJson(data.inbox, false);
+    $("#jobsJsonPreview").innerHTML = highlightJson(data.jobs, false);
     $("#inboxVerdictPreview").innerHTML = highlightJson(data.verdict, false);
   }
   $$("[data-race]").forEach(b => b.addEventListener("click", () => { activeRace = b.dataset.race; renderRace(true); }));
+  $$("[data-tl]").forEach(b => b.addEventListener("click", () => { activeTlBranch = b.dataset.tl; renderRace(true); }));
   $("#runRaceBtn").addEventListener("click", () => renderRace(true));
   renderRace(false);
 
-  // ===================== 06. MODULES & COMMANDS =====================
+  // ===================== 06. MODULES, SIDECAR 01-05 & COMMANDS =====================
   const MODULES = [
-    { cat: "Core", path: "server.mjs", syms: "handleToolCall, handleWorkerSend, waitForWorker", desc: "零依赖 stdio JSON-RPC 2.0 MCP 服务主入口，暴露 7 大核心工具 + 3 个兼容别名。" },
-    { cat: "Core", path: "adapters/compact.mjs", syms: "compactValue, compactWorkerStatus, truncateTail", desc: "v1.5.0 输出紧凑化纯函数库：裁剪空字段、1200/4000 字符截断、模型短格式。" },
-    { cat: "Core", path: "adapters/worker-roles.mjs", syms: "WORKER_PROFILES, ROUTING_TABLE", desc: "四路子助手专长角色定义与路由表（同步注入服务指令与插件规则）。" },
-    { cat: "Wake", path: "adapters/antigravity-wake.mjs", syms: "createWakeManager, resolvePostSendBaseline", desc: "自动识别 RUNNING 会话、发送后基线重建、4s 闲置唤醒泵与消费抑制。" },
-    { cat: "Wake", path: "adapters/commander-inbox.mjs", syms: "inboxAppendEvent, inboxDrainPending, inboxConsumeEvent", desc: "文件锁 + 原子重命名保护的完工收件箱（7天 / 300条自动裁剪）。" },
-    { cat: "Adapter", path: "adapters/gemini-web.mjs", syms: "createGeminiWebAdapter, CdpClient, evalInTarget", desc: "共享 WebSocket CDP 客户端、Chrome DevToolsActivePort 发现与 GraphQL 配额查询。" },
-    { cat: "Adapter", path: "adapters/doubao.mjs", syms: "createDoubaoAdapter, pickDoubaoTarget", desc: "豆包桌面端 CDP 控制、工作区一步匹配创建、默认新任务防污染与会话切换。" },
-    { cat: "Adapter", path: "adapters/deepseek.mjs", syms: "createDeepSeekAdapter, resolveModelSpec, normalizePermission", desc: "优先直连 DSH 桌面桥（含 404 权限降级与冷启动探活），断桥自动回退 dsh headless。" },
+    { cat: "Core", path: "server.mjs", syms: "handleToolCall, handleApiAgent, handleWorkerSend, restorePendingJobs, resumeWorkerForAutoGate", desc: "零依赖 stdio MCP 服务主入口（v1.6.5）：新增 api_agent、多主管归属租约绑定、并发多会话说明与硬门禁指令。" },
+    { cat: "Core", path: "adapters/commander-config.mjs", syms: "DEFAULT_CONFIG, loadConfig, saveConfig, maskConfig, resolveApiKey, applyDispatchPolicy", desc: "统一配置中心（config.json）：锁 + 原子重命名 + mtime 热重载、空 key 保留、掩码脱敏与派发策略拼接。" },
+    { cat: "API", path: "adapters/api-worker.mjs", syms: "createApiWorker, isOpencodeGateway, buildChatCompletionHeaders", desc: "低 Token API 微代理：scout ≤350字坐标卡、judge（含 continue_check）、reviewer、ask；自动注入 x-opencode-session 与 Key 脱敏。" },
+    { cat: "Core", path: "adapters/compact.mjs", syms: "compactValue, compactWorkerStatus, compactWake, truncateTail", desc: "输出紧凑化纯函数库，热联动 config.json 的 compactDefault / tailLimit (1200) / verboseTailLimit (4000)。" },
+    { cat: "Core", path: "adapters/worker-roles.mjs", syms: "WORKER_PROFILES, workerProfile, ROUTING_TABLE", desc: "四路子助手专长标签与路由表（同步注入 MCP instructions 与插件规则）。" },
+    { cat: "Wake", path: "adapters/commander-jobs.mjs", syms: "jobsUpsert, jobsMark, jobsPending, jobsList, jobsPrune", desc: "jobs.json 持久化监控存储（重启自动恢复、toolLimitContinues 计数、7 天 TTL / 保留 30 条已完成 / ≤100 总上限）。" },
+    { cat: "Wake", path: "adapters/commander-leases.mjs", syms: "acquireLease, releaseByJobKey, isLeasedByOther, withOperationLock", desc: "leases.json 跨进程 30m 临时租约（同主管不同活跃 jobKey 冲突保护）与 doubao-ui 短互斥锁。" },
+    { cat: "Wake", path: "adapters/antigravity-wake.mjs", syms: "createWakeManager, isForeignSessionSnapshot, isPermissionPromptText, isToolLimitSnapshot, formatJudgeBanner", desc: "防重唤醒、权限早醒过滤、SPA 串窗拦截、Judge autoGate 打回、tool_limit 硬信号自动续跑与租约自动释放。" },
+    { cat: "Wake", path: "adapters/commander-inbox.mjs", syms: "inboxAppendEvent, inboxDrainPending, inboxConsumeEvent", desc: "文件锁 + 原子重命名保护的完工收件箱（7 天 / 300 条自动裁剪，EXACTLY-ONCE）。" },
+    { cat: "Adapter", path: "adapters/gemini-web.mjs", syms: "createGeminiWebAdapter, extractGeminiChatId, pickGeminiTarget", desc: "支持永久 /app/<chatId> sessionId、newChat、autoOpenTab，默认避让全部活跃租约（含自身活跃 jobKey）。" },
+    { cat: "Adapter", path: "adapters/doubao.mjs", syms: "createDoubaoAdapter, pickDoubaoTarget", desc: "热联动 cdpPort/defaultNewChat，send() 与非 tabs control() 包裹 withOperationLock('doubao-ui')。" },
+    { cat: "Adapter", path: "adapters/deepseek.mjs", syms: "createDeepSeekAdapter, resolveNewSessionPermission", desc: "天然全并发直连 DSH Bridge v1.1.3（冷查 /state?sessionId= 支撑重启恢复，404 权限降级，断桥回退 headless）。" },
     { cat: "Adapter", path: "adapters/codex.mjs", syms: "createCodexAdapter", desc: "自动探测 codex CLI，以后台非阻塞作业方式执行通用编码与重构兜底。" },
-    { cat: "Bridge", path: "dsh-bridge/lib/index.js", syms: "apply, __testing, normalizePermission (v1.1.3)", desc: "驻留 DSH 桌面进程的回环 HTTP 控制面（127.0.0.1:8788），原生权限与 HMR 逃逸。" },
-    { cat: "Plugin", path: "plugin/ + scripts/install-antigravity-plugin.mjs", syms: "plugin.json, hooks.json, inbox-hook.mjs", desc: "可一键安装到 ~/.gemini/config/plugins/ 的本地插件包（MCP + 规则 + Hook + 技能）。" },
-    { cat: "Test", path: "test/run.mjs + test/*.test.mjs", syms: "node:test (single-process runner)", desc: "纯原生 node:test 零依赖全量单测：覆盖目标筛选、唤醒基线、旧桥降级与紧凑输出。" }
+    { cat: "Bridge", path: "dsh-bridge/lib/index.js", syms: "apply, normalizePermission (v1.1.3)", desc: "驻留 DSH 桌面进程的回环 HTTP 控制面（:8788），原生 permissionPresets 与 HMR 逃逸。" },
+    { cat: "Plugin", path: "plugin/sidecars/commander_settings/", syms: "sidecar.json, main.mjs, web/index.html", desc: "Antigravity 原生设置页 Sidecar：4 HTTP 路由 + 卡片 01–05（含 Gemini tool_limit 3 项开关与子助手行为策略）。" },
+    { cat: "Plugin", path: "plugin/ + scripts/install-antigravity-plugin.mjs", syms: "plugin.json (v1.6.5), hooks.json, inbox-hook.mjs, AGENTS.md, SKILL.md", desc: "自动同步 5 个共享库（inbox/config/jobs/leases/api-worker）到 plugin/lib/ 并部署至 ~/.gemini/config/plugins/。" },
+    { cat: "Test", path: "test/run.mjs + test/*.test.mjs", syms: "node:test (14 files / 142 test declarations)", desc: "零依赖单进程全量回归：覆盖 leases 同主管避让、jobs 恢复、api-worker、settings-sidecar、wake 与 bridge。" }
   ];
 
-  const MOD_CATS = ["All", "Core", "Wake", "Adapter", "Bridge", "Plugin", "Test"];
+  const SIDECAR_CARDS = [
+    { num: "CARD 01", name: "API 引擎与 opencode-go 配置", sub: "BaseURL、默认模型、Key 输入/留空保留/清除、Env 探测与在线连通性测速。" },
+    { num: "CARD 02", name: "省 Token 微代理开关", sub: "scout / judge / reviewer / ask 启停、autoGate、最大自动重试、每角色提示词与推理档位。" },
+    { num: "CARD 03", name: "子助手默认行为", sub: "DSH 默认权限/目录、豆包 CDP 端口与新任务模式、Gemini 权限过滤与 tool_limit 自动续跑 3 项控件。" },
+    { num: "CARD 04", name: "输出瘦身与唤醒策略", sub: "compactDefault、tailLimit (1200)、verboseTailLimit (4000)、wakeDelayMs 与 forceWakeAfterMs。" },
+    { num: "CARD 05", name: "子助手行为策略", sub: "各专员 policy（暂停/单行提示/自定义派发前后缀规则），经 applyDispatchPolicy 热生效。" }
+  ];
+
+  $("#sidecarCardsGrid").innerHTML = SIDECAR_CARDS.map(c => `
+    <div class="sidecar-strip-card">
+      <div class="sidecar-num">${escapeHtml(c.num)}</div>
+      <div class="sidecar-name">${escapeHtml(c.name)}</div>
+      <div class="sidecar-sub">${escapeHtml(c.sub)}</div>
+    </div>
+  `).join("");
+
+  const MOD_CATS = ["All", "Core", "API", "Wake", "Adapter", "Bridge", "Plugin", "Test"];
   let activeModCat = "All";
 
   function renderModules() {
@@ -2352,7 +2921,7 @@
       <div class="mod-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
           <div class="mod-path">${escapeHtml(m.path)}</div>
-          <span class="badge">${escapeHtml(m.cat)}</span>
+          <span class="badge ${m.cat === "API" ? "purple" : ""}">${escapeHtml(m.cat)}</span>
         </div>
         <div class="mod-desc">${escapeHtml(m.desc)}</div>
         <div class="mod-syms">${escapeHtml(m.syms)}</div>
@@ -2362,10 +2931,11 @@
   renderModules();
 
   const COMMANDS = [
-    { label: "全量语法检查", cmd: "npm run check", note: "校验全部 ESM/CJS 脚本语法" },
-    { label: "零依赖单元测试", cmd: "npm test", note: "单进程 node:test 全量回归（74 项）" },
-    { label: "刷新展示页实时快照", cmd: "node scripts/generate-pipeline-snapshot.mjs --test-count 74 --inject docs/showcase.html", note: "采集本机 DSH/豆包/Chrome 实时状态并注入本页" },
-    { label: "安装 Antigravity 插件", cmd: "npm run install-plugin", note: "同步 inbox 库并部署至 ~/.gemini/config/plugins/" },
+    { label: "启动原生设置页 (Dev)", cmd: "npm run settings", note: "本地独立启动 commander_settings (127.0.0.1:4789)" },
+    { label: "全量语法检查", cmd: "npm run check", note: "覆盖 config / api-worker / jobs / leases / sidecar 全部模块" },
+    { label: "零依赖单元测试", cmd: "npm test", note: "单进程 node:test 全量回归（14 文件 / 142 用例声明）" },
+    { label: "刷新展示页实时快照", cmd: "node scripts/generate-pipeline-snapshot.mjs --inject docs/showcase.html", note: "采集本机 DSH/豆包/Chrome 实时状态并注入本页槽位" },
+    { label: "安装 Antigravity 插件", cmd: "npm run install-plugin", note: "同步 5 个共享库并部署含 sidecars 的完整插件包" },
     { label: "安装 DSH 桌面桥插件", cmd: "npm run install-dsh-bridge", note: "部署 dsh-commander-bridge v1.1.3 至桌面配置" }
   ];
 
@@ -2386,6 +2956,7 @@
     const g = snap.geminiWeb || {};
     const t = snap.tests || {};
     const ts = snap.generatedAt ? new Date(snap.generatedAt).toLocaleString("zh-CN", { hour12: false }) : "";
+    const staleNote = snap.version !== "1.6.5" ? `<span class="badge amber" style="font-size:10.5px">快照待刷新 (→ v1.6.5)</span>` : "";
     strip.innerHTML = `
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
         <span style="font-weight:700;color:var(--text)">实时环境快照</span>
@@ -2393,6 +2964,7 @@
         ${pill(!!d.online, d.online ? `豆包 CDP 在线${d.title ? " · " + d.title.slice(0, 22) : ""}` : "豆包 CDP 离线")}
         ${pill(!!g.online, g.online ? "Gemini Web Chrome CDP 就绪" : "Chrome CDP 未检测到")}
         ${t.count ? `<span class="badge cyan" style="font-size:11px">✓ 单测 ${escapeHtml(String(t.count))}/${escapeHtml(String(t.count))} (${escapeHtml(String(t.files || ""))} 文件)</span>` : ""}
+        ${staleNote}
       </div>
       <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-dim)">v${escapeHtml(snap.version)} · 采集于 ${escapeHtml(ts)}</span>
     `;
@@ -2405,8 +2977,8 @@
         <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px">${escapeHtml(c.note)}</div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:7px;background:var(--bg-card);border:1px solid var(--border)">
-        <code style="font-family:var(--font-mono);font-size:11.5px;color:var(--cyan)">${escapeHtml(c.cmd)}</code>
-        <button class="btn sm" data-copy-cmd="${i}" style="padding:3px 8px;font-size:11px">复制</button>
+        <code style="font-family:var(--font-mono);font-size:11px;color:var(--cyan);word-break:break-all">${escapeHtml(c.cmd)}</code>
+        <button class="btn sm" data-copy-cmd="${i}" style="padding:3px 8px;font-size:11px;flex-shrink:0">复制</button>
       </div>
     </div>
   `).join("");

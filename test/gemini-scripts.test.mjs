@@ -43,42 +43,93 @@ function makeGeminiEnv({
     clicked: false,
     cursorAtEnd: false,
   };
-  let html = initialDraft ? `<p>${initialDraft}</p>` : "<p><br></p>";
-  const textbox = {
-    tagName: "DIV",
-    className: "ql-editor ql-blank",
-    innerText: initialDraft,
-    textContent: initialDraft,
-    classList: {
-      remove(name) {
-        if (name === "ql-blank") {
-          textbox.className = textbox.className.replace(/\bql-blank\b/g, "").trim();
-        }
-      },
+  const makeDomNode = (tagName) => ({
+    tagName: String(tagName).toUpperCase(),
+    parentNode: null,
+    children: [],
+    _text: "",
+    get firstChild() {
+      return this.children[0] || null;
     },
-    focus() {},
-    dispatchEvent(evt) {
-      events.push(evt);
-      if (evt && evt.type === "paste" && onPaste) onPaste(evt, { textbox, state, innerHtmlSets, events });
-      return true;
+    get childNodes() {
+      return this.children;
+    },
+    appendChild(child) {
+      if (!child) return child;
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+    get textContent() {
+      if (this.children.length) return this.children.map((child) => child.textContent).join("");
+      return this._text;
+    },
+    set textContent(value) {
+      this.children = [];
+      this._text = String(value);
+    },
+  });
+  const createElement = (tag) => makeDomNode(tag);
+  const textbox = makeDomNode("div");
+  textbox.className = "ql-editor ql-blank";
+  textbox.classList = {
+    remove(name) {
+      if (name === "ql-blank") {
+        textbox.className = textbox.className.replace(/\bql-blank\b/g, "").trim();
+      }
     },
   };
-  Object.defineProperty(textbox, "innerHTML", {
+  textbox.focus = () => {};
+  textbox.dispatchEvent = (evt) => {
+    events.push(evt);
+    if (evt && evt.type === "paste" && onPaste) {
+      onPaste(evt, { textbox, state, innerHtmlSets, events });
+    }
+    return true;
+  };
+  if (initialDraft) {
+    const initialP = createElement("p");
+    initialP.textContent = initialDraft;
+    textbox.appendChild(initialP);
+  }
+  Object.defineProperty(textbox, "innerText", {
     get() {
-      return html;
+      if (textbox.children.length) {
+        return textbox.children.map((child) => child.textContent).join("\n");
+      }
+      return textbox._text;
     },
     set(value) {
-      html = String(value);
-      innerHtmlSets.push(html);
-      const paragraphs = [...html.matchAll(/<p>([\s\S]*?)<\/p>/gi)].map((m) =>
-        m[1]
-          .replace(/<br\s*\/?>/gi, "")
-          .replace(/&lt;/g, "<")
-          .replace(/&gt;/g, ">")
-          .replace(/&amp;/g, "&")
+      textbox.children = [];
+      textbox._text = String(value);
+    },
+  });
+  Object.defineProperty(textbox, "innerHTML", {
+    get() {
+      return textbox.children
+        .map((p) => {
+          const inner = p.children.length
+            ? p.children
+                .map((child) => (child.tagName === "BR" ? "<br>" : child.textContent))
+                .join("")
+            : p.textContent;
+          return `<p>${inner}</p>`;
+        })
+        .join("");
+    },
+    set(value) {
+      innerHtmlSets.push(String(value));
+      throw new TypeError(
+        "Failed to set the 'innerHTML' property on 'Element': This document requires 'TrustedHTML' assignment."
       );
-      textbox.innerText = paragraphs.join("\n");
-      textbox.textContent = textbox.innerText;
     },
   });
   const sendButton = {
@@ -94,6 +145,7 @@ function makeGeminiEnv({
     },
   };
   const document = {
+    createElement,
     querySelector(sel) {
       if (/rich-textarea|输入提示|Enter a prompt/.test(sel)) return textbox;
       return null;
@@ -107,16 +159,15 @@ function makeGeminiEnv({
       execCalls.push({ cmd, value });
       if (cmd === "selectAll") return true;
       if (cmd === "delete") {
-        textbox.innerText = "";
-        textbox.textContent = "";
-        html = "";
+        textbox.children = [];
+        textbox._text = "";
         return true;
       }
       if (cmd === "insertText") {
         if (failInsertText) return false;
         if (typeof value === "string") {
-          textbox.innerText = value;
-          textbox.textContent = value;
+          textbox.children = [];
+          textbox._text = value;
         }
         return true;
       }
@@ -181,7 +232,8 @@ test("send_gemini_prompt injects multiline text as Quill paragraphs without newl
   assert.equal(res.draftLength, "line1\nline2\n\nline4".length);
   assert.equal(env.textbox.innerHTML, "<p>line1</p><p>line2</p><p><br></p><p>line4</p>");
   assert.equal(env.textbox.className.includes("ql-blank"), false);
-  assert.equal(env.innerHtmlSets.includes(""), true);
+  assert.equal(env.innerHtmlSets.length, 0);
+  assert.equal(env.textbox.firstChild.tagName, "P");
   assert.equal(env.execCalls.filter((call) => call.cmd === "insertText").length, 0);
   assert.equal(env.state.cursorAtEnd, true);
   assert.equal(env.state.clicked, true);
@@ -211,15 +263,12 @@ test("send_gemini_prompt falls back to DataTransfer + ClipboardEvent paste when 
   assert.equal(pastedText, "part1\npart2");
   assert.equal(env.state.clicked, true);
   assert.equal(env.execCalls.filter((call) => call.cmd === "insertText").length, 0);
-  assert.equal(
-    env.innerHtmlSets.includes("<p>part1</p><p>part2</p>"),
-    true
-  );
+  assert.equal(env.textbox.children.length, 0);
   const pasteEvents = env.events.filter((evt) => evt.type === "paste");
   assert.equal(pasteEvents.length, 1);
   assert.equal(pasteEvents[0].bubbles, true);
   assert.equal(pasteEvents[0].clipboardData.getData("text/plain"), "part1\npart2");
-  assert.equal(env.innerHtmlSets.includes(""), true);
+  assert.equal(env.innerHtmlSets.length, 0);
   assert.equal(res.draftLength, "part1\npart2".length);
 });
 
@@ -260,4 +309,24 @@ test("send_gemini_prompt single-line execCommand failure falls back to a single 
   assert.equal(inputEvents[0].inputType, "insertText");
   assert.equal(inputEvents[0].data, "plain text");
   assert.equal(env.state.clicked, true);
+});
+
+test("send_gemini_prompt is TrustedHTML-safe and never assigns innerHTML", async () => {
+  const env = makeGeminiEnv();
+  const res = await runGeminiSend("safe <b> & text\nsecond line\n\nlast", { waitMs: 60 }, env);
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(env.innerHtmlSets.length, 0, "innerHTML setter must never be called");
+  assert.equal(env.textbox.children.length, 4);
+  assert.equal(env.textbox.children[0].tagName, "P");
+  assert.equal(env.textbox.children[0].textContent, "safe <b> & text");
+  assert.equal(env.textbox.children[1].textContent, "second line");
+  assert.equal(env.textbox.children[2].children[0].tagName, "BR");
+  assert.equal(env.textbox.children[3].textContent, "last");
+  assert.equal(/\binnerHTML\s*=/.test(sendSrc), false, "source must not assign innerHTML");
+  const authSrc = fs.readFileSync(
+    path.join(root, "scripts", "authorize_gemini_bridge.js"),
+    "utf8"
+  );
+  assert.equal(/innerHTML/.test(authSrc), false, "authorize script must not touch innerHTML");
 });

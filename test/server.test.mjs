@@ -16,8 +16,8 @@ import {
 } from "../server.mjs";
 import { saveConfig } from "../adapters/commander-config.mjs";
 
-test("server v1.6.4 instructions and tool schemas expose compact/doubao/workspace/lease controls", () => {
-  assert.equal(SERVER_INFO.version, "1.6.4");
+test("server v1.6.6 instructions and tool schemas expose compact/doubao/workspace/lease controls", () => {
+  assert.equal(SERVER_INFO.version, "1.6.6");
   assert.match(INSTRUCTIONS, /doubao_control/);
   assert.match(INSTRUCTIONS, /workspace/);
   assert.match(INSTRUCTIONS, /verbose/);
@@ -43,7 +43,7 @@ test("server v1.6.4 instructions and tool schemas expose compact/doubao/workspac
   for (const key of ["verbose", "limit", "workspaceId", "workspacePath", "workspaceTitle", "chatMode", "sessionId"]) {
     assert.ok(tools.get("doubao_control").inputSchema.properties[key], `doubao_control missing ${key}`);
   }
-  for (const key of ["workspace", "newChat", "chatMode", "verbose", "forceCreate", "permission", "goal"]) {
+  for (const key of ["workspace", "newChat", "chatMode", "verbose", "forceCreate", "permission", "goal", "autoAuthorizeBridge"]) {
     assert.ok(tools.get("worker_send").inputSchema.properties[key], `worker_send missing ${key}`);
   }
   assert.ok(tools.get("worker_list").inputSchema.properties.verbose);
@@ -56,6 +56,15 @@ test("server v1.6.4 instructions and tool schemas expose compact/doubao/workspac
   assert.ok(tools.get("dsh_control").inputSchema.properties.permission);
   assert.ok(tools.get("dsh_control").inputSchema.properties.action.enum.includes("permission_get"));
   assert.ok(tools.get("dsh_control").inputSchema.properties.action.enum.includes("permission_set"));
+});
+
+test("server v1.6.5 instructions document concurrent multi-session dispatch per worker", () => {
+  assert.match(INSTRUCTIONS, /deepseek[^。\n]*全并发/);
+  assert.match(INSTRUCTIONS, /gemini-web[^。\n]*并发/);
+  assert.match(INSTRUCTIONS, /newChat:\s*true/);
+  assert.match(INSTRUCTIONS, /autoOpenTab:\s*true/);
+  assert.match(INSTRUCTIONS, /单窗口 SPA/);
+  assert.match(INSTRUCTIONS, /自己名下正在跑的活跃任务/);
 });
 
 test("server v1.6.3 exposes api_agent, masked apiAgent brief status, and commander iron rules", async () => {

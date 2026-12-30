@@ -53,7 +53,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.join(__dirname, "scripts");
 
 const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-commander-mcp", version: "1.6.4" };
+export const SERVER_INFO = { name: "agent-commander-mcp", version: "1.6.6" };
 
 /**
  * Standing Commander policy. Sent as MCP `initialize.instructions`, which
@@ -69,9 +69,10 @@ export const INSTRUCTIONS = [
   "2c. 极简一步到位：worker_send 对 deepseek 和 doubao 都支持统一的 workspace 参数——可直接传已有工作区名（忽略大小写）、工作区 ID 或本地目录路径；按 ID → 标题 → 规范化路径匹配，路径不存在则自动创建并进入。deepseek 的 model 支持 'provider/model' 简写（省略 provider）。",
   "2d. 豆包（doubao）默认新开工作任务，不再污染当前聊天：worker_send(worker='doubao') 默认 newChat=true（chatMode='task'；chatMode='chat' 普通新对话）；续聊用 sessionId，进已有项目发新任务用 workspaceId / workspace（会占用项目主页编辑器新建会话）；newChat:false 才留在当前会话。豆包工作区/会话管理用 doubao_control（workspaces/projects、create_workspace/create_project、open_workspace/open_project、new_chat、conversations、open_conversation、inspect、tabs）。",
   "2e. 工具输出默认已精简（去 null/空字段、截断尾部长文本、省略诊断噪声）；需要完整目录/全量 sessionIds/href 等细节时传 verbose:true，查询列表可用 limit 控制条数。",
-  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时自动避开其他主管运行期租约占用的标签页/chatId，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。",
+  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时默认自动避开运行期租约占用的标签页/chatId（包括其他主管和自己名下正在跑的活跃任务）并挑空闲页，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。新开会话默认自动点击 Gemini-Bridge 悬浮岛授权并发送会话票据（autoAuthorizeBridge，默认开启；传 false 跳过，配置 workers.geminiWeb.autoAuthorizeBridge 默认 true）。",
   "2g. 总指挥防越位/省 Token 铁律：① 禁亲啃大源码：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，不要自己反复 read_file / 命令行 grep——先调用 api_agent(role=\"scout\", ...)（走便宜极速 opencode-go/deepseek-v4.1-flash 拿 ≤350 字精准坐标卡）或派 doubao 分析代码，总指挥只看精简卡片拍板。② 禁亲包大施工与大验收：后端与测试派 deepseek，前端与页面派 gemini-web，画图与代码分析派 doubao，代码审校派 api_agent(role=\"reviewer\")，完工核验派 api_agent(role=\"judge\")；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。③ 默认精简省 Token：MCP 查询默认精简（无必要不传 verbose:true）；worker_send 返回 wake.armed=true 立即停手等自动唤醒，禁止原地轮询。",
   "2h. api_agent 是统一低 Token API 微代理入口（role: scout/judge/reviewer/ask/status/test；默认 opencode-go/deepseek-v4.1-flash，Key 不落日志），无需新增多个工具；统一配置在 ~/.gemini/antigravity-commander/config.json（或 AGENT_COMMANDER_CONFIG），也可在 Antigravity 插件设置页修改并热生效。",
+  "2i. 同平台并发多会话用法（可同时派发多个任务，全部完工通知都会送达本会话）：① deepseek：天然全并发，每次 worker_send 自动新建独立 sessionId 并同时接收全部完工通知；续聊旧会话传 sessionId。② gemini-web：支持同一主管并发开多个会话并同时接收全部完工通知；默认不传 sessionId/newChat/targetId 时自动避开正忙标签页（包括自己名下正在跑的活跃任务）挑空闲页，newChat: true 强制新开 /app 对话，autoOpenTab: true 在现有标签页全忙时自动新开，续聊或切换指定会话传永久 sessionId（URL /app/<chatId>）；完工后租约自动释放，可随时复用或切换。③ doubao：支持多会话并发派发（操作锁防抢路由），但受单窗口 SPA 限制，同时只有一个前台会话的 DOM 可实时读取完工，后台会话需切回前台时检测。",
   "3. worker_send 返回 wake.armed=true 时：完工通知会自动送达本会话（插件 Hook 直接注入上下文；若会话已空闲则由后台把会话唤醒）。不要设置闹钟、定时器或定时任务，也不要原地反复轮询；先结束本回合或去做别的，通知里带结果预览，收到后用 worker_status(worker, jobId) 读完整输出并验收汇总。",
   "4. wake.armed=false 时（reason 说明原因）：短任务用 worker_wait（单次最多 150 秒，done=false 可再调），或 worker_status 轮询到 state 不再是 running，再读 stdoutTail（CLI）或 lastResponseTail（网页/桌面）汇总。",
   "5. 若已用 worker_wait / worker_status 取走完工结果，通知会自动取消，不会重复打扰；网页/桌面助手忙、等待授权或报错时如实告诉用户，不要盲目重发。",
@@ -188,7 +189,7 @@ export const TOOLS = [
         jobId: { type: "string", description: "Optional background job ID (deepseek/codex)." },
         sessionId: { type: "string", description: "DSH session id (compatible alias for jobId on deepseek); gemini-web: permanent chat id from /app/<chatId> (opens https://gemini.google.com/app/<sessionId> if no matching tab is open); doubao: conversation id." },
         newChat: { type: "boolean", description: "gemini-web: force-open a fresh https://gemini.google.com/app tab (new chatId) instead of reusing an existing session tab." },
-        autoOpenTab: { type: "boolean", description: "gemini-web: when all existing Gemini tabs/chatIds are leased by other commanders (no_free_gemini_tab), auto-open a fresh /app tab." },
+        autoOpenTab: { type: "boolean", description: "gemini-web: when all existing Gemini tabs/chatIds are actively leased (including the caller's own running jobs; no_free_gemini_tab), auto-open a fresh /app tab." },
         conversationId: { type: "string", description: "Optional supervisor conversation id used for lease ownership checks (defaults to ANTIGRAVITY_CONVERSATION_ID, else auto-detected)." },
         verbose: { type: "boolean", description: "Keep full diagnostic fields and 4000-char tails (default false: compact output, 1200-char tails)." },
       },
@@ -227,7 +228,8 @@ export const TOOLS = [
         workspaceTitle: { type: "string", description: "Title for the workspace/project found or created from workspacePath." },
         workspace: { type: "string", description: "Unified shortcut for deepseek/doubao: existing workspace/project name (case-insensitive), id, or local folder path. Matches by ID → title → normalized path; a local path that does not exist yet is created and entered in one step." },
         newChat: { type: "boolean", description: "doubao: start a fresh task/chat instead of using the currently open conversation (default true when neither sessionId nor workspace is given; false stays in the current conversation). gemini-web: true forces opening a brand-new https://gemini.google.com/app tab via CDP Target.createTarget (fresh chatId, never reuses old tabs)." },
-        autoOpenTab: { type: "boolean", description: "gemini-web: when no free Gemini tab exists because all are leased by other commanders, auto-open a fresh /app tab instead of returning no_free_gemini_tab." },
+        autoOpenTab: { type: "boolean", description: "gemini-web: when no free Gemini tab exists because all are actively leased (including the caller's own running jobs), auto-open a fresh /app tab instead of returning no_free_gemini_tab." },
+        autoAuthorizeBridge: { type: "boolean", description: "gemini-web: auto-click the Gemini-Bridge floating-island connector and send its session ticket before the real prompt when opening a new /app tab (default follows config workers.geminiWeb.autoAuthorizeBridge=true; false skips; true also runs on the current tab)." },
         chatMode: { type: "string", enum: ["task", "chat"], description: "doubao: new-chat mode — 'task' (default, create_office_task_button) or 'chat' (create_conversation_button)." },
         forceCreate: { type: "boolean", description: "doubao: force-create the project even if the local folder is already bound (default false: reuse existing project)." },
         permission: { type: "string", description: "deepseek: permission preset for the session. New sessions default to danger-full-access (or DSH_DEFAULT_PERMISSION env); 'default' leaves DSH's own default untouched; when continuing a sessionId, only applied if explicitly passed. Aliases: full/all/完全权限 → danger-full-access; workspace → workspace-write; readonly → read-only; auto." },
@@ -259,7 +261,7 @@ export const TOOLS = [
         jobId: { type: "string", description: "CLI job ID returned by worker_send (default: latest job)." },
         sessionId: { type: "string", description: "DSH session id (compatible alias for jobId on deepseek)." },
         newChat: { type: "boolean", description: "gemini-web: open a fresh /app tab (fresh chatId) before polling; subsequent polls pin to that tab." },
-        autoOpenTab: { type: "boolean", description: "gemini-web: auto-open a fresh /app tab when all existing Gemini tabs are leased by other commanders." },
+        autoOpenTab: { type: "boolean", description: "gemini-web: auto-open a fresh /app tab when all existing Gemini tabs are actively leased (including the caller's own running jobs)." },
         conversationId: { type: "string", description: "Optional supervisor conversation id for lease ownership checks." },
         timeoutMs: { type: "number", description: "Max ms to wait (default 60000, clamped to 1000..150000)." },
         pollMs: { type: "number", description: "Poll interval in ms (default 1500 for CLI workers, 3000 for web/desktop)." },
@@ -358,7 +360,7 @@ export const TOOLS = [
         urlContains: { type: "string" },
         sessionId: { type: "string", description: "Permanent Gemini chat id from /app/<chatId>; opens the session URL if no tab matches." },
         newChat: { type: "boolean", description: "Force-open a fresh /app tab (fresh chatId) before reading status." },
-        autoOpenTab: { type: "boolean", description: "Auto-open a fresh /app tab when all Gemini tabs are leased by other commanders." },
+        autoOpenTab: { type: "boolean", description: "Auto-open a fresh /app tab when all Gemini tabs are actively leased (including the caller's own running jobs)." },
         conversationId: { type: "string" },
         includeQuota: { type: "boolean" },
         verbose: { type: "boolean" },
@@ -381,6 +383,7 @@ export const TOOLS = [
         sessionId: { type: "string" },
         newChat: { type: "boolean" },
         autoOpenTab: { type: "boolean" },
+        autoAuthorizeBridge: { type: "boolean" },
         conversationId: { type: "string" },
         verbose: { type: "boolean" },
       },
