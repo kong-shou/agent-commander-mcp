@@ -65,6 +65,7 @@ const RAW_DEFAULT_CONFIG = {
       defaultChatMode: "task",
       cdpPort: 9223,
       autoLaunch: true,
+      autoRestartWithCdp: true,
     },
     geminiWeb: {
       filterPermissionWake: true,
@@ -376,6 +377,13 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
       }
       dst.cdpPort = readInt(src, "cdpPort", dst.cdpPort, "workers.doubao.cdpPort", { min: 1, max: 65535 }, strict);
       dst.autoLaunch = readBool(src, "autoLaunch", dst.autoLaunch, "workers.doubao.autoLaunch", strict);
+      dst.autoRestartWithCdp = readBool(
+        src,
+        "autoRestartWithCdp",
+        dst.autoRestartWithCdp,
+        "workers.doubao.autoRestartWithCdp",
+        strict
+      );
     }
     if (isPlainObject(workers.geminiWeb)) {
       const src = workers.geminiWeb;

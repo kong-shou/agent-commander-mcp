@@ -136,17 +136,17 @@ export function compactDoubaoConversations(conversations, opts = {}) {
   }));
 }
 
-function resolveDoubaoActivePortPath() {
-  if (process.env.DOUBAO_DEVTOOLS_ACTIVE_PORT) {
-    return process.env.DOUBAO_DEVTOOLS_ACTIVE_PORT;
+function resolveDoubaoActivePortPath(env = process.env) {
+  if (env.DOUBAO_DEVTOOLS_ACTIVE_PORT) {
+    return env.DOUBAO_DEVTOOLS_ACTIVE_PORT;
   }
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   return path.join(localAppData, "Doubao", "User Data", "DevToolsActivePort");
 }
 
-function readDoubaoConfig() {
+function readDoubaoConfig(env = process.env) {
   try {
-    const cfg = loadConfig();
+    const cfg = loadConfig(env);
     const d = cfg?.workers?.doubao;
     return d && typeof d === "object" ? d : {};
   } catch {
@@ -158,22 +158,29 @@ function parseEnvBool(value) {
   return !/^(0|false|no|off)$/i.test(String(value).trim());
 }
 
-function getDoubaoCdpPort() {
-  const envPort = process.env.DOUBAO_CDP_PORT;
+function getDoubaoCdpPort(env = process.env, cfg = readDoubaoConfig(env)) {
+  const envPort = env.DOUBAO_CDP_PORT;
   if (envPort !== undefined && String(envPort).trim() !== "") {
     const parsed = Number(envPort);
     if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
   }
-  const cfgPort = Number(readDoubaoConfig().cdpPort);
+  const cfgPort = Number(cfg.cdpPort);
   if (Number.isFinite(cfgPort) && cfgPort > 0) return Math.floor(cfgPort);
   return DEFAULT_DOUBAO_PORT;
 }
 
-function resolveDoubaoAutoLaunch() {
-  if (process.env.DOUBAO_AUTO_LAUNCH !== undefined && String(process.env.DOUBAO_AUTO_LAUNCH).trim() !== "") {
-    return parseEnvBool(process.env.DOUBAO_AUTO_LAUNCH);
+function resolveDoubaoAutoLaunch(env = process.env, cfg = readDoubaoConfig(env)) {
+  if (env.DOUBAO_AUTO_LAUNCH !== undefined && String(env.DOUBAO_AUTO_LAUNCH).trim() !== "") {
+    return parseEnvBool(env.DOUBAO_AUTO_LAUNCH);
   }
-  return readDoubaoConfig().autoLaunch !== false;
+  return cfg.autoLaunch !== false;
+}
+
+function resolveDoubaoAutoRestart(env = process.env, cfg = readDoubaoConfig(env)) {
+  if (env.DOUBAO_AUTO_RESTART !== undefined && String(env.DOUBAO_AUTO_RESTART).trim() !== "") {
+    return parseEnvBool(env.DOUBAO_AUTO_RESTART);
+  }
+  return cfg.autoRestartWithCdp !== false;
 }
 
 function resolveDoubaoDefaultNewChat() {
@@ -197,10 +204,10 @@ function resolveDoubaoDefaultChatMode() {
   return readDoubaoConfig().defaultChatMode === "chat" ? "chat" : "task";
 }
 
-function isDoubaoRunning() {
+function isDoubaoRunning(exec = execFileSync) {
   if (process.platform !== "win32") return false;
   try {
-    const out = execFileSync(
+    const out = exec(
       "powershell.exe",
       ["-NoProfile", "-Command", "@(Get-Process -Name 'Doubao' -ErrorAction SilentlyContinue).Count"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
@@ -222,32 +229,176 @@ async function probeDoubaoHttp(port) {
   return null;
 }
 
-function launchDoubaoDetached(exePath, port) {
-  if (process.platform !== "win32") {
+function launchDoubaoDetached(exePath, port, exec = execFileSync, platform = process.platform) {
+  if (platform !== "win32") {
     throw new Error(`Auto-launch is only implemented on Windows. Launch Doubao with --remote-debugging-port=${port}.`);
   }
   const cmdLine = `"${exePath}" --remote-debugging-port=${port}`;
   const psScript = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}' } | Out-Null`;
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", psScript], {
+  exec("powershell.exe", ["-NoProfile", "-Command", psScript], {
     stdio: ["ignore", "ignore", "ignore"],
   });
 }
 
-async function waitForDoubaoWs(port, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const ws = await probeDoubaoHttp(port);
+export async function waitForDoubaoWs(port, timeoutMs = 15000, deps = {}) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const probe = typeof d.probeDoubaoHttp === "function" ? d.probeDoubaoHttp : probeDoubaoHttp;
+  const sleepFn = typeof d.sleep === "function" ? d.sleep : sleep;
+  const now = typeof d.now === "function" ? d.now : Date.now;
+  const pollRaw = Number(d.cdpPollMs ?? d.pollMs ?? 400);
+  const pollMs = Number.isFinite(pollRaw) && pollRaw > 0 ? Math.max(1, Math.floor(pollRaw)) : 400;
+  const deadline = now() + Math.max(0, Number(timeoutMs) || 0);
+  const maxAttempts = Math.max(1, Math.ceil(Math.max(1, Number(timeoutMs) || 1) / pollMs) + 5);
+  let attempts = 0;
+  while (attempts < maxAttempts) {
+    attempts += 1;
+    const ws = await probe(port);
     if (ws) return ws;
-    await new Promise((r) => setTimeout(r, 400));
+    if (now() >= deadline) break;
+    await sleepFn(Math.min(pollMs, Math.max(0, deadline - now())));
   }
   return null;
 }
 
-async function resolveDoubaoWsUrl() {
-  if (process.env.DOUBAO_WS_URL) return process.env.DOUBAO_WS_URL;
+function readMsOption(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
 
-  const portFile = resolveDoubaoActivePortPath();
-  if (fs.existsSync(portFile)) {
+/**
+ * Stops a running Doubao desktop app and relaunches it with
+ * `--remote-debugging-port=<port>`, then waits for CDP `/json/version`.
+ * Injectable for unit tests (`deps.execFileSync`, `launchDoubaoDetached`,
+ * `isDoubaoRunning`, `probeDoubaoHttp` / `waitForDoubaoWs`, `sleep`, timeouts).
+ */
+export async function restartDoubaoWithCdp(exePath, port, deps = {}) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const platform = d.platform || process.platform;
+  if (platform !== "win32") {
+    throw new Error(
+      `Auto-restart is only implemented on Windows. Launch Doubao with --remote-debugging-port=${port}.`
+    );
+  }
+  const exec = d.execFileSync || d.exec || execFileSync;
+  const sleepFn = typeof d.sleep === "function" ? d.sleep : sleep;
+  const now = typeof d.now === "function" ? d.now : Date.now;
+  const stopTimeoutMs = readMsOption(d.stopTimeoutMs ?? d.processWaitMs, 5000);
+  const cdpTimeoutMs = readMsOption(d.cdpTimeoutMs ?? d.wsTimeoutMs, 18000);
+  const processPollMs = Math.max(
+    1,
+    Math.floor(readMsOption(d.processPollMs ?? d.pollMs, 250))
+  );
+  const cdpPollMs = Math.max(1, Math.floor(readMsOption(d.cdpPollMs ?? d.pollMs, 400)));
+  const isRunningFn =
+    typeof d.isDoubaoRunning === "function"
+      ? d.isDoubaoRunning
+      : () => isDoubaoRunning(exec);
+  const launchFn =
+    typeof d.launchDoubaoDetached === "function"
+      ? d.launchDoubaoDetached
+      : (exe, p) => launchDoubaoDetached(exe, p, exec, platform);
+
+  // 1) Stop all existing Doubao processes (PowerShell, with taskkill fallback).
+  let stopPrimaryOk = false;
+  try {
+    await Promise.resolve(
+      exec(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-Command",
+          "Get-Process -Name 'Doubao' -ErrorAction SilentlyContinue | Stop-Process -Force",
+        ],
+        { stdio: ["ignore", "ignore", "ignore"] }
+      )
+    );
+    stopPrimaryOk = true;
+  } catch {}
+  if (!stopPrimaryOk) {
+    try {
+      await Promise.resolve(
+        exec("taskkill", ["/IM", "Doubao.exe", "/F"], {
+          stdio: ["ignore", "ignore", "ignore"],
+        })
+      );
+    } catch {}
+  }
+
+  // 2) Wait up to ~5s for every process to exit.
+  {
+    const deadline = now() + stopTimeoutMs;
+    const maxAttempts = Math.max(
+      1,
+      Math.ceil(Math.max(1, stopTimeoutMs) / processPollMs) + 5
+    );
+    let running = true;
+    try {
+      running = Boolean(await isRunningFn());
+    } catch {
+      running = true;
+    }
+    let attempts = 0;
+    while (running && attempts < maxAttempts && now() < deadline) {
+      attempts += 1;
+      await sleepFn(Math.min(processPollMs, Math.max(0, deadline - now())));
+      try {
+        running = Boolean(await isRunningFn());
+      } catch {
+        running = false;
+      }
+    }
+    if (running && stopPrimaryOk) {
+      try {
+        await Promise.resolve(
+          exec("taskkill", ["/IM", "Doubao.exe", "/F"], {
+            stdio: ["ignore", "ignore", "ignore"],
+          })
+        );
+      } catch {}
+      try {
+        running = Boolean(await isRunningFn());
+      } catch {
+        running = false;
+      }
+    }
+    if (running) {
+      throw new Error(`Doubao process did not exit within ${stopTimeoutMs}ms.`);
+    }
+  }
+
+  // 3) Relaunch with CDP enabled.
+  await Promise.resolve(launchFn(exePath, port));
+
+  // 4) Wait up to ~18s for CDP /json/version to become ready.
+  let ws = null;
+  if (typeof d.waitForDoubaoWs === "function") {
+    ws = await d.waitForDoubaoWs(port, cdpTimeoutMs);
+  } else {
+    const probe =
+      typeof d.probeDoubaoHttp === "function" ? d.probeDoubaoHttp : probeDoubaoHttp;
+    ws = await waitForDoubaoWs(port, cdpTimeoutMs, {
+      probeDoubaoHttp: probe,
+      sleep: sleepFn,
+      now,
+      cdpPollMs,
+    });
+  }
+  if (!ws) {
+    throw new Error(
+      `Doubao restarted with --remote-debugging-port=${port} but CDP /json/version did not become ready within ${cdpTimeoutMs}ms.`
+    );
+  }
+  return ws;
+}
+
+export async function resolveDoubaoWsUrl(deps = {}) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const env = d.env || process.env;
+  if (env.DOUBAO_WS_URL) return env.DOUBAO_WS_URL;
+
+  const exists = typeof d.fileExists === "function" ? d.fileExists : (p) => fs.existsSync(p);
+  const portFile = d.activePortPath || resolveDoubaoActivePortPath(env);
+  if (exists(portFile)) {
     const lines = fs
       .readFileSync(portFile, "utf8")
       .split(/\r?\n/)
@@ -259,20 +410,87 @@ async function resolveDoubaoWsUrl() {
     }
   }
 
-  const port = getDoubaoCdpPort();
-  const existing = await probeDoubaoHttp(port);
+  const cfg =
+    typeof d.readDoubaoConfig === "function" ? d.readDoubaoConfig() : readDoubaoConfig(env);
+  const port =
+    Number.isFinite(Number(d.port)) && Number(d.port) > 0
+      ? Math.floor(Number(d.port))
+      : getDoubaoCdpPort(env, cfg);
+  const probe =
+    typeof d.probeDoubaoHttp === "function" ? d.probeDoubaoHttp : probeDoubaoHttp;
+  const existing = await probe(port);
   if (existing) return existing;
 
-  const autoLaunch = resolveDoubaoAutoLaunch();
-  const exePath = process.env.DOUBAO_EXE || DEFAULT_DOUBAO_EXE;
-  if (autoLaunch && fs.existsSync(exePath)) {
-    if (isDoubaoRunning()) {
+  const autoLaunch =
+    d.autoLaunch !== undefined ? Boolean(d.autoLaunch) : resolveDoubaoAutoLaunch(env, cfg);
+  const autoRestart =
+    d.autoRestartWithCdp !== undefined
+      ? Boolean(d.autoRestartWithCdp)
+      : resolveDoubaoAutoRestart(env, cfg);
+  const exePath = d.exePath || env.DOUBAO_EXE || DEFAULT_DOUBAO_EXE;
+  const exeExists =
+    d.exeExists !== undefined ? Boolean(d.exeExists) : Boolean(exists(exePath));
+  if (autoLaunch && exeExists) {
+    const isRunningFn =
+      typeof d.isDoubaoRunning === "function"
+        ? d.isDoubaoRunning
+        : () => isDoubaoRunning(d.execFileSync || execFileSync);
+    if (await isRunningFn()) {
+      if (autoRestart) {
+        const restartDeps = {
+          ...(d.restartDeps && typeof d.restartDeps === "object" ? d.restartDeps : {}),
+        };
+        const assignIf = (key, value) => {
+          if (value !== undefined) restartDeps[key] = value;
+        };
+        assignIf("platform", d.platform);
+        assignIf("execFileSync", d.execFileSync);
+        assignIf("launchDoubaoDetached", d.launchDoubaoDetached);
+        assignIf("probeDoubaoHttp", d.probeDoubaoHttp);
+        assignIf("isDoubaoRunning", d.isDoubaoRunning);
+        assignIf("waitForDoubaoWs", d.waitForDoubaoWs);
+        assignIf("sleep", d.sleep);
+        assignIf("now", d.now);
+        assignIf("stopTimeoutMs", d.stopTimeoutMs);
+        assignIf("cdpTimeoutMs", d.cdpTimeoutMs);
+        assignIf("processPollMs", d.processPollMs);
+        assignIf("cdpPollMs", d.cdpPollMs);
+        const restartFn =
+          typeof d.restartDoubaoWithCdp === "function"
+            ? d.restartDoubaoWithCdp
+            : restartDoubaoWithCdp;
+        try {
+          const ws = await restartFn(exePath, port, restartDeps);
+          if (ws) return ws;
+        } catch (err) {
+          throw new Error(
+            `Doubao is already running without CDP port ${port}; auto-restart failed: ${String(
+              err?.message || err
+            )}. Exit Doubao completely (including system tray) and retry.`
+          );
+        }
+      }
       throw new Error(
         `Doubao is already running without CDP port ${port}. Exit Doubao completely (including system tray) and retry.`
       );
     }
-    launchDoubaoDetached(exePath, port);
-    const launchedWs = await waitForDoubaoWs(port, 15000);
+    const launchFn =
+      typeof d.launchDoubaoDetached === "function"
+        ? d.launchDoubaoDetached
+        : (exe, p) => launchDoubaoDetached(exe, p, d.execFileSync || execFileSync);
+    await Promise.resolve(launchFn(exePath, port));
+    const sleepFn = typeof d.sleep === "function" ? d.sleep : sleep;
+    const waitForWs =
+      typeof d.waitForDoubaoWs === "function"
+        ? d.waitForDoubaoWs
+        : (p, timeout) =>
+            waitForDoubaoWs(p, timeout, {
+              probeDoubaoHttp: probe,
+              sleep: sleepFn,
+              now: d.now,
+              cdpPollMs: d.cdpPollMs ?? d.pollMs,
+            });
+    const launchedWs = await waitForWs(port, 15000);
     if (launchedWs) return launchedWs;
   }
 
@@ -301,7 +519,44 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
   const sendScriptPath = path.join(scriptsDir, "send_doubao_prompt.js");
   const controlScriptPath = path.join(scriptsDir, "doubao_control.js");
   const Cdp = deps.CdpClient || CdpClient;
-  const cdp = deps.cdp || new Cdp(() => resolveDoubaoWsUrl());
+  const injectedWsDeps = {
+    ...(deps.resolveDoubaoWsUrlDeps && typeof deps.resolveDoubaoWsUrlDeps === "object"
+      ? deps.resolveDoubaoWsUrlDeps
+      : {}),
+    ...(deps.doubaoWsDeps && typeof deps.doubaoWsDeps === "object" ? deps.doubaoWsDeps : {}),
+  };
+  for (const key of [
+    "env",
+    "activePortPath",
+    "exePath",
+    "port",
+    "probeDoubaoHttp",
+    "isDoubaoRunning",
+    "execFileSync",
+    "platform",
+    "restartDoubaoWithCdp",
+    "launchDoubaoDetached",
+    "waitForDoubaoWs",
+    "sleep",
+    "autoLaunch",
+    "autoRestartWithCdp",
+    "stopTimeoutMs",
+    "cdpTimeoutMs",
+    "processPollMs",
+    "cdpPollMs",
+    "fileExists",
+    "exeExists",
+    "readDoubaoConfig",
+  ]) {
+    if (deps[key] !== undefined && injectedWsDeps[key] === undefined) {
+      injectedWsDeps[key] = deps[key];
+    }
+  }
+  const resolveWs =
+    typeof deps.resolveDoubaoWsUrl === "function"
+      ? deps.resolveDoubaoWsUrl
+      : () => resolveDoubaoWsUrl(injectedWsDeps);
+  const cdp = deps.cdp || new Cdp(resolveWs);
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
@@ -767,6 +1022,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       const exeExists = fs.existsSync(exePath);
       const activePortExists = Boolean(process.env.DOUBAO_WS_URL) || fs.existsSync(resolveDoubaoActivePortPath());
       const port = getDoubaoCdpPort();
+      const autoRestartWithCdp = resolveDoubaoAutoRestart();
       return {
         worker: "doubao",
         kind: "desktop-cdp",
@@ -774,10 +1030,13 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
         executableFound: exeExists,
         cdpPort: port,
         autoLaunch: resolveDoubaoAutoLaunch(),
+        autoRestartWithCdp,
         note: activePortExists
           ? "Doubao CDP endpoint detected."
           : exeExists
-          ? `Will auto-launch "${exePath}" --remote-debugging-port=${port} when Doubao is closed.`
+          ? `Will auto-launch "${exePath}" --remote-debugging-port=${port} when Doubao is closed${
+              autoRestartWithCdp ? " (or auto-restart it with CDP when running without the port)" : ""
+            }.`
           : `Set DOUBAO_EXE or DOUBAO_WS_URL to enable Doubao CDP control.`,
       };
     },

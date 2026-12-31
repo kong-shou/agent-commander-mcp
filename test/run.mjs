@@ -16,3 +16,4 @@ import "./api-worker.test.mjs";
 import "./commander-jobs.test.mjs";
 import "./commander-leases.test.mjs";
 import "./settings-sidecar.test.mjs";
+import "./commander-trace.test.mjs";

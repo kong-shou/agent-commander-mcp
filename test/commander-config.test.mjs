@@ -374,6 +374,7 @@ test("wake config linkage: filterPermissionWake and wake delay/enable", async ()
       jobsMark: () => null,
       jobsPending: () => [],
       jobsList: () => [],
+      traceAppend: () => {},
       log: () => {},
     };
     const mgr = createWakeManager(deps);

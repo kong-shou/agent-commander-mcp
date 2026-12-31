@@ -44,7 +44,11 @@
 
   const bodyBusy = /继续处理任务中|正在思考|正在生成/.test((document.body?.innerText || "").slice(-500));
   const progressText = lastNonEmpty || (document.body?.innerText || "").slice(-4000);
-  const progressBusy = /已处理\s*\d+\s*秒/.test(progressText) && !/共用时/.test(progressText);
+  // Match seconds, minutes (分/分钟), and hours (小时) — e.g. "已处理 2 分 59 秒" —
+  // so Doubao Work tasks running longer than 60s are not mistaken for idle.
+  const progressBusy =
+    /已处理\s*(?:\d+\s*(?:小时|分钟|分|秒)\s*)+/.test(progressText) &&
+    !/共用时/.test(progressText);
   const state = stopBtn || bodyBusy || progressBusy ? "running" : "idle";
 
   return {

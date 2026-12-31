@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { traceAppend } from "./commander-trace.mjs";
 
 /**
  * Shared completion-notification inbox for agent-commander.
@@ -134,7 +135,7 @@ export function inboxPendingFor(conversationId) {
 }
 
 export function inboxAppendEvent(input = {}) {
-  return withInbox((state) => {
+  const event = withInbox((state) => {
     state.seq = (Number(state.seq) || 0) + 1;
     const event = {
       id: `evt_${String(state.seq).padStart(4, "0")}`,
@@ -143,6 +144,8 @@ export function inboxAppendEvent(input = {}) {
       workerLabel: String(input.workerLabel || input.worker || "unknown"),
       role: String(input.role || ""),
       jobId: input.jobId ? String(input.jobId) : null,
+      ...(input.jobKey ? { jobKey: String(input.jobKey) } : {}),
+      ...(input.sessionId ? { sessionId: String(input.sessionId) } : {}),
       status: String(input.status || "ok"),
       exitCode: input.exitCode ?? null,
       preview: String(input.preview || ""),
@@ -156,12 +159,19 @@ export function inboxAppendEvent(input = {}) {
     prune(state);
     return event;
   });
+  traceInboxEvent(
+    event,
+    "pending",
+    event.deliveredVia || "inbox",
+    `完工通知入队：${event.workerLabel || event.worker}（${event.status}）`
+  );
+  return event;
 }
 
 /** Patch an event by id. Pass null values to clear; returns updated event or null. */
 export function inboxMark(eventId, patch = {}) {
   if (!eventId) return null;
-  return withInbox((state) => {
+  const event = withInbox((state) => {
     const event = state.events.find((ev) => ev.id === eventId);
     if (!event) return null;
     for (const [key, value] of Object.entries(patch)) {
@@ -169,12 +179,28 @@ export function inboxMark(eventId, patch = {}) {
     }
     return event;
   });
+  if (event) {
+    const state = event.consumedAt ? "consumed" : event.deliveredAt ? "delivered" : "pending";
+    const via =
+      event.consumedVia ||
+      event.deliveredVia ||
+      patch?.consumedVia ||
+      patch?.deliveredVia ||
+      "inbox";
+    traceInboxEvent(
+      event,
+      state,
+      via,
+      `通知状态更新：${event.workerLabel || event.worker} → ${state}`
+    );
+  }
+  return event;
 }
 
 /** Mark event as consumed because the commander already read the result in-turn. */
 export function inboxConsumeEvent(eventId, via = "observe") {
   if (!eventId) return null;
-  return withInbox((state) => {
+  const event = withInbox((state) => {
     const event = state.events.find((ev) => ev.id === eventId);
     if (!event) return null;
     if (!event.consumedAt) {
@@ -183,13 +209,22 @@ export function inboxConsumeEvent(eventId, via = "observe") {
     }
     return event;
   });
+  if (event) {
+    traceInboxEvent(
+      event,
+      "consumed",
+      event.consumedVia || via || "observe",
+      `通知已被消费：${event.workerLabel || event.worker}（${event.consumedVia || via || "observe"}）`
+    );
+  }
+  return event;
 }
 
 /** Atomically mark all pending events for a conversation as delivered by a hook. */
 export function inboxDrainPending(conversationId, via = "hook") {
   const cid = String(conversationId || "").trim();
   if (!cid) return [];
-  return withInbox((state) => {
+  const drained = withInbox((state) => {
     const drained = [];
     const nowIso = new Date().toISOString();
     for (const ev of state.events) {
@@ -201,6 +236,38 @@ export function inboxDrainPending(conversationId, via = "hook") {
     }
     return drained;
   });
+  for (const ev of drained) {
+    traceInboxEvent(
+      ev,
+      "delivered",
+      ev.deliveredVia || via || "hook",
+      `通知已投递：${ev.workerLabel || ev.worker}（${ev.deliveredVia || via || "hook"}）`
+    );
+  }
+  return drained;
+}
+
+function traceInboxEvent(event, state, via, summary) {
+  if (!event || typeof event !== "object") return;
+  try {
+    traceAppend({
+      kind: "submit",
+      from: String(event.worker || "inbox"),
+      to: String(event.conversationId || ""),
+      ...(event.jobKey ? { jobKey: String(event.jobKey) } : {}),
+      ...(event.sessionId ? { sessionId: String(event.sessionId) } : {}),
+      ...(event.conversationId ? { conversationId: String(event.conversationId) } : {}),
+      status: state,
+      summary: String(summary || `通知${state}`),
+      delivery: { via: String(via || "inbox"), state },
+      meta: {
+        eventId: event.id || undefined,
+        worker: event.worker || undefined,
+        jobId: event.jobId || undefined,
+        inboxStatus: event.status || undefined,
+      },
+    });
+  } catch {}
 }
 
 export function formatInboxNotice(ev) {

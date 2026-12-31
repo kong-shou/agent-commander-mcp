@@ -9,7 +9,10 @@ import {
   compactDoubaoWorkspaces,
   createDoubaoAdapter,
   pickDoubaoTarget,
+  resolveDoubaoWsUrl,
+  restartDoubaoWithCdp,
 } from "../adapters/doubao.mjs";
+import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../adapters/commander-config.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
@@ -608,5 +611,257 @@ test("doubao hot-links unified config defaultNewChat/defaultChatMode/cdpPort/aut
       else process.env[key] = saved[key];
     }
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config v1.7.1: workers.doubao.autoRestartWithCdp defaults true and saveConfig validates boolean", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-autorestart-config-"));
+  const file = path.join(dir, "config.json");
+  const env = { AGENT_COMMANDER_CONFIG: file };
+  try {
+    assert.equal(DEFAULT_CONFIG.workers.doubao.autoRestartWithCdp, true);
+    assert.equal(loadConfig(env).workers.doubao.autoRestartWithCdp, true);
+
+    const savedOff = saveConfig(
+      { workers: { doubao: { autoRestartWithCdp: false } } },
+      { env }
+    );
+    assert.equal(savedOff.workers.doubao.autoRestartWithCdp, false);
+    assert.equal(loadConfig(env).workers.doubao.autoRestartWithCdp, false);
+    const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(onDisk.workers.doubao.autoRestartWithCdp, false);
+
+    assert.throws(
+      () =>
+        saveConfig(
+          { workers: { doubao: { autoRestartWithCdp: "yes" } } },
+          { env }
+        ),
+      /workers\.doubao\.autoRestartWithCdp/
+    );
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ workers: { doubao: { autoLaunch: false } } }),
+      "utf8"
+    );
+    const bumped = new Date(Date.now() + 2000);
+    fs.utimesSync(file, bumped, bumped);
+    const legacy = loadConfig(env);
+    assert.equal(legacy.workers.doubao.autoLaunch, false);
+    assert.equal(legacy.workers.doubao.autoRestartWithCdp, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restartDoubaoWithCdp stops process, waits for exit, relaunches with --remote-debugging-port=9223 and waits for CDP", async () => {
+  const commands = [];
+  const sleeps = [];
+  const wsUrl = "ws://127.0.0.1:9223/devtools/browser/restarted";
+  let runningPolls = 0;
+  let probeCalls = 0;
+  const execFileSync = (file, args) => {
+    commands.push({ file, args });
+    return "0";
+  };
+  const isDoubaoRunning = () => {
+    runningPolls += 1;
+    return runningPolls < 3; // true -> still exiting -> false
+  };
+  const probeDoubaoHttp = async (port) => {
+    assert.equal(port, 9223);
+    probeCalls += 1;
+    return probeCalls >= 2 ? wsUrl : null;
+  };
+  const ws = await restartDoubaoWithCdp("D:\\Doubao\\app\\Doubao.exe", 9223, {
+    platform: "win32",
+    execFileSync,
+    isDoubaoRunning,
+    probeDoubaoHttp,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    stopTimeoutMs: 200,
+    cdpTimeoutMs: 200,
+    processPollMs: 10,
+    cdpPollMs: 12,
+  });
+  assert.equal(ws, wsUrl);
+  assert.ok(runningPolls >= 3);
+  assert.ok(probeCalls >= 2);
+  assert.ok(sleeps.includes(10));
+  assert.ok(sleeps.includes(12));
+
+  assert.equal(commands.length, 2);
+  assert.equal(commands[0].file, "powershell.exe");
+  const stopScript = commands[0].args.join(" ");
+  assert.match(stopScript, /Get-Process -Name 'Doubao' -ErrorAction SilentlyContinue \| Stop-Process -Force/);
+  assert.equal(commands[1].file, "powershell.exe");
+  const launchScript = commands[1].args.join(" ");
+  assert.match(launchScript, /--remote-debugging-port=9223/);
+  assert.match(launchScript, /Doubao\.exe/);
+});
+
+test("restartDoubaoWithCdp falls back to taskkill when PowerShell stop fails", async () => {
+  const commands = [];
+  let attempts = 0;
+  const execFileSync = (file, args) => {
+    commands.push({ file, args });
+    if (file === "powershell.exe" && args.join(" ").includes("Get-Process -Name 'Doubao'")) {
+      throw new Error("powershell stop failed");
+    }
+    return "0";
+  };
+  const ws = await restartDoubaoWithCdp("D:\\Doubao\\app\\Doubao.exe", 9223, {
+    platform: "win32",
+    execFileSync,
+    isDoubaoRunning: () => {
+      attempts += 1;
+      return attempts === 1;
+    },
+    launchDoubaoDetached: (exe, port) => {
+      commands.push({ launch: true, exe, port });
+    },
+    waitForDoubaoWs: async (port) => {
+      assert.equal(port, 9223);
+      return "ws://127.0.0.1:9223/devtools/browser/fallback";
+    },
+    sleep: async () => {},
+    stopTimeoutMs: 100,
+    cdpTimeoutMs: 100,
+  });
+  assert.equal(ws, "ws://127.0.0.1:9223/devtools/browser/fallback");
+  const taskkill = commands.find((c) => c.file === "taskkill");
+  assert.ok(taskkill);
+  assert.deepEqual(taskkill.args, ["/IM", "Doubao.exe", "/F"]);
+  const launch = commands.find((c) => c.launch);
+  assert.equal(launch.exe, "D:\\Doubao\\app\\Doubao.exe");
+  assert.equal(launch.port, 9223);
+});
+
+test("resolveDoubaoWsUrl auto-restarts running Doubao without CDP when autoRestartWithCdp=true", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-autorestart-"));
+  const file = path.join(dir, "config.json");
+  const exePath = path.join(dir, "Doubao.exe");
+  fs.writeFileSync(exePath, "");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      workers: {
+        doubao: {
+          cdpPort: 9223,
+          autoLaunch: true,
+          autoRestartWithCdp: true,
+        },
+      },
+    }),
+    "utf8"
+  );
+  try {
+    const env = { AGENT_COMMANDER_CONFIG: file };
+    const wsUrl = "ws://127.0.0.1:9223/devtools/browser/auto-restart";
+    const commands = [];
+    const state = { running: true, stopped: false, launched: false, probeCalls: 0 };
+    const execFileSync = (exe, args) => {
+      const text = args.join(" ");
+      commands.push({ exe, text });
+      if (exe === "powershell.exe" && text.includes("Stop-Process -Force")) {
+        state.stopped = true;
+      }
+      if (exe === "powershell.exe" && text.includes("Win32_Process")) {
+        state.launched = true;
+      }
+      return "0";
+    };
+    const ws = await resolveDoubaoWsUrl({
+      env,
+      activePortPath: path.join(dir, "missing-DevToolsActivePort"),
+      exePath,
+      execFileSync,
+      platform: "win32",
+      isDoubaoRunning: () => {
+        if (!state.running) return false;
+        if (state.stopped) {
+          state.running = false;
+          return false;
+        }
+        return true;
+      },
+      probeDoubaoHttp: async (port) => {
+        assert.equal(port, 9223);
+        state.probeCalls += 1;
+        return state.launched ? wsUrl : null;
+      },
+      sleep: async () => {},
+      stopTimeoutMs: 100,
+      cdpTimeoutMs: 100,
+      processPollMs: 5,
+      cdpPollMs: 5,
+    });
+    assert.equal(ws, wsUrl);
+    assert.equal(state.stopped, true);
+    assert.equal(state.launched, true);
+    assert.ok(state.probeCalls >= 2);
+    assert.ok(commands.some((c) => /Stop-Process -Force/.test(c.text)));
+    assert.ok(commands.some((c) => /--remote-debugging-port=9223/.test(c.text)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveDoubaoWsUrl keeps original error when autoRestartWithCdp=false or DOUBAO_AUTO_RESTART=0", async () => {
+  for (const mode of ["config-false", "env-zero"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-norestart-"));
+    const file = path.join(dir, "config.json");
+    const exePath = path.join(dir, "Doubao.exe");
+    fs.writeFileSync(exePath, "");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        workers: {
+          doubao: {
+            cdpPort: 9223,
+            autoLaunch: true,
+            autoRestartWithCdp: mode !== "config-false",
+          },
+        },
+      }),
+      "utf8"
+    );
+    try {
+      const env = {
+        AGENT_COMMANDER_CONFIG: file,
+        ...(mode === "env-zero" ? { DOUBAO_AUTO_RESTART: "0" } : {}),
+      };
+      let stopOrLaunchCalled = false;
+      await assert.rejects(
+        () =>
+          resolveDoubaoWsUrl({
+            env,
+            activePortPath: path.join(dir, "missing-DevToolsActivePort"),
+            exePath,
+            platform: "win32",
+            execFileSync: () => {
+              stopOrLaunchCalled = true;
+              return "0";
+            },
+            isDoubaoRunning: () => true,
+            probeDoubaoHttp: async () => null,
+            sleep: async () => {},
+          }),
+        (err) => {
+          assert.match(
+            String(err?.message || err),
+            /Doubao is already running without CDP port 9223\. Exit Doubao completely \(including system tray\) and retry\./
+          );
+          assert.equal(/auto-restart failed/.test(String(err?.message || err)), false);
+          return true;
+        }
+      );
+      assert.equal(stopOrLaunchCalled, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

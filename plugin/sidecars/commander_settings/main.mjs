@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Agent Commander native settings sidecar (Antigravity plugin, v1.6.6).
+ * Agent Commander native settings sidecar (Antigravity plugin, v1.7.1).
  *
  * Routes (aligned with web/index.html):
  *   GET  /                 -> web/index.html (text/html; charset=utf-8)
@@ -9,6 +9,12 @@
  *   POST /api/config       -> { config, clearApiKey? } -> { ok, config: masked, savedAt }
  *   POST /api/test-api     -> { baseUrl?, model?, apiKey?, apiKeyEnv? } -> testConnection result
  *   GET  /api/status       -> { ok, version, bridge, doubao, geminiWeb, api }
+ *   GET  /api/flow/snapshot      -> { ok, version, updatedAt, counts, flows, activeLeases, recentEvents, archive }
+ *   GET  /api/flow/stream        -> SSE snapshot stream (standalone node:http only)
+ *   POST /api/flow/release-lease -> { jobKey?, resourceKey? } -> { ok, released }
+ *   GET  /api/archive            -> { ok, items, tree, count, archivableCount }
+ *   POST /api/archive            -> { keys? , sessions?, autoEligible?, reason? } -> { ok, archivedCount, items, tree, count, archivableCount }
+ *   POST /api/archive/restore    -> { key } -> { ok, restored, key, items, tree, count, archivableCount }
  *
  * Managed mode: when ANTIGRAVITY_SIDECAR_WEB_PORT is set (and not --dev),
  * dynamic import('sidecar_sdk') + new SidecarApp(). Standalone mode:
@@ -27,13 +33,26 @@ import {
   saveConfig,
 } from "../../lib/commander-config.mjs";
 import { createApiWorker } from "../../lib/api-worker.mjs";
+import { releaseLease, resolveLeasesPath } from "../../lib/commander-leases.mjs";
+import {
+  archiveSessions,
+  buildArchiveTree,
+  buildFlowSnapshot,
+  readArchive,
+  resolveTracePath,
+  traceReadRecent,
+  unarchiveSession,
+} from "../../lib/commander-trace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WEB_DIR = path.join(__dirname, "web");
 const DEFAULT_PORT = 4789;
 const DEFAULT_HOST = "127.0.0.1";
-const VERSION = "1.6.6";
+const VERSION = "1.7.1";
 const MAX_BODY_BYTES = 1024 * 1024;
+const FLOW_DEFAULT_LIMIT = 80;
+const SSE_DEFAULT_DEBOUNCE_MS = 150;
+const SSE_DEFAULT_HEARTBEAT_MS = 15000;
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -306,6 +325,67 @@ export function createSettingsController(options = {}) {
     }
   }
 
+  function resolveCdpHttpBase() {
+    const wsUrl = String(env.CHROME_WS_URL || "").trim();
+    if (wsUrl) {
+      try {
+        const parsed = new URL(wsUrl);
+        if (
+          (parsed.protocol === "ws:" ||
+            parsed.protocol === "wss:" ||
+            parsed.protocol === "http:" ||
+            parsed.protocol === "https:") &&
+          parsed.host
+        ) {
+          const scheme =
+            parsed.protocol === "wss:" || parsed.protocol === "https:" ? "https" : "http";
+          return `${scheme}://${parsed.host}`;
+        }
+      } catch {}
+    }
+    try {
+      const lines = fs
+        .readFileSync(chromeActivePortPath, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const portRaw = Number(lines[0]);
+      if (Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535) {
+        return `http://127.0.0.1:${Math.floor(portRaw)}`;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function probeLiveGeminiTabs() {
+    try {
+      if (typeof options.liveGeminiTabsProvider === "function") {
+        try {
+          const provided = await options.liveGeminiTabsProvider();
+          return Array.isArray(provided) ? provided : null;
+        } catch {
+          return null;
+        }
+      }
+      const base = resolveCdpHttpBase();
+      if (!base) return null;
+      const probe = await fetchJsonWithTimeout(`${base}/json/list`);
+      if (!probe || !probe.ok || !Array.isArray(probe.data)) return null;
+      const tabs = [];
+      for (const item of probe.data) {
+        if (!isPlainObject(item)) continue;
+        if (item.type !== undefined && item.type !== null && item.type !== "page") continue;
+        const targetId = queryText(item.id || item.targetId || item.target_id);
+        if (!targetId) continue;
+        const url = queryText(item.url);
+        tabs.push({ targetId, url });
+      }
+      return tabs;
+    } catch {
+      return null;
+    }
+  }
+
   async function probeBridge() {
     const [health, workspaces] = await Promise.all([
       fetchJsonWithTimeout(`${bridgeBaseUrl}/health`),
@@ -424,10 +504,497 @@ export function createSettingsController(options = {}) {
     });
   }
 
+  function queryText(value) {
+    if (typeof value === "string") return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    return "";
+  }
+
+  function sanitizeLease(lease) {
+    const out = {};
+    if (!isPlainObject(lease)) return out;
+    for (const key of [
+      "resourceKey",
+      "worker",
+      "targetId",
+      "sessionId",
+      "conversationId",
+      "jobKey",
+      "acquiredAt",
+      "expiresAt",
+    ]) {
+      const value = queryText(lease[key]);
+      if (value) out[key] = value;
+    }
+    return out;
+  }
+
+  // Read-only lease view: unlike listActiveLeases(), never rewrites leases.json
+  // (which would re-trigger the SSE directory watcher in a loop).
+  function readActiveLeasesReadOnly() {
+    let raw = null;
+    try {
+      raw = JSON.parse(fs.readFileSync(resolveLeasesPath(env), "utf8"));
+    } catch {
+      return [];
+    }
+    const list = Array.isArray(raw)
+      ? raw
+      : isPlainObject(raw) && Array.isArray(raw.leases)
+      ? raw.leases
+      : [];
+    const nowMs = Date.now();
+    return list
+      .filter((lease) => {
+        if (!isPlainObject(lease)) return false;
+        const expires = Date.parse(String(lease.expiresAt || ""));
+        return Number.isFinite(expires) && expires > nowMs;
+      })
+      .map(sanitizeLease);
+  }
+
+  async function flowSnapshotResult(query = {}) {
+    const q = isPlainObject(query) ? query : {};
+    const limitRaw = Number(q.limit);
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0
+        ? Math.min(500, Math.floor(limitRaw))
+        : FLOW_DEFAULT_LIMIT;
+    const workerFilter = queryText(q.worker);
+    const conversationFilter = queryText(q.conversationId);
+    const stateFilter = queryText(q.state);
+    let liveGeminiTabs = null;
+    try {
+      liveGeminiTabs = await probeLiveGeminiTabs();
+    } catch {
+      liveGeminiTabs = null;
+    }
+    let built;
+    try {
+      built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
+    } catch {
+      built = { flows: [], counts: { running: 0, pendingSubmit: 0, delivered: 0, failed: 0 } };
+    }
+    let flows = Array.isArray(built.flows) ? built.flows.slice() : [];
+    if (workerFilter) flows = flows.filter((flow) => flow.worker === workerFilter);
+    if (conversationFilter) {
+      flows = flows.filter((flow) => flow.conversationId === conversationFilter);
+    }
+    if (stateFilter) flows = flows.filter((flow) => flow.state === stateFilter);
+    flows = flows.slice(0, limit);
+
+    let activeLeases = readActiveLeasesReadOnly();
+    if (workerFilter) {
+      activeLeases = activeLeases.filter((lease) => lease.worker === workerFilter);
+    }
+    if (conversationFilter) {
+      activeLeases = activeLeases.filter(
+        (lease) => lease.conversationId === conversationFilter
+      );
+    }
+
+    let recentEvents = [];
+    try {
+      recentEvents = traceReadRecent(
+        {
+          limit: Math.min(200, limit),
+          ...(queryText(q.kind) ? { kind: queryText(q.kind) } : {}),
+          ...(workerFilter ? { worker: workerFilter } : {}),
+          ...(conversationFilter ? { conversationId: conversationFilter } : {}),
+          ...(queryText(q.jobKey) ? { jobKey: queryText(q.jobKey) } : {}),
+          ...(q.since !== undefined && q.since !== null && q.since !== ""
+            ? { since: q.since }
+            : {}),
+        },
+        { env }
+      );
+    } catch {
+      recentEvents = [];
+    }
+
+    return jsonResult({
+      ok: true,
+      version: VERSION,
+      updatedAt: new Date().toISOString(),
+      counts: built.counts || { running: 0, pendingSubmit: 0, delivered: 0, failed: 0 },
+      flows,
+      activeLeases,
+      recentEvents,
+      archive: built.archive || { count: 0, archivableCount: 0, keys: [] },
+    });
+  }
+
+  async function handleFlowSnapshot(query = {}) {
+    try {
+      return await flowSnapshotResult(query);
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  async function handleReleaseLease(input) {
+    const body = normalizeBodyInput(input);
+    const jobKey = queryText(body.jobKey);
+    const resourceKey = queryText(body.resourceKey);
+    if (!jobKey && !resourceKey) {
+      return jsonResult({ ok: false, error: "missing_lease_key" }, 400);
+    }
+    try {
+      const released = releaseLease({
+        ...(jobKey ? { jobKey } : {}),
+        ...(resourceKey ? { resourceKey } : {}),
+      });
+      return jsonResult({
+        ok: true,
+        released: Boolean(released),
+        ...(jobKey ? { jobKey } : {}),
+        ...(resourceKey ? { resourceKey } : {}),
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  function readArchiveItemsSafe() {
+    try {
+      const archive = readArchive({ env });
+      if (archive && Array.isArray(archive.items)) return archive.items;
+    } catch {}
+    return [];
+  }
+
+  function buildArchiveTreeSafe(items) {
+    try {
+      const tree = buildArchiveTree(items);
+      return Array.isArray(tree) ? tree : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function computeArchivableCount() {
+    try {
+      let liveGeminiTabs = null;
+      try {
+        liveGeminiTabs = await probeLiveGeminiTabs();
+      } catch {
+        liveGeminiTabs = null;
+      }
+      const built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
+      const count = Number(built?.archive?.archivableCount);
+      return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function readLiveFlowsForArchive() {
+    try {
+      let liveGeminiTabs = null;
+      try {
+        liveGeminiTabs = await probeLiveGeminiTabs();
+      } catch {
+        liveGeminiTabs = null;
+      }
+      const built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
+      return Array.isArray(built?.flows) ? built.flows.filter(isPlainObject) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function handleGetArchive() {
+    try {
+      const items = readArchiveItemsSafe();
+      const tree = buildArchiveTreeSafe(items);
+      const archivableCount = await computeArchivableCount();
+      return jsonResult({
+        ok: true,
+        items,
+        tree,
+        count: items.length,
+        archivableCount,
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  async function handlePostArchive(input) {
+    try {
+      const body = normalizeBodyInput(input);
+      const keys = Array.isArray(body.keys) ? body.keys : null;
+      const sessions = Array.isArray(body.sessions) ? body.sessions : null;
+      const autoEligible = body.autoEligible === true;
+      if (!keys && !sessions && !autoEligible) {
+        return jsonResult({ ok: false, error: "missing_archive_target" }, 400);
+      }
+      const explicitReason = typeof body.reason === "string" ? body.reason.trim() : "";
+      const bodyReason =
+        explicitReason ||
+        (autoEligible && !keys && !sessions ? "tab_closed_done" : "manual");
+      const liveFlows = await readLiveFlowsForArchive();
+      const flowByKey = new Map();
+      for (const flow of liveFlows) {
+        const flowKey = queryText(flow?.key);
+        if (flowKey && !flowByKey.has(flowKey)) flowByKey.set(flowKey, flow);
+      }
+      const findFlowByKey = (key) => (key ? flowByKey.get(key) || null : null);
+      const findFlowBySessionOrTarget = (obj) => {
+        const sid = queryText(obj?.sessionId);
+        const tid = queryText(obj?.targetId);
+        if (!sid && !tid) return null;
+        for (const flow of liveFlows) {
+          const flowSid = queryText(flow?.sessionId);
+          const flowTid = queryText(flow?.targetId);
+          if (sid && (flowSid === sid || flowTid === sid)) return flow;
+          if (tid && (flowTid === tid || flowSid === tid)) return flow;
+        }
+        return null;
+      };
+      const entriesByKey = new Map();
+      if (keys) {
+        for (const raw of keys) {
+          if (typeof raw !== "string") continue;
+          const key = raw.trim();
+          if (!key || entriesByKey.has(key)) continue;
+          const flow = findFlowByKey(key);
+          entriesByKey.set(
+            key,
+            flow ? { ...flow, reason: bodyReason } : { key, reason: bodyReason }
+          );
+        }
+      }
+      if (sessions) {
+        for (const raw of sessions) {
+          if (typeof raw === "string") {
+            const key = raw.trim();
+            if (!key || entriesByKey.has(key)) continue;
+            const flow = findFlowByKey(key);
+            entriesByKey.set(
+              key,
+              flow ? { ...flow, reason: bodyReason } : { key, reason: bodyReason }
+            );
+            continue;
+          }
+          if (!isPlainObject(raw)) continue;
+          let key = queryText(raw.key);
+          let flow = null;
+          if (key) {
+            flow = findFlowByKey(key);
+          } else {
+            flow = findFlowBySessionOrTarget(raw);
+            if (flow) key = queryText(flow.key);
+          }
+          if (!key) continue;
+          const entry = flow ? { ...flow, ...raw, key } : { ...raw, key };
+          if (typeof entry.reason !== "string" || !entry.reason.trim()) {
+            entry.reason = bodyReason;
+          }
+          entriesByKey.set(key, entry);
+        }
+      }
+      if (autoEligible) {
+        for (const flow of liveFlows) {
+          if (flow?.archivable !== true) continue;
+          const key = queryText(flow.key);
+          if (!key) continue;
+          const reason = flow.archiveReason || "tab_closed_done";
+          entriesByKey.set(key, { ...flow, reason });
+        }
+      }
+      const entries = Array.from(entriesByKey.values());
+      let archivedCount = 0;
+      let resultItems = null;
+      try {
+        const result = archiveSessions(entries, { reason: bodyReason, env });
+        if (isPlainObject(result)) {
+          const count = Number(result.archivedCount);
+          if (Number.isFinite(count) && count >= 0) archivedCount = Math.floor(count);
+          if (Array.isArray(result.items)) resultItems = result.items;
+        }
+      } catch {}
+      let items = readArchiveItemsSafe();
+      if ((!Array.isArray(items) || items.length === 0) && Array.isArray(resultItems)) {
+        items = resultItems;
+      }
+      const tree = buildArchiveTreeSafe(items);
+      const archivableCount = await computeArchivableCount();
+      return jsonResult({
+        ok: true,
+        archivedCount,
+        items,
+        tree,
+        count: items.length,
+        archivableCount,
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  async function handleRestoreArchive(input) {
+    try {
+      const body = normalizeBodyInput(input);
+      const key = queryText(body.key);
+      if (!key) {
+        return jsonResult({ ok: false, error: "missing_key" }, 400);
+      }
+      let removed = false;
+      try {
+        removed = Boolean(unarchiveSession(key, { env }));
+      } catch {
+        removed = false;
+      }
+      const items = readArchiveItemsSafe();
+      const tree = buildArchiveTreeSafe(items);
+      const archivableCount = await computeArchivableCount();
+      return jsonResult({
+        ok: true,
+        restored: Boolean(removed),
+        key,
+        items,
+        tree,
+        count: items.length,
+        archivableCount,
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  function handleFlowStream(req, res, query = {}) {
+    const snapshotQuery = isPlainObject(query) ? { ...query } : {};
+    const debounceMs =
+      Number.isFinite(Number(options.sseDebounceMs)) && Number(options.sseDebounceMs) >= 0
+        ? Number(options.sseDebounceMs)
+        : SSE_DEFAULT_DEBOUNCE_MS;
+    const heartbeatMs =
+      Number.isFinite(Number(options.sseHeartbeatMs)) && Number(options.sseHeartbeatMs) > 0
+        ? Number(options.sseHeartbeatMs)
+        : SSE_DEFAULT_HEARTBEAT_MS;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      "Access-Control-Allow-Origin": "*",
+    });
+    if (typeof res.flushHeaders === "function") {
+      try {
+        res.flushHeaders();
+      } catch {}
+    }
+
+    let closed = false;
+    let debounceTimer = null;
+    let heartbeatTimer = null;
+    let watcher = null;
+    let pushInFlight = false;
+    let pushQueued = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      debounceTimer = null;
+      heartbeatTimer = null;
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {}
+        watcher = null;
+      }
+      try {
+        if (!res.writableEnded) res.end();
+      } catch {}
+    };
+
+    const writeChunk = (chunk) => {
+      if (closed || res.writableEnded || res.destroyed) return false;
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    const pushSnapshot = async () => {
+      if (closed) return;
+      if (pushInFlight) {
+        pushQueued = true;
+        return;
+      }
+      pushInFlight = true;
+      try {
+        const result = await flowSnapshotResult(snapshotQuery);
+        if (closed) return;
+        const payload = result.json || { ok: true };
+        writeChunk(`event: snapshot\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch (err) {
+        if (!closed) {
+          writeChunk(
+            `event: error\ndata: ${JSON.stringify({ ok: false, error: errorText(err) })}\n\n`
+          );
+        }
+      } finally {
+        pushInFlight = false;
+        if (pushQueued && !closed) {
+          pushQueued = false;
+          void pushSnapshot();
+        }
+      }
+    };
+
+    const schedulePush = () => {
+      if (closed) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void pushSnapshot();
+      }, debounceMs);
+      if (debounceTimer.unref) debounceTimer.unref();
+    };
+
+    req.on("close", cleanup);
+    req.on("error", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+
+    void pushSnapshot();
+
+    const watchDir = path.dirname(resolveTracePath(env));
+    try {
+      fs.mkdirSync(watchDir, { recursive: true });
+      watcher = fs.watch(watchDir, { persistent: false }, (_event, filename) => {
+        if (closed) return;
+        const name = filename ? String(filename) : "";
+        if (name && (name.endsWith(".tmp") || name.endsWith(".lock"))) return;
+        schedulePush();
+      });
+      if (watcher && typeof watcher.on === "function") {
+        watcher.on("error", () => {});
+      }
+    } catch {
+      watcher = null;
+    }
+
+    heartbeatTimer = setInterval(() => {
+      writeChunk(": ping\n\n");
+    }, heartbeatMs);
+    if (heartbeatTimer.unref) heartbeatTimer.unref();
+
+    return cleanup;
+  }
+
   async function dispatch(arg1 = {}, arg2, arg3) {
     let method = "GET";
     let pathname = "/";
     let body;
+    let query = {};
     if (typeof arg1 === "string") {
       method = arg1;
       pathname = arg2;
@@ -436,11 +1003,16 @@ export function createSettingsController(options = {}) {
       method = arg1.method !== undefined ? arg1.method : "GET";
       pathname = arg1.pathname !== undefined ? arg1.pathname : "/";
       body = arg1.body;
+      if (isPlainObject(arg1.query)) query = { ...arg1.query };
     }
     const httpMethod = String(method || "GET").toUpperCase();
     let routePath = String(pathname || "/");
     try {
-      routePath = new URL(routePath, "http://127.0.0.1").pathname;
+      const parsed = new URL(routePath, "http://127.0.0.1");
+      routePath = parsed.pathname;
+      for (const [key, value] of parsed.searchParams.entries()) {
+        if (!(key in query)) query[key] = value;
+      }
     } catch {
       routePath = routePath.split("?")[0] || "/";
     }
@@ -472,6 +1044,21 @@ export function createSettingsController(options = {}) {
     if (httpMethod === "GET" && routePath === "/api/status") {
       return await handleStatus();
     }
+    if (httpMethod === "GET" && routePath === "/api/flow/snapshot") {
+      return await handleFlowSnapshot(query);
+    }
+    if (httpMethod === "POST" && routePath === "/api/flow/release-lease") {
+      return await handleReleaseLease(body);
+    }
+    if (httpMethod === "GET" && routePath === "/api/archive") {
+      return await handleGetArchive();
+    }
+    if (httpMethod === "POST" && routePath === "/api/archive") {
+      return await handlePostArchive(body);
+    }
+    if (httpMethod === "POST" && routePath === "/api/archive/restore") {
+      return await handleRestoreArchive(body);
+    }
     return jsonResult({ ok: false, error: "not_found" }, 404);
   }
 
@@ -481,6 +1068,12 @@ export function createSettingsController(options = {}) {
     handlePostConfig,
     handleTestApi,
     handleStatus,
+    handleFlowSnapshot,
+    handleReleaseLease,
+    handleFlowStream,
+    handleGetArchive,
+    handlePostArchive,
+    handleRestoreArchive,
     dispatch,
     get webIndexPath() {
       return webIndexPath;
@@ -543,12 +1136,23 @@ export function createStandaloneServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     const method = String(req.method || "GET").toUpperCase();
     let pathname = "/";
+    let query = {};
     try {
-      pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      const parsed = new URL(req.url || "/", "http://127.0.0.1");
+      pathname = parsed.pathname;
+      query = Object.fromEntries(parsed.searchParams.entries());
     } catch {
       pathname = "/";
+      query = {};
     }
     try {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      if (method === "GET" && pathname === "/api/flow/stream") {
+        controller.handleFlowStream(req, res, query);
+        return;
+      }
       let body;
       if (method === "POST") {
         const raw = await readRequestBody(req);
@@ -567,10 +1171,7 @@ export function createStandaloneServer(options = {}) {
           body = {};
         }
       }
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-      const result = await controller.dispatch({ method, pathname, body });
+      const result = await controller.dispatch({ method, pathname, body, query });
       writeResponse(res, result);
     } catch (err) {
       writeResponse(
@@ -649,6 +1250,28 @@ export async function startManagedSidecar(options = {}) {
       : globalThis.Response;
   const app = new SidecarApp();
   const send = (result) => toSdkResponse(ResponseCtor, result);
+  const queryOf = (data) => {
+    if (!data) return {};
+    if (isPlainObject(data) && isPlainObject(data.query)) return data.query;
+    if (typeof data === "string" && data.includes("?")) {
+      try {
+        const parsed = new URL(data, "http://127.0.0.1");
+        return Object.fromEntries(parsed.searchParams.entries());
+      } catch {
+        return {};
+      }
+    }
+    if (isPlainObject(data)) {
+      const out = {};
+      for (const [key, value] of Object.entries(data)) {
+        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+          out[key] = value;
+        }
+      }
+      return out;
+    }
+    return {};
+  };
   if (typeof app.page === "function") {
     app.page("/", () => send(controller.handleIndex()));
     app.page("/index.html", () => send(controller.handleIndex()));
@@ -673,6 +1296,31 @@ export async function startManagedSidecar(options = {}) {
       "/api/status",
       async () => send(await controller.handleStatus()),
       "GET"
+    );
+    app.api(
+      "/api/flow/snapshot",
+      async (data) => send(await controller.handleFlowSnapshot(queryOf(data))),
+      "GET"
+    );
+    app.api(
+      "/api/flow/release-lease",
+      async (data) => send(await controller.handleReleaseLease(data)),
+      "POST"
+    );
+    app.api(
+      "/api/archive",
+      async () => send(await controller.handleGetArchive()),
+      "GET"
+    );
+    app.api(
+      "/api/archive",
+      async (data) => send(await controller.handlePostArchive(data)),
+      "POST"
+    );
+    app.api(
+      "/api/archive/restore",
+      async (data) => send(await controller.handleRestoreArchive(data)),
+      "POST"
     );
   }
   const ready = typeof app.run === "function" ? app.run() : undefined;

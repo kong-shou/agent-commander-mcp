@@ -22,18 +22,22 @@ function withTempEnv(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const jobsFile = path.join(dir, "jobs.json");
   const inboxFile = path.join(dir, "inbox.json");
+  const traceFile = path.join(dir, "trace.jsonl");
   const saved = {
     jobs: process.env.AGENT_COMMANDER_JOBS,
     inbox: process.env.AGENT_COMMANDER_INBOX,
+    trace: process.env.AGENT_COMMANDER_TRACE,
   };
   process.env.AGENT_COMMANDER_JOBS = jobsFile;
   process.env.AGENT_COMMANDER_INBOX = inboxFile;
+  process.env.AGENT_COMMANDER_TRACE = traceFile;
   return Promise.resolve()
     .then(() => fn({ dir, jobsFile, inboxFile }))
     .finally(() => {
       for (const [key, value] of [
         ["AGENT_COMMANDER_JOBS", saved.jobs],
         ["AGENT_COMMANDER_INBOX", saved.inbox],
+        ["AGENT_COMMANDER_TRACE", saved.trace],
       ]) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -229,6 +233,7 @@ test("restorePendingJobs re-attaches deepseek and web wake monitors after restar
       getConversationState: async () => "RUN_STATE_IDLE",
       sendMessage: async () => ({ ok: true }),
       resolveTransport: () => ({ ok: true }),
+      traceAppend: () => {},
       log: () => {},
       loadConfig: () => ({
         wake: {},

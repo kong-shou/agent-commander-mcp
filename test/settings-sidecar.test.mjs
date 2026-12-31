@@ -279,7 +279,7 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
     assert.equal(res.status, 200);
     const data = res.json;
     assert.equal(data.ok, true);
-    assert.equal(data.version, "1.6.6");
+    assert.equal(data.version, "1.7.1");
     assert.deepEqual(
       calls.slice().sort(),
       [
@@ -396,7 +396,7 @@ test("standalone HTTP server serves index, config, test-api, and status routes",
     assert.equal(statusRes.status, 200);
     const statusData = await statusRes.json();
     assert.equal(statusData.ok, true);
-    assert.equal(statusData.version, "1.6.6");
+    assert.equal(statusData.version, "1.7.1");
     assert.equal(statusData.bridge.online, true);
     assert.equal(statusData.doubao.online, false);
     assert.equal(statusData.geminiWeb.online, false);
@@ -513,7 +513,7 @@ test("startManagedSidecar uses mock sidecar_sdk SidecarApp page/api/run contract
     const status = await app.apis.find((a) => a.path === "/api/status" && a.method === "GET").fn();
     const statusBody = await status.json();
     assert.equal(statusBody.ok, true);
-    assert.equal(statusBody.version, "1.6.6");
+    assert.equal(statusBody.version, "1.7.1");
     assert.equal(statusBody.api.configured, true);
     assert.equal(statusBody.bridge.online, true);
   } finally {
@@ -571,4 +571,418 @@ test("settings inline JS compiles with vm.Script and DOM IDs align; Gemini tool_
   assert.match(mainScript, /autoContinueOnToolLimit:\s*\$?\("#geminiAutoContinue"\)\.checked|autoContinueOnToolLimit:\s*false/);
   assert.match(mainScript, /maxToolLimitContinues:\s*Math\.min\(10,\s*Math\.max\(1,\s*numVal\("#geminiMaxContinues",\s*3,\s*1\)\)\)/);
   assert.match(mainScript, /judgeBeforeContinue:\s*\$?\("#geminiJudgeBeforeContinue"\)\.checked|judgeBeforeContinue:\s*true/);
+});
+
+test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/sessions, restore, and CDP failure safety", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-settings-archive-"));
+  let srv = null;
+  let failSrv = null;
+  try {
+    const now = Date.now();
+    const jobsFile = path.join(dir, "jobs.json");
+    const archiveFile = path.join(dir, "archive.json");
+    const leaseFile = path.join(dir, "leases.json");
+    const inboxFile = path.join(dir, "inbox.json");
+    const traceFile = path.join(dir, "trace.jsonl");
+    const summariesDb = path.join(dir, "missing-summaries.db");
+    const configFile = path.join(dir, "config.json");
+    const portFile = path.join(dir, "DevToolsActivePort");
+    fs.writeFileSync(
+      jobsFile,
+      JSON.stringify({
+        jobs: [
+          {
+            key: "web-done",
+            worker: "gemini-web",
+            sessionId: "chat-done",
+            conversationId: "conv-super",
+            title: "Closed Gemini done flow",
+            targetId: "tab-done",
+            state: "done",
+            createdAt: new Date(now - 60000).toISOString(),
+            finishedAt: new Date(now - 30000).toISOString(),
+          },
+          {
+            key: "web-running",
+            worker: "gemini-web",
+            sessionId: "chat-running",
+            conversationId: "conv-super",
+            title: "Running Gemini flow",
+            targetId: "tab-running",
+            state: "pending",
+            createdAt: new Date(now - 5000).toISOString(),
+          },
+          {
+            key: "deepseek-done",
+            worker: "deepseek",
+            sessionId: "chat-deepseek",
+            conversationId: "conv-super",
+            title: "Non-Gemini done flow",
+            state: "done",
+            createdAt: new Date(now - 50000).toISOString(),
+            finishedAt: new Date(now - 20000).toISOString(),
+          },
+        ],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      leaseFile,
+      JSON.stringify({
+        leases: [
+          {
+            jobKey: "web-running",
+            worker: "gemini-web",
+            sessionId: "chat-running",
+            conversationId: "conv-super",
+            acquiredAt: new Date(now - 4000).toISOString(),
+            expiresAt: new Date(now + 10 * 60 * 1000).toISOString(),
+          },
+        ],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(portFile, "9222\n/devtools/browser/fixture\n", "utf8");
+    const env = {
+      OPENCODE_GO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      AGENT_COMMANDER_CONFIG: configFile,
+      AGENT_COMMANDER_ARCHIVE: archiveFile,
+      AGENT_COMMANDER_JOBS: jobsFile,
+      AGENT_COMMANDER_LEASES: leaseFile,
+      AGENT_COMMANDER_INBOX: inboxFile,
+      AGENT_COMMANDER_TRACE: traceFile,
+      AGENT_COMMANDER_SUMMARIES_DB: summariesDb,
+    };
+    const fakeFetch = async (url) => {
+      if (String(url) === "http://127.0.0.1:9222/json/list") {
+        return jsonResponse([
+          { id: "tab-other", type: "page", url: "https://gemini.google.com/app/chat-other" },
+          { id: "tab-running", type: "page", url: "https://gemini.google.com/app/chat-running" },
+        ]);
+      }
+      throw new Error(`unexpected archive test URL ${url}`);
+    };
+    const controller = createSettingsController({
+      env,
+      fetchImpl: fakeFetch,
+      chromeDevToolsActivePortPath: portFile,
+      probeTimeoutMs: 200,
+    });
+    assert.equal(typeof controller.handleGetArchive, "function");
+    assert.equal(typeof controller.handlePostArchive, "function");
+    assert.equal(typeof controller.handleRestoreArchive, "function");
+    srv = createStandaloneServer({ controller, port: 0, host: "127.0.0.1" });
+    await srv.listen();
+
+    const getJson = async (pathname) => {
+      const res = await fetch(`${srv.url}${pathname}`);
+      return { status: res.status, body: await res.json() };
+    };
+    const postJson = async (pathname, body) => {
+      const res = await fetch(`${srv.url}${pathname}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const sessionKeysOfTree = (tree) =>
+      (Array.isArray(tree) ? tree : []).flatMap((supervisor) =>
+        (Array.isArray(supervisor?.workers) ? supervisor.workers : []).flatMap((worker) =>
+          (Array.isArray(worker?.sessions) ? worker.sessions : []).map((session) =>
+            typeof session === "string" ? session : session?.key
+          )
+        )
+      );
+
+    // Initial snapshot: only the closed, terminal gemini-web flow is auto-eligible.
+    const initial = await getJson("/api/flow/snapshot");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.ok, true);
+    const initialDone = initial.body.flows.find((flow) => flow.key === "web-done");
+    assert.ok(initialDone, "web-done should be present before archiving");
+    assert.equal(initialDone.tabClosed, true);
+    assert.equal(initialDone.archivable, true);
+    assert.equal(initialDone.archiveReason, "tab_closed_done");
+    const initialRunning = initial.body.flows.find((flow) => flow.key === "web-running");
+    assert.ok(initialRunning, "web-running should be present");
+    assert.notEqual(initialRunning.archivable, true);
+    const initialDeepseek = initial.body.flows.find((flow) => flow.key === "deepseek-done");
+    assert.ok(initialDeepseek, "deepseek-done should be present");
+    assert.notEqual(initialDeepseek.archivable, true);
+    assert.ok(Array.isArray(initial.body.archive.keys));
+    assert.equal(initial.body.archive.keys.length, 0);
+    assert.ok(initial.body.archive.archivableCount >= 1);
+
+    // POST /api/archive { autoEligible: true } archives only web-done.
+    const auto = await postJson("/api/archive", { autoEligible: true });
+    assert.equal(auto.status, 200);
+    assert.equal(auto.body.ok, true);
+    assert.equal(auto.body.archivedCount, 1);
+    assert.equal(auto.body.count, 1);
+    assert.equal(auto.body.items.length, 1);
+    assert.equal(auto.body.items[0].key, "web-done");
+    assert.equal(auto.body.archivableCount, 0);
+    assert.ok(Array.isArray(auto.body.tree));
+    assert.ok(sessionKeysOfTree(auto.body.tree).includes("web-done"));
+
+    const afterAuto = await getJson("/api/flow/snapshot");
+    assert.equal(afterAuto.status, 200);
+    assert.equal(afterAuto.body.ok, true);
+    assert.equal(afterAuto.body.flows.some((flow) => flow.key === "web-done"), false);
+    assert.ok(afterAuto.body.flows.some((flow) => flow.key === "web-running"));
+    assert.equal(afterAuto.body.archive.count, 1);
+    assert.ok(Array.isArray(afterAuto.body.archive.keys));
+    assert.ok(afterAuto.body.archive.keys.includes("web-done"));
+    assert.equal(afterAuto.body.archive.archivableCount, 0);
+
+    const list = await getJson("/api/archive");
+    assert.equal(list.status, 200);
+    assert.equal(list.body.ok, true);
+    assert.equal(list.body.count, 1);
+    assert.equal(list.body.items.length, 1);
+    assert.equal(list.body.items[0].key, "web-done");
+    assert.ok(Array.isArray(list.body.tree));
+    assert.ok(list.body.tree.length >= 1);
+    assert.ok(Array.isArray(list.body.tree[0].workers));
+    assert.ok(sessionKeysOfTree(list.body.tree).includes("web-done"));
+    assert.equal(typeof list.body.archivableCount, "number");
+
+    const restore1 = await postJson("/api/archive/restore", { key: "web-done" });
+    assert.equal(restore1.status, 200);
+    assert.equal(restore1.body.ok, true);
+    assert.equal(restore1.body.restored, true);
+    assert.equal(restore1.body.key, "web-done");
+    assert.equal(restore1.body.count, 0);
+    assert.deepEqual(restore1.body.items, []);
+    assert.ok(Array.isArray(restore1.body.tree));
+
+    const afterRestore = await getJson("/api/flow/snapshot");
+    assert.equal(afterRestore.status, 200);
+    assert.equal(afterRestore.body.ok, true);
+    const restoredFlow = afterRestore.body.flows.find((flow) => flow.key === "web-done");
+    assert.ok(restoredFlow, "web-done flow should reappear after restore");
+    assert.equal(restoredFlow.archivable, true);
+    assert.equal(afterRestore.body.archive.count, 0);
+    assert.ok(Array.isArray(afterRestore.body.archive.keys));
+    assert.equal(afterRestore.body.archive.keys.length, 0);
+
+    // Manual archive via keys:[...].
+    const manual = await postJson("/api/archive", { keys: ["web-done"] });
+    assert.equal(manual.status, 200);
+    assert.equal(manual.body.ok, true);
+    assert.equal(manual.body.archivedCount, 1);
+    assert.equal(manual.body.count, 1);
+    assert.equal(manual.body.items[0].key, "web-done");
+    assert.ok(manual.body.items[0].reason, "manual archive item should have a reason");
+    assert.notEqual(manual.body.items[0].reason, "tab_closed_done");
+    const manualRestore = await postJson("/api/archive/restore", { key: "web-done" });
+    assert.equal(manualRestore.status, 200);
+    assert.equal(manualRestore.body.ok, true);
+    assert.equal(manualRestore.body.restored, true);
+    assert.equal(manualRestore.body.count, 0);
+    assert.deepEqual(manualRestore.body.items, []);
+
+    // Manual archive via sessions:[...] with an explicit reason.
+    const sessionArchive = await postJson("/api/archive", {
+      sessions: [{ key: "web-done", sessionId: "chat-done", reason: "manual-session" }],
+    });
+    assert.equal(sessionArchive.status, 200);
+    assert.equal(sessionArchive.body.ok, true);
+    assert.equal(sessionArchive.body.archivedCount, 1);
+    assert.equal(sessionArchive.body.count, 1);
+    assert.equal(sessionArchive.body.items[0].key, "web-done");
+    assert.equal(sessionArchive.body.items[0].reason, "manual-session");
+    const sessionRestore = await postJson("/api/archive/restore", { key: "web-done" });
+    assert.equal(sessionRestore.status, 200);
+    assert.equal(sessionRestore.body.ok, true);
+    assert.equal(sessionRestore.body.restored, true);
+    assert.equal(sessionRestore.body.count, 0);
+
+    // Re-archiving the same key is deduplicated.
+    const dedup1 = await postJson("/api/archive", { keys: ["web-done"] });
+    assert.equal(dedup1.status, 200);
+    assert.equal(dedup1.body.archivedCount, 1);
+    const dedup2 = await postJson("/api/archive", { keys: ["web-done"] });
+    assert.equal(dedup2.status, 200);
+    assert.equal(dedup2.body.ok, true);
+    assert.equal(dedup2.body.archivedCount, 0);
+    assert.equal(dedup2.body.count, 1);
+    const dedupRestore = await postJson("/api/archive/restore", { key: "web-done" });
+    assert.equal(dedupRestore.status, 200);
+    assert.equal(dedupRestore.body.ok, true);
+    assert.equal(dedupRestore.body.restored, true);
+    assert.equal(dedupRestore.body.count, 0);
+
+    // Invalid archive/restore shapes return deterministic 400 errors.
+    const badArchive = await postJson("/api/archive", {});
+    assert.equal(badArchive.status, 400);
+    assert.equal(badArchive.body.ok, false);
+    assert.equal(badArchive.body.error, "missing_archive_target");
+    const badRestore = await postJson("/api/archive/restore", {});
+    assert.equal(badRestore.status, 400);
+    assert.equal(badRestore.body.ok, false);
+    assert.equal(badRestore.body.error, "missing_key");
+
+    // CDP failure safety: a throwing /json/list lookup must not mark flows archivable.
+    const failEnv = {
+      ...env,
+      AGENT_COMMANDER_ARCHIVE: path.join(dir, "archive-cdp-fail.json"),
+    };
+    const failFetch = async (url) => {
+      if (String(url).includes("/json/list")) throw new Error("cdp unavailable");
+      throw new Error(`unexpected archive failure-test URL ${url}`);
+    };
+    const failController = createSettingsController({
+      env: failEnv,
+      fetchImpl: failFetch,
+      chromeDevToolsActivePortPath: portFile,
+      probeTimeoutMs: 200,
+    });
+    failSrv = createStandaloneServer({
+      controller: failController,
+      port: 0,
+      host: "127.0.0.1",
+    });
+    await failSrv.listen();
+    const failSnapRes = await fetch(`${failSrv.url}/api/flow/snapshot`);
+    assert.equal(failSnapRes.status, 200);
+    const failSnap = await failSnapRes.json();
+    assert.equal(failSnap.ok, true);
+    const failDone = failSnap.flows.find((flow) => flow.key === "web-done");
+    assert.ok(failDone, "web-done should still be in flows when CDP lookup fails");
+    assert.notEqual(failDone.archivable, true);
+    assert.equal(failSnap.archive.archivableCount, 0);
+    const failAutoRes = await fetch(`${failSrv.url}/api/archive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoEligible: true }),
+    });
+    assert.equal(failAutoRes.status, 200);
+    const failAuto = await failAutoRes.json();
+    assert.equal(failAuto.ok, true);
+    assert.equal(failAuto.archivedCount, 0);
+    assert.equal(failAuto.count, 0);
+    assert.deepEqual(failAuto.items, []);
+    await failSrv.close();
+    failSrv = null;
+
+    // CDP failure safety: a non-array /json/list payload is also treated as unavailable.
+    const nonArrayController = createSettingsController({
+      env: {
+        ...env,
+        AGENT_COMMANDER_ARCHIVE: path.join(dir, "archive-cdp-nonarray.json"),
+      },
+      fetchImpl: async () => jsonResponse({ tabs: "not-an-array" }),
+      chromeDevToolsActivePortPath: portFile,
+      probeTimeoutMs: 200,
+    });
+    const nonArraySnap = await nonArrayController.handleFlowSnapshot({});
+    assert.equal(nonArraySnap.status, 200);
+    assert.equal(nonArraySnap.json.ok, true);
+    const nonArrayDone = nonArraySnap.json.flows.find((flow) => flow.key === "web-done");
+    assert.ok(nonArrayDone, "web-done should still be in flows for a non-array CDP payload");
+    assert.notEqual(nonArrayDone.archivable, true);
+    assert.equal(nonArraySnap.json.archive.archivableCount, 0);
+  } finally {
+    if (failSrv) await failSrv.close();
+    if (srv) await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("managed sidecar registers archive routes and archive handlers reject invalid bodies", async () => {
+  const temp = makeTempConfigDir();
+  try {
+    const env = temp.env({
+      OPENCODE_GO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      AGENT_COMMANDER_ARCHIVE: path.join(temp.dir, "archive.json"),
+      AGENT_COMMANDER_JOBS: path.join(temp.dir, "jobs.json"),
+      AGENT_COMMANDER_LEASES: path.join(temp.dir, "leases.json"),
+      AGENT_COMMANDER_INBOX: path.join(temp.dir, "inbox.json"),
+      AGENT_COMMANDER_TRACE: path.join(temp.dir, "trace.jsonl"),
+      AGENT_COMMANDER_SUMMARIES_DB: path.join(temp.dir, "missing-summaries.db"),
+    });
+    class MockResponse {
+      constructor(body, init = {}) {
+        this.body = body;
+        this.status = init.status || 200;
+        this.headers = init.headers || {};
+      }
+      async text() {
+        return this.body;
+      }
+      async json() {
+        return JSON.parse(this.body);
+      }
+    }
+    class MockSidecarApp {
+      constructor() {
+        this.pages = [];
+        this.apis = [];
+        this.ran = false;
+      }
+      page(pathname, fn) {
+        this.pages.push({ path: pathname, fn });
+      }
+      api(pathname, fn, method) {
+        this.apis.push({ path: pathname, fn, method: method || "GET" });
+      }
+      run() {
+        this.ran = true;
+        return Promise.resolve();
+      }
+    }
+    const app = await startManagedSidecar({
+      loadSdk: async () => ({ SidecarApp: MockSidecarApp, Response: MockResponse }),
+      env,
+      fetchImpl: async (url) => {
+        throw new Error(`unexpected managed archive test fetch ${url}`);
+      },
+      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
+      probeTimeoutMs: 100,
+    });
+    assert.ok(app instanceof MockSidecarApp);
+    assert.equal(app.ran, true);
+    for (const expected of [
+      ["/api/archive", "GET"],
+      ["/api/archive", "POST"],
+      ["/api/archive/restore", "POST"],
+    ]) {
+      assert.ok(
+        app.apis.some((api) => api.path === expected[0] && api.method === expected[1]),
+        `missing ${expected[0]} ${expected[1]}`
+      );
+    }
+
+    const getArchive = await app.apis
+      .find((api) => api.path === "/api/archive" && api.method === "GET")
+      .fn();
+    assert.equal(getArchive.status, 200);
+    const getArchiveBody = await getArchive.json();
+    assert.equal(getArchiveBody.ok, true);
+    assert.equal(getArchiveBody.count, 0);
+    assert.deepEqual(getArchiveBody.items, []);
+    assert.ok(Array.isArray(getArchiveBody.tree));
+
+    const badArchive = await app.apis
+      .find((api) => api.path === "/api/archive" && api.method === "POST")
+      .fn({});
+    assert.equal(badArchive.status, 400);
+    const badArchiveBody = await badArchive.json();
+    assert.equal(badArchiveBody.ok, false);
+    assert.equal(badArchiveBody.error, "missing_archive_target");
+
+    const badRestore = await app.apis
+      .find((api) => api.path === "/api/archive/restore" && api.method === "POST")
+      .fn({});
+    assert.equal(badRestore.status, 400);
+    const badRestoreBody = await badRestore.json();
+    assert.equal(badRestoreBody.ok, false);
+    assert.equal(badRestoreBody.error, "missing_key");
+  } finally {
+    temp.cleanup();
+  }
 });

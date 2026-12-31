@@ -18,6 +18,7 @@ const sharedModules = [
   "commander-config.mjs",
   "commander-jobs.mjs",
   "commander-leases.mjs",
+  "commander-trace.mjs",
   "api-worker.mjs",
 ];
 for (const name of sharedModules) {

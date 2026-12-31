@@ -911,6 +911,7 @@ function makeWakeHarness() {
     },
     jobsPending: () => Array.from(jobs.values()).filter((job) => job.state === "pending"),
     jobsList: () => Array.from(jobs.values()),
+    traceAppend: () => {},
     log: () => {},
   });
   async function runNextTimer() {

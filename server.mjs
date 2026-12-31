@@ -46,6 +46,7 @@ import {
   compactWake,
   compactWorkerStatus,
 } from "./adapters/compact.mjs";
+import { traceAppend } from "./adapters/commander-trace.mjs";
 
 export { compactValue, compactWake, compactWorkerStatus };
 
@@ -53,7 +54,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.join(__dirname, "scripts");
 
 const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-commander-mcp", version: "1.6.6" };
+export const SERVER_INFO = { name: "agent-commander-mcp", version: "1.7.1" };
 
 /**
  * Standing Commander policy. Sent as MCP `initialize.instructions`, which
@@ -464,6 +465,31 @@ export async function handleWorkerList(args = {}) {
     : { workers: list, apiAgent };
 }
 
+function safeTrace(event) {
+  try {
+    traceAppend(event);
+  } catch {}
+}
+
+function apiTraceStatus(result, role) {
+  if (!result || result.ok === false) return "ERROR";
+  if (role === "judge") {
+    const verdict = String(result.verdict || "").trim().toUpperCase();
+    return verdict || "WARN";
+  }
+  if (role === "reviewer") {
+    const status = String(result.status || "").trim().toUpperCase();
+    return status || "CLEAN";
+  }
+  return "ok";
+}
+
+function apiTraceSummary(result, role) {
+  const raw = result?.summary || result?.text || result?.error || "";
+  const clean = String(raw).replace(/\s+/g, " ").trim().slice(0, 200);
+  return clean || `api_agent ${role}`;
+}
+
 export async function handleApiAgent(args = {}) {
   const role = String(args.role || "").trim().toLowerCase();
   if (role === "status") {
@@ -477,7 +503,106 @@ export async function handleApiAgent(args = {}) {
     if (typeof args.apiKeyEnv === "string" && args.apiKeyEnv.trim()) override.apiKeyEnv = args.apiKeyEnv.trim();
     return await apiWorker.testConnection(override);
   }
-  return await apiWorker.run(args);
+  const startedAt = Date.now();
+  const traceRole = role === "continue_check" ? "judge" : role;
+  const isTrackedRole = ["scout", "judge", "reviewer", "ask"].includes(traceRole);
+  const isContinueCheck =
+    role === "continue_check" ||
+    (traceRole === "judge" && String(args.mode || "").trim().toLowerCase() === "continue_check");
+  const isDispatchCompleteRole = traceRole === "scout" || traceRole === "ask";
+  const sessionPart =
+    typeof args.sessionId === "string" && args.sessionId.trim()
+      ? { sessionId: args.sessionId.trim() }
+      : {};
+  if (isTrackedRole && isDispatchCompleteRole) {
+    safeTrace({
+      kind: "dispatch",
+      from: "commander",
+      to: traceRole,
+      status: "running",
+      summary: `api_agent ${traceRole} 启动`,
+      ...sessionPart,
+      meta: {
+        role: traceRole,
+        ...(typeof args.model === "string" && args.model.trim()
+          ? { model: args.model.trim() }
+          : {}),
+      },
+    });
+  }
+  let result;
+  try {
+    result = await apiWorker.run(args);
+  } catch (err) {
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const errorText = String(err?.message || err).replace(/\s+/g, " ").slice(0, 200);
+    if (isTrackedRole) {
+      if (isDispatchCompleteRole) {
+        safeTrace({
+          kind: "complete",
+          from: traceRole,
+          to: "commander",
+          status: "failed",
+          summary: `api_agent ${traceRole} 失败：${errorText}`,
+          durationMs,
+          ...sessionPart,
+          meta: { role: traceRole },
+        });
+      } else {
+        safeTrace({
+          kind: "gate",
+          from: "commander",
+          to: traceRole,
+          status: "ERROR",
+          summary: `api_agent ${traceRole} 失败：${errorText}`,
+          durationMs,
+          ...sessionPart,
+          meta: {
+            role: traceRole,
+            ...(isContinueCheck ? { mode: "continue_check" } : {}),
+          },
+        });
+      }
+    }
+    throw err;
+  }
+  if (isTrackedRole) {
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const status = apiTraceStatus(result, traceRole);
+    const summary = apiTraceSummary(result, traceRole);
+    const shared = {
+      durationMs,
+      ...sessionPart,
+      ...(result && result.usage ? { usage: result.usage } : {}),
+    };
+    const meta = {
+      role: traceRole,
+      ...(result && result.model ? { model: String(result.model) } : {}),
+      ...(isContinueCheck ? { mode: "continue_check" } : {}),
+    };
+    if (isDispatchCompleteRole) {
+      safeTrace({
+        kind: "complete",
+        from: traceRole,
+        to: "commander",
+        status: result && result.ok === false ? "failed" : "ok",
+        summary,
+        ...shared,
+        meta,
+      });
+    } else {
+      safeTrace({
+        kind: "gate",
+        from: "commander",
+        to: traceRole,
+        status,
+        summary,
+        ...shared,
+        meta,
+      });
+    }
+  }
+  return result;
 }
 
 export async function handleToolCall(name, args = {}) {
@@ -677,6 +802,9 @@ async function resumeWorkerForAutoGate(ctx = {}) {
     if (ctx.targetId) sendArgs.targetId = ctx.targetId;
     if (ctx.urlContains) sendArgs.urlContains = ctx.urlContains;
   } else if (workerName === "gemini-web") {
+    // Gemini web Quill editor treats bare newlines as submit/truncate in some states;
+    // collapse autoGate repair/continue prompts to a single line for reliable delivery.
+    sendArgs.prompt = String(sendArgs.prompt || "").replace(/\s*\r?\n+\s*/g, "；").trim();
     if (ctx.sessionId) sendArgs.sessionId = ctx.sessionId;
     if (ctx.targetId) sendArgs.targetId = ctx.targetId;
     if (ctx.urlContains) sendArgs.urlContains = ctx.urlContains;
@@ -940,6 +1068,71 @@ export async function handleWorkerSend(args = {}) {
         : cleanFailure,
       verbose
     );
+  }
+  const dispatchSessionId = result.sessionId
+    ? String(result.sessionId)
+    : typeof args.sessionId === "string" && args.sessionId.trim()
+    ? args.sessionId.trim()
+    : null;
+  const dispatchJobKey = web
+    ? webJobKey
+    : result.jobId
+    ? `${workerName}:${result.jobId}`
+    : result.sessionId
+    ? `${workerName}:${result.sessionId}`
+    : sendArgs.jobKey
+    ? String(sendArgs.jobKey)
+    : null;
+  const promptPreview =
+    typeof args.prompt === "string"
+      ? args.prompt.replace(/\s+/g, " ").trim().slice(0, 120)
+      : "";
+  safeTrace({
+    kind: "dispatch",
+    from: conversationId || "commander",
+    to: workerName,
+    ...(dispatchJobKey ? { jobKey: dispatchJobKey } : {}),
+    ...(dispatchSessionId ? { sessionId: dispatchSessionId } : {}),
+    ...(conversationId ? { conversationId } : {}),
+    status: "running",
+    summary: `已派发 ${workerName}${promptPreview ? `：${promptPreview}` : ""}`,
+  });
+  if (
+    result.bridgeAuth &&
+    typeof result.bridgeAuth === "object" &&
+    Object.keys(result.bridgeAuth).length > 0
+  ) {
+    const bridgeAuth = result.bridgeAuth;
+    const authFailed = bridgeAuth.ok === false;
+    const authStatus = authFailed
+      ? "failed"
+      : bridgeAuth.warning
+      ? "warning"
+      : bridgeAuth.activated || bridgeAuth.sent || bridgeAuth.alreadyActivated
+      ? "ok"
+      : "skipped";
+    const authSummary = authFailed
+      ? `Gemini-Bridge 授权失败：${bridgeAuth.reason || bridgeAuth.warning || "authorize_failed"}`
+      : bridgeAuth.warning
+      ? `Gemini-Bridge 授权告警：${bridgeAuth.warning}`
+      : bridgeAuth.alreadyActivated
+      ? "Gemini-Bridge 已激活"
+      : bridgeAuth.sent
+      ? "Gemini-Bridge 授权票据已发送"
+      : bridgeAuth.activated
+      ? "Gemini-Bridge 已激活"
+      : "Gemini-Bridge 授权已跳过";
+    safeTrace({
+      kind: "auth",
+      from: conversationId || "commander",
+      to: workerName,
+      ...(dispatchJobKey ? { jobKey: dispatchJobKey } : {}),
+      ...(dispatchSessionId ? { sessionId: dispatchSessionId } : {}),
+      ...(conversationId ? { conversationId } : {}),
+      status: authStatus,
+      summary: authSummary,
+      meta: { bridgeAuth },
+    });
   }
   // A switched conversation / workspace page records its own pre-send
   // baseline (responseCountBefore / lastResponseTailBefore). Always prefer

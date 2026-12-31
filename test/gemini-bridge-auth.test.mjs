@@ -11,6 +11,8 @@ import {
   saveConfig,
 } from "../adapters/commander-config.mjs";
 import {
+  GEMINI_BRIDGE_AUTH_DEFAULTS,
+  authorizeBridgeViaCdp,
   createGeminiWebAdapter,
   extractGeminiChatId,
 } from "../adapters/gemini-web.mjs";
@@ -559,7 +561,11 @@ test("gemini-web adapter: ticket_timeout surfaces as compact warning and still s
       conversationId: "conv-6",
     });
     assert.equal(sent.ok, true);
-    assert.deepEqual(sent.bridgeAuth, { warning: "ticket_timeout" });
+    assert.deepEqual(sent.bridgeAuth, {
+      ok: false,
+      reason: "ticket_timeout",
+      warning: "ticket_timeout",
+    });
     assert.equal(fake.calls.auth.length, 1);
     assert.equal(fake.calls.send.length, 1);
     adapter.close();
@@ -596,4 +602,613 @@ test("gemini-web adapter: dryRun never runs authorization even with autoAuthoriz
     assert.equal(fake.calls.auth.length, 0);
     adapter.close();
   });
+});
+
+test("authorizeBridgeViaCdp pierces closed Shadow DOM and clicks activate via Input.dispatchMouseEvent", async () => {
+  const calls = [];
+  const doc = {
+    root: {
+      nodeId: 1,
+      nodeName: "#document",
+      children: [
+        {
+          nodeId: 5,
+          nodeName: "DIV",
+          attributes: ["contenteditable", "true"],
+        },
+        {
+          nodeId: 2,
+          nodeName: "DIV",
+          shadowRoots: [
+            {
+              nodeId: 3,
+              nodeName: "#document-fragment",
+              children: [
+                {
+                  nodeId: 4,
+                  nodeName: "BUTTON",
+                  attributes: [
+                    "data-action",
+                    "activate-connector",
+                    "data-activated",
+                    "false",
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const cdp = {
+    async send(method, params = {}, sessionId, timeoutMs) {
+      calls.push({ method, params, sessionId, timeoutMs });
+      switch (method) {
+        case "Target.attachToTarget":
+          assert.equal(params.targetId, "target-closed");
+          assert.equal(params.flatten, true);
+          return { sessionId: "cdp-session-1" };
+        case "Page.bringToFront":
+          return {};
+        case "DOM.enable":
+          return {};
+        case "DOM.getDocument":
+          assert.equal(params.depth, -1);
+          assert.equal(params.pierce, true);
+          return doc;
+        case "DOM.resolveNode":
+          if (params.nodeId === 5) {
+            return { object: { objectId: "editor-object-1" } };
+          }
+          assert.equal(params.nodeId, 4);
+          return { object: { objectId: "btn-object-1" } };
+        case "Runtime.callFunctionOn":
+          assert.equal(params.returnByValue, true);
+          if (params.objectId === "editor-object-1") {
+            return { result: { value: { x: 200, y: 80, width: 360, height: 48 } } };
+          }
+          assert.equal(params.objectId, "btn-object-1");
+          return { result: { value: { x: 321.5, y: 123.25, width: 30, height: 20 } } };
+        case "Input.dispatchMouseEvent":
+          return {};
+        case "Runtime.evaluate":
+          assert.match(params.expression, /GB-\[0-9A-F\]\{4\}/);
+          assert.equal(params.awaitPromise, true);
+          assert.equal(params.returnByValue, true);
+          return {
+            result: {
+              value: {
+                ok: true,
+                activated: true,
+                sent: true,
+                ticketFound: true,
+                sessionId: "closed_bound_1",
+                url: "https://gemini.google.com/app/closed_bound_1",
+              },
+            },
+          };
+        case "Target.detachFromTarget":
+          return {};
+        default:
+          throw new Error(`unexpected CDP method ${method}`);
+      }
+    },
+  };
+  const res = await authorizeBridgeViaCdp(cdp, "target-closed", {
+    sleep: async () => {},
+    bootWaitMs: 50,
+    ticketWaitMs: 50,
+    bindWaitMs: 50,
+    pollMs: 5,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(res.sessionId, "closed_bound_1");
+  const docCall = calls.find((call) => call.method === "DOM.getDocument");
+  assert.equal(docCall.sessionId, "cdp-session-1");
+  const clicks = calls
+    .filter((call) => call.method === "Input.dispatchMouseEvent")
+    .map((call) => call.params);
+  assert.deepEqual(
+    clicks.map((click) => click.type),
+    ["mouseMoved", "mousePressed", "mouseReleased"]
+  );
+  for (const click of clicks) {
+    assert.equal(click.x, 321.5);
+    assert.equal(click.y, 123.25);
+  }
+  assert.equal(clicks[1].button, "left");
+  assert.equal(clicks[1].clickCount, 1);
+  assert.equal(clicks[2].button, "left");
+  assert.equal(clicks[2].clickCount, 1);
+  assert.ok(calls.some((call) => call.method === "Target.detachFromTarget"));
+});
+
+test("authorizeBridgeViaCdp returns alreadyActivated without mouse events", async () => {
+  const methods = [];
+  const cdp = {
+    async send(method) {
+      methods.push(method);
+      switch (method) {
+        case "Target.attachToTarget":
+          return { sessionId: "s1" };
+        case "Page.bringToFront":
+        case "DOM.enable":
+        case "Target.detachFromTarget":
+          return {};
+        case "DOM.getDocument":
+          return {
+            root: {
+              nodeId: 1,
+              nodeName: "#document",
+              shadowRoots: [
+                {
+                  nodeId: 2,
+                  nodeName: "#document-fragment",
+                  children: [
+                    {
+                      nodeId: 3,
+                      nodeName: "BUTTON",
+                      attributes: [
+                        "data-action",
+                        "activate-connector",
+                        "data-activated",
+                        "true",
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        default:
+          throw new Error(`unexpected CDP method ${method}`);
+      }
+    },
+  };
+  const res = await authorizeBridgeViaCdp(cdp, "target-already", {
+    sleep: async () => {},
+    bootWaitMs: 20,
+    pollMs: 5,
+  });
+  assert.deepEqual(res, { ok: true, alreadyActivated: true, skipped: true });
+  assert.equal(methods.includes("Input.dispatchMouseEvent"), false);
+  assert.ok(methods.includes("Target.detachFromTarget"));
+});
+
+class FakeDomEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    Object.assign(this, init);
+  }
+}
+class FakeDomInputEvent extends FakeDomEvent {}
+class FakeDomKeyboardEvent extends FakeDomEvent {}
+
+function makeCdpBridgeHarness(options = {}) {
+  const {
+    fillOnClick = 1,
+    ticket = "GB-ABCD-EF12-3456",
+    draftForTicket = (value) => `@Gemini Bridge\n\uFEFF${value.slice(0, 8)}\u200B${value.slice(8)}\nplease connect`,
+    sendMode = "enabled",
+    redirectUrl = "https://gemini.google.com/app/cdp_bound_1",
+    editorReadyAfter = 0,
+    buttonRectReadyAfter = 0,
+    offscreenOnce = false,
+  } = options;
+
+  const state = {
+    href: "https://gemini.google.com/app/",
+    draft: "",
+    activated: false,
+    sendDisabled: true,
+    activateClicks: 0,
+    sendClicks: 0,
+    enterFallbacks: 0,
+    inputEvents: 0,
+    focusCalls: 0,
+    responseCount: 0,
+    buttonNodeCounter: 10,
+    buttonRectCalls: 0,
+    editorRectCalls: 0,
+    resolveNodeIds: [],
+    rectEvents: [],
+    events: [],
+    sleeps: [],
+  };
+
+  function completeSend() {
+    state.draft = "";
+    state.sendDisabled = true;
+    state.activated = true;
+    state.responseCount += 1;
+    if (redirectUrl) state.href = redirectUrl;
+  }
+
+  const textbox = {
+    get innerText() {
+      return state.draft;
+    },
+    get textContent() {
+      return state.draft;
+    },
+    focus() {
+      state.focusCalls += 1;
+      state.events.push({ kind: "focus" });
+    },
+    dispatchEvent(ev) {
+      state.events.push({
+        kind: "domEvent",
+        type: ev?.type || "",
+        key: ev?.key || "",
+      });
+      if (ev && (ev.type === "input" || ev.type === "change")) {
+        state.inputEvents += 1;
+        if (sendMode === "enable-on-input" && state.draft) {
+          state.sendDisabled = false;
+        }
+      }
+      if (ev && ev.type === "keydown" && ev.key === "Enter" && state.draft) {
+        if (sendMode === "enter-fallback") {
+          state.enterFallbacks += 1;
+          completeSend();
+        }
+      }
+      return true;
+    },
+  };
+
+  const sendBtn = {
+    get disabled() {
+      return state.sendDisabled;
+    },
+    getAttribute(name) {
+      return name === "aria-label" ? "Send" : "";
+    },
+    click() {
+      state.sendClicks += 1;
+      completeSend();
+    },
+  };
+
+  function handleActivateClick() {
+    state.activateClicks += 1;
+    if (state.activateClicks >= fillOnClick) {
+      state.draft =
+        typeof draftForTicket === "function" ? draftForTicket(ticket) : String(draftForTicket);
+      state.sendDisabled = sendMode !== "enabled";
+    }
+  }
+
+  const documentObj = {
+    querySelector(selector) {
+      if (/rich-textarea|输入提示|Enter a prompt/.test(selector)) return textbox;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === "button") return [sendBtn];
+      if (selector === "*") return [];
+      if (selector.includes("message-content")) {
+        return Array.from({ length: state.responseCount }, () => ({ innerText: "bridge authorized" }));
+      }
+      return [];
+    },
+  };
+  const locationObj = {
+    get href() {
+      return state.href;
+    },
+  };
+
+  const calls = [];
+  let firstButtonNodeId = null;
+  const cdp = {
+    async send(method, params = {}, sessionId) {
+      calls.push({ method, params, sessionId });
+      switch (method) {
+        case "Target.attachToTarget":
+          return { sessionId: "page-session-1" };
+        case "Page.bringToFront":
+        case "DOM.enable":
+        case "DOM.scrollIntoViewIfNeeded":
+        case "Target.detachFromTarget":
+          return {};
+        case "DOM.getDocument": {
+          state.buttonNodeCounter += 1;
+          const buttonNodeId = state.buttonNodeCounter;
+          if (firstButtonNodeId === null) firstButtonNodeId = buttonNodeId;
+          return {
+            root: {
+              nodeId: 1,
+              nodeName: "#document",
+              children: [
+                {
+                  nodeId: 5,
+                  nodeName: "DIV",
+                  attributes: ["contenteditable", "true"],
+                },
+                {
+                  nodeId: 2,
+                  nodeName: "DIV",
+                  children: [
+                    {
+                      nodeId: buttonNodeId,
+                      nodeName: "BUTTON",
+                      attributes: [
+                        "data-action",
+                        "activate-connector",
+                        "data-activated",
+                        state.activated ? "true" : "false",
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        case "DOM.resolveNode": {
+          state.resolveNodeIds.push(params.nodeId);
+          if (params.nodeId === 5) {
+            return { object: { objectId: "editor-object" } };
+          }
+          return { object: { objectId: `btn-${params.nodeId}` } };
+        }
+        case "Runtime.callFunctionOn": {
+          if (params.objectId === "editor-object") {
+            state.editorRectCalls += 1;
+            const ready = state.editorRectCalls > editorReadyAfter;
+            return {
+              result: {
+                value: ready
+                  ? { x: 200, y: 80, width: 360, height: 48 }
+                  : { x: 0, y: 0, width: 0, height: 0 },
+              },
+            };
+          }
+          if (String(params.objectId).startsWith("btn-")) {
+            state.buttonRectCalls += 1;
+            const nodeId = Number(String(params.objectId).slice(4));
+            const ready = state.buttonRectCalls > buttonRectReadyAfter;
+            let rect;
+            if (!ready) {
+              rect = { x: 0, y: 0, width: 0, height: 0, inViewport: false };
+            } else if (offscreenOnce && state.buttonRectCalls === buttonRectReadyAfter + 1) {
+              rect = { x: 900, y: 700, width: 30, height: 20, inViewport: false };
+            } else if (firstButtonNodeId !== null && nodeId !== firstButtonNodeId) {
+              rect = { x: 400, y: 220, width: 40, height: 24, inViewport: true };
+            } else {
+              rect = { x: 321.5, y: 123.25, width: 30, height: 20, inViewport: true };
+            }
+            state.rectEvents.push({
+              objectId: params.objectId,
+              nodeId,
+              rect,
+              at: calls.length,
+            });
+            return { result: { value: rect } };
+          }
+          throw new Error(`unexpected callFunctionOn objectId ${params.objectId}`);
+        }
+        case "Input.dispatchMouseEvent": {
+          state.events.push({
+            kind: "input",
+            type: params.type,
+            x: params.x,
+            y: params.y,
+          });
+          if (params.type === "mouseReleased") handleActivateClick();
+          return {};
+        }
+        case "Runtime.evaluate": {
+          try {
+            const fn = new Function(
+              "document",
+              "location",
+              "setTimeout",
+              "clearTimeout",
+              "Event",
+              "InputEvent",
+              "KeyboardEvent",
+              `return (${params.expression});`
+            );
+            const value = await fn(
+              documentObj,
+              locationObj,
+              setTimeout,
+              clearTimeout,
+              FakeDomEvent,
+              FakeDomInputEvent,
+              FakeDomKeyboardEvent
+            );
+            return { result: { value } };
+          } catch (err) {
+            return {
+              exceptionDetails: {
+                exception: { description: String(err?.stack || err) },
+              },
+            };
+          }
+        }
+        default:
+          throw new Error(`unexpected CDP method ${method}`);
+      }
+    },
+  };
+
+  const sleep = async (ms) => {
+    state.sleeps.push(ms);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(2, ms)));
+  };
+  return { cdp, state, calls, sleep };
+}
+
+test("authorizeBridgeViaCdp defaults use 12s boot / 15s ticket wait", () => {
+  assert.equal(GEMINI_BRIDGE_AUTH_DEFAULTS.bootWaitMs, 12000);
+  assert.equal(GEMINI_BRIDGE_AUTH_DEFAULTS.ticketWaitMs, 15000);
+  assert.equal(GEMINI_BRIDGE_AUTH_DEFAULTS.retryClickWaitMs, 2500);
+  assert.equal(GEMINI_BRIDGE_AUTH_DEFAULTS.hoverWaitMs, 80);
+  assert.equal(GEMINI_BRIDGE_AUTH_DEFAULTS.sendReadyWaitMs, 2000);
+});
+
+test("authorizeBridgeViaCdp waits for editor + nonzero button rect and scrolls offscreen compact button before clicking", async () => {
+  const h = makeCdpBridgeHarness({
+    editorReadyAfter: 2,
+    buttonRectReadyAfter: 2,
+    offscreenOnce: true,
+  });
+  const res = await authorizeBridgeViaCdp(h.cdp, "target-wait", {
+    sleep: h.sleep,
+    bootWaitMs: 300,
+    ticketWaitMs: 200,
+    bindWaitMs: 100,
+    pollMs: 5,
+    sendReadyWaitMs: 30,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(res.clicked, 1);
+  assert.equal(res.retries, 0);
+  assert.equal(res.ticketFound, true);
+  assert.equal(h.state.sendClicks, 1);
+
+  const firstPressedIndex = h.state.events.findIndex(
+    (ev) => ev.kind === "input" && ev.type === "mousePressed"
+  );
+  assert.ok(firstPressedIndex >= 0);
+  const validRectEvents = h.state.rectEvents.filter(
+    (ev) => ev.rect.width > 0 && ev.rect.height > 0 && ev.rect.inViewport !== false
+  );
+  assert.ok(validRectEvents.length > 0);
+  const firstPressedCallIndex = h.calls.findIndex(
+    (c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed"
+  );
+  assert.ok(firstPressedCallIndex >= 0);
+  assert.ok(validRectEvents[0].at < firstPressedCallIndex);
+  assert.ok(h.calls.some((c) => c.method === "DOM.scrollIntoViewIfNeeded"));
+  // Hover uses a real mouseMoved, then waits the 80ms hover grace before press.
+  assert.ok(h.state.sleeps.includes(80));
+  const inputTypes = h.state.events
+    .filter((ev) => ev.kind === "input")
+    .map((ev) => ev.type);
+  const clickTypes = inputTypes.filter((type) => type !== "mouseMoved");
+  assert.deepEqual(inputTypes.slice(-3), ["mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.ok(clickTypes.includes("mousePressed"));
+});
+
+test("authorizeBridgeViaCdp retries swallowed first click with fresh nodeId/coords, handles zero-width multiline ticket, and sends", async () => {
+  const h = makeCdpBridgeHarness({
+    fillOnClick: 2,
+    ticket: "GB-ABCD-EF12-3456",
+    draftForTicket: (value) =>
+      `@Gemini Bridge\n\uFEFF${value.slice(0, 8)}\u200B${value.slice(8)}\nplease connect`,
+    redirectUrl: "https://gemini.google.com/app/retry_bound_2",
+  });
+  const res = await authorizeBridgeViaCdp(h.cdp, "target-retry", {
+    sleep: h.sleep,
+    bootWaitMs: 200,
+    ticketWaitMs: 160,
+    bindWaitMs: 100,
+    retryClickWaitMs: 25,
+    pollMs: 5,
+    sendReadyWaitMs: 30,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.activated, true);
+  assert.equal(res.sent, true);
+  assert.equal(res.ticketFound, true);
+  assert.equal(res.clicked, 2);
+  assert.equal(res.retries, 1);
+  assert.equal(res.sessionId, "retry_bound_2");
+  assert.equal(h.state.activateClicks, 2);
+  assert.equal(h.state.sendClicks, 1);
+
+  const released = h.state.events.filter(
+    (ev) => ev.kind === "input" && ev.type === "mouseReleased"
+  );
+  assert.equal(released.length, 2);
+  assert.equal(released[0].x, 321.5);
+  assert.equal(released[0].y, 123.25);
+  assert.equal(released[1].x, 400);
+  assert.equal(released[1].y, 220);
+
+  const buttonResolveIds = h.state.resolveNodeIds.filter((id) => id !== 5);
+  assert.ok(new Set(buttonResolveIds).size >= 2, "retry must re-query the latest button nodeId");
+  const docs = h.calls.filter((c) => c.method === "DOM.getDocument");
+  assert.ok(docs.length >= 2);
+  assert.equal(docs[0].params.depth, -1);
+  assert.equal(docs[0].params.pierce, true);
+});
+
+test("authContinueInPage focuses + dispatches input to enable Angular send, and falls back to Enter after 2s", async () => {
+  const inputHarness = makeCdpBridgeHarness({
+    fillOnClick: 1,
+    sendMode: "enable-on-input",
+    redirectUrl: "https://gemini.google.com/app/input_enabled_3",
+  });
+  const inputRes = await authorizeBridgeViaCdp(inputHarness.cdp, "target-input", {
+    sleep: inputHarness.sleep,
+    bootWaitMs: 150,
+    ticketWaitMs: 160,
+    bindWaitMs: 80,
+    retryClickWaitMs: 25,
+    pollMs: 5,
+    sendReadyWaitMs: 120,
+  });
+  assert.equal(inputRes.ok, true);
+  assert.equal(inputRes.sent, true);
+  assert.equal(inputHarness.state.sendClicks, 1);
+  assert.equal(inputHarness.state.enterFallbacks, 0);
+  assert.ok(inputHarness.state.focusCalls >= 1);
+  assert.ok(inputHarness.state.inputEvents >= 1);
+
+  const enterHarness = makeCdpBridgeHarness({
+    fillOnClick: 1,
+    sendMode: "enter-fallback",
+    redirectUrl: "https://gemini.google.com/app/enter_fallback_4",
+  });
+  const enterRes = await authorizeBridgeViaCdp(enterHarness.cdp, "target-enter", {
+    sleep: enterHarness.sleep,
+    bootWaitMs: 150,
+    ticketWaitMs: 160,
+    bindWaitMs: 80,
+    retryClickWaitMs: 25,
+    pollMs: 5,
+    sendReadyWaitMs: 30,
+  });
+  assert.equal(enterRes.ok, true);
+  assert.equal(enterRes.sent, true);
+  assert.equal(enterRes.sendVia, "enter");
+  assert.equal(enterHarness.state.sendClicks, 0);
+  assert.equal(enterHarness.state.enterFallbacks, 1);
+  assert.ok(
+    enterHarness.state.events.some(
+      (ev) => ev.kind === "domEvent" && ev.type === "keydown" && ev.key === "Enter"
+    )
+  );
+});
+
+test("authorizeBridgeViaCdp returns clear ok:false diagnostics after both clicks time out without ticket", async () => {
+  const h = makeCdpBridgeHarness({ fillOnClick: 999 });
+  const res = await authorizeBridgeViaCdp(h.cdp, "target-timeout", {
+    sleep: h.sleep,
+    bootWaitMs: 150,
+    ticketWaitMs: 70,
+    bindWaitMs: 40,
+    retryClickWaitMs: 25,
+    pollMs: 5,
+    sendReadyWaitMs: 20,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "ticket_timeout");
+  assert.equal(res.clicked, 2);
+  assert.equal(res.ticketFound, false);
+  assert.equal(res.retries, 1);
+  assert.equal(h.state.activateClicks, 2);
+  assert.equal(h.state.sendClicks, 0);
+  assert.equal(
+    h.state.events.filter((ev) => ev.kind === "input" && ev.type === "mousePressed").length,
+    2
+  );
 });

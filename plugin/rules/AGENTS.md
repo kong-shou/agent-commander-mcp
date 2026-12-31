@@ -46,6 +46,8 @@
 
 **DeepSeek 权限**：新建 DSH 会话默认 `permission=danger-full-access`（完全权限：关闭沙箱 + 审批 never；环境变量 `DSH_DEFAULT_PERMISSION` 可改默认）。`worker_send` 可传 `permission`（`read-only`/`workspace-write`/`auto`，别名 `full`/`all`/`完全权限`；`"default"` 保留 DSH 默认）；续聊 `sessionId` 时仅在显式传 `permission` 才切换。查询/切换当前会话权限用 `dsh_control` 的 `permission_get` / `permission_set`；旧版桥会自动回退 `/permission` 斜杠命令，无需重启 DSH。
 
+**DeepSeek 子代理火力全开（强制偏好）**：派给 `deepseek` 的中大型任务（多文件改动、排查 + 修复 + 补测、重构、全量验证等），**默认在 prompt 里明确要求 DSH 尽量多开子代理并行推进、火力全开、不用在意 token 消耗**；遇到需要确认开关时，先用 `dsh_control` 的 `subagent_get` 查看，未开则用 `subagent_set` 开启。
+
 **一步直达**：`worker_send` 的 `workspace` 参数对 deepseek 和 doubao 通用——直接传已有工作区名（忽略大小写）、ID 或本地目录路径；按 ID → 标题 → 规范化路径匹配，本地路径不存在会自动创建并进入。deepseek 的 `model` 支持 `"provider/model"` 简写（省略 `provider`）。
 
 **豆包**：`doubao` 默认新开工作任务（`newChat=true`、`chatMode="task"`），不污染用户当前聊天；`chatMode:"chat"` 普通新对话，`sessionId` 续聊，`workspaceId`/`workspace` 进已有项目发新任务，`newChat:false` 留在当前会话。豆包工作区/会话控制用 `doubao_control`（`workspaces`/`projects`、`create_workspace`/`create_project`、`open_workspace`/`open_project`、`new_chat`、`conversations`、`open_conversation`、`inspect`、`tabs`）；查询类支持 `verbose:true` / `limit`。

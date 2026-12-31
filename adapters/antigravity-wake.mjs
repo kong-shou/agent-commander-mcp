@@ -18,6 +18,7 @@ import {
   jobsUpsert,
 } from "./commander-jobs.mjs";
 import { releaseByJobKey } from "./commander-leases.mjs";
+import { traceAppend } from "./commander-trace.mjs";
 
 /**
  * Antigravity (反重力) completion delivery.
@@ -421,17 +422,17 @@ export function formatJudgeBanner(judge = {}) {
 }
 
 /** Compact repair prompt sent straight back to the original worker session. */
-export function buildFixPrompt({ summary, issues, nextAction, autoRetryCount } = {}) {
-  const list = normalizeIssues(issues).slice(0, 8);
+export function buildFixPrompt({ summary, issues, nextAction, autoRetryCount, singleLine = false } = {}) {
+  const list = normalizeIssues(issues).slice(0, 8).map((item) => String(item).replace(/\s+/g, " ").trim()).filter(Boolean);
   const lines = [
     `【自动验收打回 · 第 ${Number(autoRetryCount) || 1} 次修复】`,
     summary ? `判决摘要：${String(summary).replace(/\s+/g, " ").trim()}` : "",
-    list.length ? "需修复问题：" : "",
-    ...list.map((issue, index) => `${index + 1}. ${issue}`),
+    list.length ? `需修复问题：${singleLine ? list.map((issue, index) => `${index + 1}. ${issue}`).join("；") : ""}` : "",
+    ...(singleLine ? [] : list.map((issue, index) => `${index + 1}. ${issue}`)),
     nextAction ? `建议下一步：${String(nextAction).replace(/\s+/g, " ").trim()}` : "",
     "请直接在原任务上修复以上问题并运行相关验证；完成后简要汇报改动与测试结果。",
   ].filter(Boolean);
-  return lines.join("\n");
+  return lines.join(singleLine ? "；" : "\n");
 }
 
 function buildPreview(kind, snapshot) {
@@ -510,6 +511,59 @@ export function createWakeManager(deps = {}) {
   const sendContinueHook =
     typeof deps.sendContinue === "function" ? deps.sendContinue : sendFixHook;
   const env = deps.env && typeof deps.env === "object" ? deps.env : process.env;
+  const trace = typeof deps.traceAppend === "function" ? deps.traceAppend : traceAppend;
+
+  function safeTrace(event) {
+    try {
+      trace(event);
+    } catch {}
+  }
+
+  function traceGate(rec, status, summary, extra = {}) {
+    if (!rec) return;
+    safeTrace({
+      kind: "gate",
+      from: rec.conversationId || "commander",
+      to: rec.worker,
+      ...(rec.key ? { jobKey: rec.key } : {}),
+      ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+      ...(rec.conversationId ? { conversationId: rec.conversationId } : {}),
+      status: String(status || "WARN"),
+      summary: String(summary || status || "gate").replace(/\s+/g, " ").slice(0, 300),
+      ...(extra.durationMs !== undefined
+        ? { durationMs: Math.max(0, Number(extra.durationMs) || 0) }
+        : {}),
+      ...(extra.usage ? { usage: extra.usage } : {}),
+      meta: {
+        mode: extra.mode || "autoGate",
+        ...(extra.meta || {}),
+      },
+    });
+  }
+
+  function traceComplete(rec, status, summary, extra = {}) {
+    if (!rec) return;
+    safeTrace({
+      kind: "complete",
+      from: rec.conversationId || "commander",
+      to: rec.worker,
+      ...(rec.key ? { jobKey: rec.key } : {}),
+      ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+      ...(rec.conversationId ? { conversationId: rec.conversationId } : {}),
+      status: String(status || "ok"),
+      summary: String(summary || status || "complete").replace(/\s+/g, " ").slice(0, 300),
+      durationMs: Math.max(0, Number(now() - (rec.startedAt || now())) || 0),
+      meta: {
+        ...(rec.jobId ? { jobId: rec.jobId } : {}),
+        ...(extra.exitCode !== undefined && extra.exitCode !== null
+          ? { exitCode: extra.exitCode }
+          : {}),
+        observed: Boolean(rec.observed),
+        timedOut: Boolean(rec.timedOut),
+        ...(extra.meta || {}),
+      },
+    });
+  }
 
   function readJudgeConfig() {
     try {
@@ -711,13 +765,16 @@ export function createWakeManager(deps = {}) {
     const tail = typeof snapshot?.lastResponseTail === "string" ? snapshot.lastResponseTail : "";
     const currentCount = Math.max(0, Math.floor(Number(rec.toolLimitContinues) || 0));
     const max = cfg.maxToolLimitContinues;
-    const abort = (reason) => ({
-      handled: true,
-      continued: false,
-      banner: `[tool_limit: aborted] ${String(reason || "aborted")
-        .replace(/\s+/g, " ")
-        .trim()}`,
-    });
+    const abort = (reason, gateStatus = "ABORT", extra = {}) => {
+      traceGate(rec, gateStatus, reason, { mode: "continue_check", ...extra });
+      return {
+        handled: true,
+        continued: false,
+        banner: `[tool_limit: aborted] ${String(reason || "aborted")
+          .replace(/\s+/g, " ")
+          .trim()}`,
+      };
+    };
 
     if (currentCount >= max) {
       return abort(
@@ -763,10 +820,26 @@ export function createWakeManager(deps = {}) {
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 300);
+      const gateStatus =
+        judgeRes.ok === false
+          ? "ABORT"
+          : verdict === "CONTINUE" || verdict === "DONE" || verdict === "ABORT"
+          ? verdict
+          : "ABORT";
       if (judgeRes.ok === false || verdict !== "CONTINUE") {
         const label = verdict || "ABORT";
-        return abort(`judge ${label}${judgeSummary ? `: ${judgeSummary}` : ""}`);
+        return abort(
+          `judge ${label}${judgeSummary ? `: ${judgeSummary}` : ""}`,
+          gateStatus,
+          { usage: judgeRes.usage }
+        );
       }
+      traceGate(
+        rec,
+        "CONTINUE",
+        judgeSummary ? `judge CONTINUE: ${judgeSummary}` : "judge CONTINUE",
+        { mode: "continue_check", usage: judgeRes.usage }
+      );
     }
 
     if (!sendContinueHook) {
@@ -810,6 +883,9 @@ export function createWakeManager(deps = {}) {
     if (!wake || wake.armed !== true) {
       return abort(`续跑已发送但重新挂载监控失败: ${wake?.reason || "rearm_failed"}`);
     }
+    if (!cfg.judgeBeforeContinue || !cfg.judgeAvailable) {
+      traceGate(rec, "CONTINUE", `自动续跑 ${nextCount}/${max}`, { mode: "continue_check" });
+    }
     return { handled: true, continued: true, toolLimitContinues: nextCount };
   }
 
@@ -821,6 +897,7 @@ export function createWakeManager(deps = {}) {
       issues,
       nextAction: judgeRes.nextAction,
       autoRetryCount: nextRetryCount,
+      singleLine: rec.worker === "gemini-web",
     });
     let fixRes;
     try {
@@ -933,6 +1010,21 @@ export function createWakeManager(deps = {}) {
         return;
       }
       rec.deliveryError = res?.error || "send_failed";
+      const errorBrief = String(rec.deliveryError).replace(/\s+/g, " ").trim().slice(0, 200);
+      safeTrace({
+        kind: "submit",
+        from: "agentapi-wake",
+        to: rec.conversationId || "",
+        ...(rec.key ? { jobKey: rec.key } : {}),
+        ...(rec.conversationId ? { conversationId: rec.conversationId } : {}),
+        status: "failed",
+        summary: `唤醒投递失败：${errorBrief}`,
+        delivery: { via: "agentapi-wake", state: "pending" },
+        meta: {
+          error: errorBrief,
+          ...(rec.jobId ? { jobId: rec.jobId } : {}),
+        },
+      });
     } else {
       rec.deliveryError = "waiting_hook_or_idle";
     }
@@ -957,6 +1049,11 @@ export function createWakeManager(deps = {}) {
         markJob(rec, "expired", { reason: rec.timedOut ? "timeout" : "not_detected" });
       }
       safeReleaseLease(rec);
+      traceComplete(
+        rec,
+        rec.timedOut ? "timeout" : rec.observed ? "observed" : "not_detected",
+        rec.timedOut ? "任务等待超时，未检测到完工" : "未检测到任务完工快照"
+      );
       return;
     }
 
@@ -996,7 +1093,25 @@ export function createWakeManager(deps = {}) {
         autoGateHook &&
         isNormalCompletion(rec, status, exitCode)
       ) {
+        const judgeStarted = Date.now();
         const judgeRes = await runAutoGateJudge(rec, preview);
+        const judgeDurationMs = Math.max(0, Date.now() - judgeStarted);
+        const gateStatus =
+          judgeRes.ok === false
+            ? "ERROR"
+            : String(judgeRes.verdict || "WARN").trim().toUpperCase() || "WARN";
+        const gateSummary =
+          judgeRes.ok === false
+            ? `judge autoGate 失败：${judgeRes.error || "judge_error"}`
+            : `judge autoGate ${gateStatus}${judgeRes.summary ? `: ${judgeRes.summary}` : ""}`;
+        traceGate(rec, gateStatus, gateSummary, {
+          mode: "autoGate",
+          durationMs: judgeDurationMs,
+          usage: judgeRes.usage,
+          meta: {
+            issues: normalizeIssues(judgeRes.issues).slice(0, 5),
+          },
+        });
         if (
           !rec.observed &&
           judgeRes.ok !== false &&
@@ -1020,6 +1135,10 @@ export function createWakeManager(deps = {}) {
       }
     }
 
+    traceComplete(rec, rec.timedOut ? "timeout" : status, preview || `任务结束（${status}）`, {
+      exitCode,
+    });
+
     let event = null;
     try {
       event = inbox.appendEvent({
@@ -1028,6 +1147,8 @@ export function createWakeManager(deps = {}) {
         workerLabel: rec.profile.label,
         role: rec.profile.role,
         jobId: rec.jobId,
+        jobKey: rec.key,
+        sessionId: rec.sessionId,
         status,
         exitCode,
         preview,

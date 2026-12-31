@@ -156,6 +156,793 @@ export async function evalInTarget(cdp, targetId, expression, timeoutMs = 15000)
   }
 }
 
+async function authContinueInPage(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const readMs = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const ticketWaitMs = readMs(opts.ticketWaitMs, 15000);
+  const bindWaitMs = readMs(opts.bindWaitMs, 8000);
+  const retryAfterMs = readMs(opts.retryAfterMs, 0);
+  const sendReadyWaitMs = readMs(opts.sendReadyWaitMs, 2000);
+  const pollRaw = Number(opts.pollMs);
+  const pollMs =
+    Number.isFinite(pollRaw) && pollRaw > 0 ? Math.min(1000, Math.max(1, pollRaw)) : 120;
+  const TICKET_RE =
+    /(?:GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/i;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const stripZeroWidth = (value) =>
+    String(value || "")
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, "")
+      .replace(/\u00A0/g, " ");
+  // Multi-paragraph drafts and zero-width characters (FEFF / 200B) are common
+  // when the extension fills the editor; normalize before matching tickets.
+  const txt = (el) => stripZeroWidth((el && (el.innerText || el.textContent)) || "").trim();
+  const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
+  const collectButtons = (root, out = [], seen = new Set()) => {
+    if (!root || seen.has(root)) return out;
+    seen.add(root);
+    let all = [];
+    try {
+      all = root.querySelectorAll ? Array.from(root.querySelectorAll("*")) : [];
+    } catch {
+      all = [];
+    }
+    try {
+      const buttons = root.querySelectorAll ? root.querySelectorAll("button") : [];
+      for (let i = 0; i < buttons.length; i += 1) {
+        const b = buttons[i];
+        if (b && !out.includes(b)) out.push(b);
+      }
+    } catch {}
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      if (el && el.shadowRoot) collectButtons(el.shadowRoot, out, seen);
+    }
+    return out;
+  };
+  const findTextbox = () =>
+    document.querySelector(
+      'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]'
+    );
+  const findActivateButton = () => {
+    const buttons = collectButtons(document);
+    for (let i = 0; i < buttons.length; i += 1) {
+      if (attr(buttons[i], "data-action") === "activate-connector") return buttons[i];
+    }
+    return null;
+  };
+  const findSendButton = (exclude) => {
+    const buttons = collectButtons(document);
+    for (let i = 0; i < buttons.length; i += 1) {
+      const b = buttons[i];
+      if (b === exclude) continue;
+      if (/发送|Send/.test(attr(b, "aria-label") + txt(b))) return b;
+    }
+    return null;
+  };
+  const isRunning = () => {
+    const buttons = collectButtons(document);
+    for (let i = 0; i < buttons.length; i += 1) {
+      const b = buttons[i];
+      if (
+        b &&
+        !b.disabled &&
+        /停止回答|Stop response|停止生成/.test(attr(b, "aria-label") + txt(b))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const responseCount = () => {
+    try {
+      return document.querySelectorAll("message-content, model-response, .model-response-text").length;
+    } catch {
+      return 0;
+    }
+  };
+  const extractSessionId = (url) => {
+    const match = String(url || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+    return match ? match[1] : null;
+  };
+  // Angular's send button often stays disabled until the editor receives a
+  // real input/focus signal after the extension injects the ticket draft.
+  const nudgeEditor = (box) => {
+    if (!box) return;
+    try {
+      if (typeof box.focus === "function") box.focus();
+    } catch {}
+    if (typeof box.dispatchEvent !== "function") return;
+    try {
+      let ev = null;
+      try {
+        ev =
+          typeof InputEvent === "function"
+            ? new InputEvent("input", {
+                bubbles: true,
+                cancelable: false,
+                inputType: "insertText",
+                data: null,
+              })
+            : new Event("input", { bubbles: true, cancelable: false });
+      } catch {
+        try {
+          ev = new Event("input", { bubbles: true });
+        } catch {}
+      }
+      if (ev) box.dispatchEvent(ev);
+    } catch {}
+    try {
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    } catch {}
+  };
+  const dispatchEnter = (box) => {
+    let target = box;
+    if (!target || typeof target.dispatchEvent !== "function") {
+      let fallback = null;
+      try {
+        fallback = document.activeElement || document.body || document;
+      } catch {
+        fallback = null;
+      }
+      if (fallback && typeof fallback.dispatchEvent === "function") {
+        target = fallback;
+      } else if (document && typeof document.dispatchEvent === "function") {
+        target = document;
+      }
+    }
+    if (!target || typeof target.dispatchEvent !== "function") return false;
+    let dispatched = false;
+    const types = ["keydown", "keypress", "keyup"];
+    for (let i = 0; i < types.length; i += 1) {
+      try {
+        let ev = null;
+        try {
+          ev =
+            typeof KeyboardEvent === "function"
+              ? new KeyboardEvent(types[i], {
+                  key: "Enter",
+                  code: "Enter",
+                  keyCode: 13,
+                  which: 13,
+                  bubbles: true,
+                  cancelable: true,
+                })
+              : null;
+        } catch {}
+        if (!ev) {
+          try {
+            ev = new Event(types[i], { bubbles: true, cancelable: true });
+            ev.key = "Enter";
+            ev.code = "Enter";
+            ev.keyCode = 13;
+            ev.which = 13;
+          } catch {
+            ev = null;
+          }
+        }
+        if (ev) {
+          target.dispatchEvent(ev);
+          dispatched = true;
+        }
+      } catch {}
+    }
+    return dispatched;
+  };
+
+  const responseCountBefore = responseCount();
+  const startedAt = Date.now();
+  const ticketDeadline = startedAt + ticketWaitMs;
+  let ticket = "";
+  while (Date.now() < ticketDeadline) {
+    const box = findTextbox();
+    const draft = box ? txt(box) : "";
+    const compactDraft = draft.replace(/\s+/g, "");
+    const match = compactDraft.match(TICKET_RE) || draft.match(TICKET_RE);
+    if (match) {
+      ticket = match[0];
+      break;
+    }
+    if (attr(findActivateButton(), "data-activated") === "true") {
+      return { ok: true, activated: true, sent: false };
+    }
+    if (retryAfterMs > 0 && Date.now() - startedAt >= retryAfterMs) {
+      return {
+        ok: false,
+        reason: "click_not_registered",
+        ticketFound: false,
+        retryable: true,
+      };
+    }
+    await sleep(Math.min(pollMs, Math.max(1, ticketDeadline - Date.now())));
+  }
+  if (!ticket) return { ok: false, reason: "ticket_timeout", ticketFound: false };
+
+  const box = findTextbox();
+  const findEnabledSend = () => {
+    const candidate = findSendButton(findActivateButton());
+    return candidate && !candidate.disabled ? candidate : null;
+  };
+  let sendBtn = findEnabledSend();
+  if (!sendBtn) {
+    nudgeEditor(box);
+    const sendDeadline = Date.now() + sendReadyWaitMs;
+    while (Date.now() < sendDeadline) {
+      sendBtn = findEnabledSend();
+      if (sendBtn) break;
+      await sleep(Math.min(pollMs, Math.max(1, sendDeadline - Date.now())));
+    }
+  }
+  let sendVia = "click";
+  if (sendBtn) {
+    sendBtn.click();
+  } else {
+    sendVia = "enter";
+    const dispatched = dispatchEnter(box);
+    if (!dispatched) {
+      return { ok: false, reason: "send_button_not_ready", ticketFound: true };
+    }
+    await sleep(Math.min(250, Math.max(10, pollMs)));
+  }
+
+  const bindDeadline = Date.now() + bindWaitMs;
+  let url = String(location.href || "");
+  let sessionId = extractSessionId(url);
+  while (!sessionId && Date.now() < bindDeadline) {
+    url = String(location.href || "");
+    sessionId = extractSessionId(url);
+    if (sessionId) break;
+    const currentBox = findTextbox();
+    const draft = currentBox ? txt(currentBox) : "";
+    const replyDone =
+      responseCount() > responseCountBefore && !isRunning() && !TICKET_RE.test(draft);
+    if (replyDone) break;
+    await sleep(Math.min(pollMs, Math.max(1, bindDeadline - Date.now())));
+  }
+  url = String(location.href || "");
+  sessionId = extractSessionId(url) || sessionId || null;
+  return {
+    ok: true,
+    activated: true,
+    sent: true,
+    ticketFound: true,
+    ...(sendVia === "enter" ? { sendVia } : {}),
+    sessionId,
+    url,
+  };
+}
+
+const AUTH_CONTINUE_FN_SRC = authContinueInPage.toString();
+
+function nodeAttribute(node, name) {
+  const attrs = Array.isArray(node?.attributes) ? node.attributes : [];
+  const target = String(name).toLowerCase();
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (String(attrs[i]).toLowerCase() === target) return String(attrs[i + 1]);
+  }
+  return "";
+}
+
+function nodeHasAttribute(node, name) {
+  const attrs = Array.isArray(node?.attributes) ? node.attributes : [];
+  const target = String(name).toLowerCase();
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (String(attrs[i]).toLowerCase() === target) return true;
+  }
+  return false;
+}
+
+function findActivateButtonInDomTree(root) {
+  const stack = [root];
+  const seen = new Set();
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (
+      String(node.nodeName || "").toUpperCase() === "BUTTON" &&
+      nodeAttribute(node, "data-action") === "activate-connector"
+    ) {
+      return node;
+    }
+    const kids = [
+      ...(Array.isArray(node.children) ? node.children : []),
+      ...(Array.isArray(node.shadowRoots) ? node.shadowRoots : []),
+      ...(node.contentDocument ? [node.contentDocument] : []),
+    ];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return null;
+}
+
+function findEditorNodesInDomTree(root) {
+  const stack = [root];
+  const seen = new Set();
+  const high = [];
+  const low = [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    const tag = String(node.nodeName || "").toUpperCase();
+    const contenteditable = nodeHasAttribute(node, "contenteditable")
+      ? nodeAttribute(node, "contenteditable").toLowerCase()
+      : null;
+    const aria = nodeAttribute(node, "aria-label");
+    if (
+      (contenteditable !== null && (contenteditable === "true" || contenteditable === "")) ||
+      /输入提示|Enter a prompt|输入问题|Ask Gemini|Message Gemini/i.test(aria)
+    ) {
+      high.push(node);
+    } else if (tag === "RICH-TEXTAREA") {
+      low.push(node);
+    }
+    const kids = [
+      ...(Array.isArray(node.children) ? node.children : []),
+      ...(Array.isArray(node.shadowRoots) ? node.shadowRoots : []),
+      ...(node.contentDocument ? [node.contentDocument] : []),
+    ];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return [...high, ...low];
+}
+
+function isValidButtonRect(rect) {
+  if (!rect || typeof rect !== "object") return false;
+  const x = Number(rect.x);
+  const y = Number(rect.y);
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  if (![x, y, width, height].every(Number.isFinite)) return false;
+  if (width <= 0 || height <= 0) return false;
+  if (rect.inViewport === false) return false;
+  return true;
+}
+
+function resolveParamsForNode(node) {
+  return node && node.nodeId !== undefined && node.nodeId !== null && Number(node.nodeId) > 0
+    ? { nodeId: node.nodeId }
+    : { backendNodeId: node.backendNodeId };
+}
+
+async function resolveNodeObjectId(cdp, sessionId, node) {
+  const resolveParams = resolveParamsForNode(node);
+  const resolved = await cdp.send("DOM.resolveNode", resolveParams, sessionId);
+  const objectId = resolved?.object?.objectId;
+  if (!objectId) return null;
+  return { objectId, resolveParams };
+}
+
+async function callRectFunction(cdp, sessionId, objectId, functionDeclaration) {
+  const res = await cdp.send(
+    "Runtime.callFunctionOn",
+    {
+      objectId,
+      functionDeclaration,
+      returnByValue: true,
+      awaitPromise: false,
+    },
+    sessionId
+  );
+  if (res?.exceptionDetails) return null;
+  return res?.result?.value || null;
+}
+
+const EDITOR_RECT_FN =
+  "function() { const r = this.getBoundingClientRect ? this.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 }; return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, left: r.left, top: r.top }; }";
+
+const EDITOR_PAGE_PROBE_EXPR =
+  '(() => { try { const tb = document.querySelector(\'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]\'); if (!tb) return { __geminiEditorProbe: true, ready: false, width: 0, height: 0 }; const r = tb.getBoundingClientRect(); return { __geminiEditorProbe: true, ready: r.width > 0 && r.height > 0, width: r.width, height: r.height }; } catch (e) { return { __geminiEditorProbe: true, ready: false, width: 0, height: 0 }; } })()';
+
+const BUTTON_RECT_FN =
+  "function() { const read = (el) => { const r = el.getBoundingClientRect(); const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0; const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0; return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, viewportWidth: vw, viewportHeight: vh, inViewport: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && (vw <= 0 || r.right <= vw) && (vh <= 0 || r.bottom <= vh) }; }; let v = read(this); if (v.width <= 0 || v.height <= 0 || !v.inViewport) { try { if (typeof this.scrollIntoViewIfNeeded === 'function') this.scrollIntoViewIfNeeded(true); else if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {} v = read(this); } if (v.width <= 0 || v.height <= 0 || !v.inViewport) { let el = this; let target = null; for (let i = 0; i < 6 && el; i += 1) { try { const r = read(el); if (r.width > 0 && r.height > 0 && r.inViewport) { target = r; break; } } catch (e) {} try { el = el.parentElement || (el.getRootNode && el.getRootNode().host) || null; } catch (e) { el = null; } } const hx = target ? target.x : v.x; const hy = target ? target.y : v.y; if (target) v.hoverTarget = { x: target.x, y: target.y, width: target.width, height: target.height }; try { this.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window, clientX: hx, clientY: hy })); this.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true, view: window, clientX: hx, clientY: hy })); } catch (e) {} } return v; }";
+
+export const GEMINI_BRIDGE_AUTH_DEFAULTS = Object.freeze({
+  bootWaitMs: 12000,
+  ticketWaitMs: 15000,
+  bindWaitMs: 8000,
+  retryClickWaitMs: 2500,
+  hoverWaitMs: 80,
+  sendReadyWaitMs: 2000,
+});
+
+async function probeEditorReady(cdp, sessionId, root) {
+  const candidates = findEditorNodesInDomTree(root);
+  for (const node of candidates.slice(0, 6)) {
+    try {
+      const obj = await resolveNodeObjectId(cdp, sessionId, node);
+      if (!obj) continue;
+      const rect = await callRectFunction(cdp, sessionId, obj.objectId, EDITOR_RECT_FN);
+      if (rect && Number(rect.width) > 0 && Number(rect.height) > 0) return true;
+    } catch {}
+  }
+  if (candidates.length === 0) {
+    try {
+      const res = await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: EDITOR_PAGE_PROBE_EXPR,
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        sessionId,
+        3000
+      );
+      const value = res?.result?.value;
+      if (value && value.__geminiEditorProbe === true) {
+        return value.ready === true && Number(value.width) > 0 && Number(value.height) > 0;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+async function probeButtonRect(cdp, sessionId, button, wait, hoverWaitMs) {
+  let obj = null;
+  try {
+    obj = await resolveNodeObjectId(cdp, sessionId, button);
+  } catch {
+    return null;
+  }
+  if (!obj) return null;
+  let rect = null;
+  try {
+    rect = await callRectFunction(cdp, sessionId, obj.objectId, BUTTON_RECT_FN);
+  } catch {
+    return null;
+  }
+  if (!isValidButtonRect(rect)) {
+    try {
+      await cdp.send("DOM.scrollIntoViewIfNeeded", obj.resolveParams, sessionId);
+    } catch {}
+    const hover = rect && rect.hoverTarget ? rect.hoverTarget : null;
+    const hx = hover ? Number(hover.x) : Number(rect?.x);
+    const hy = hover ? Number(hover.y) : Number(rect?.y);
+    if (
+      Number.isFinite(hx) &&
+      Number.isFinite(hy) &&
+      (hover ||
+        (Number(rect?.width) > 0 && Number(rect?.height) > 0) ||
+        Number.isFinite(Number(rect?.x)))
+    ) {
+      try {
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hx, y: hy }, sessionId);
+      } catch {}
+    }
+    await wait(hoverWaitMs);
+  }
+  return { ...obj, rect };
+}
+
+async function waitForActivateReady(
+  cdp,
+  sessionId,
+  { deadline, maxAttempts, options, wait, pollMs, hoverWaitMs }
+) {
+  let sawButton = false;
+  let sawEditor = false;
+  let attempts = 0;
+  while (attempts < maxAttempts) {
+    attempts += 1;
+    const doc = await cdp.send("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
+    const root = doc?.root ?? doc;
+    const button = findActivateButtonInDomTree(root);
+    if (button) {
+      sawButton = true;
+      if (nodeAttribute(button, "data-activated") === "true") {
+        return { status: "activated" };
+      }
+      if (options.dryRun === true) {
+        return { status: "dryRun" };
+      }
+      const editorReady = await probeEditorReady(cdp, sessionId, root);
+      if (editorReady) {
+        sawEditor = true;
+        const buttonInfo = await probeButtonRect(cdp, sessionId, button, wait, hoverWaitMs);
+        if (buttonInfo && isValidButtonRect(buttonInfo.rect)) {
+          return { status: "ready", button, rect: buttonInfo.rect };
+        }
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await wait(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+  if (!sawButton) return { status: "missing" };
+  if (!sawEditor) return { status: "editor_timeout" };
+  return { status: "button_not_ready" };
+}
+
+async function clickActivateButton(cdp, sessionId, rect, wait, hoverWaitMs) {
+  if (!isValidButtonRect(rect)) return false;
+  try {
+    await cdp.send("Page.bringToFront", {}, sessionId);
+  } catch {}
+  const x = Number(rect.x);
+  const y = Number(rect.y);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+  await wait(hoverWaitMs);
+  await cdp.send(
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 },
+    sessionId
+  );
+  await cdp.send(
+    "Input.dispatchMouseEvent",
+    { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 },
+    sessionId
+  );
+  return true;
+}
+
+async function evaluateAuthContinue(cdp, sessionId, flowOptions, timeoutMs) {
+  const flowRes = await cdp.send(
+    "Runtime.evaluate",
+    {
+      expression: `(${AUTH_CONTINUE_FN_SRC})(${JSON.stringify(flowOptions)})`,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    },
+    sessionId,
+    timeoutMs
+  );
+  if (flowRes?.exceptionDetails) {
+    const desc =
+      flowRes.exceptionDetails.exception?.description ||
+      flowRes.exceptionDetails.text ||
+      "bridge_auth_eval_failed";
+    throw new Error(desc);
+  }
+  const value = flowRes?.result?.value;
+  if (!value || typeof value !== "object") {
+    throw new Error("bridge_auth_result_missing");
+  }
+  return value;
+}
+
+/**
+ * Clicks the Gemini-Bridge activate connector through raw CDP DOM traversal
+ * (`DOM.getDocument({ depth: -1, pierce: true })` reaches CLOSED shadow roots
+ * where page JS `el.shadowRoot` is null) and a trusted `Input.dispatchMouseEvent`
+ * click. Afterwards the in-page ticket/send/bind flow is polled via
+ * `Runtime.evaluate`. Throws on CDP transport/unsupported errors so callers can
+ * fall back to the legacy JS script (used by mock/older environments).
+ */
+export async function authorizeBridgeViaCdp(cdp, targetId, opts = {}) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  const readMs = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const bootWaitMs = readMs(options.bootWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.bootWaitMs);
+  const ticketWaitMs = readMs(options.ticketWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.ticketWaitMs);
+  const bindWaitMs = readMs(options.bindWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.bindWaitMs);
+  const retryClickWaitMs = readMs(
+    options.retryClickWaitMs ?? options.firstClickWaitMs,
+    GEMINI_BRIDGE_AUTH_DEFAULTS.retryClickWaitMs
+  );
+  const hoverWaitMs = readMs(options.hoverWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.hoverWaitMs);
+  const sendReadyWaitMs = readMs(
+    options.sendReadyWaitMs,
+    GEMINI_BRIDGE_AUTH_DEFAULTS.sendReadyWaitMs
+  );
+  const retryBootWaitMs = readMs(options.retryBootWaitMs, 3000);
+  const pollRaw = Number(options.pollMs);
+  const pollMs =
+    Number.isFinite(pollRaw) && pollRaw > 0 ? Math.min(1000, Math.max(1, pollRaw)) : 120;
+  const wait =
+    typeof options.sleep === "function"
+      ? options.sleep
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let sessionId = null;
+  try {
+    const attached = await cdp.send("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    sessionId = attached && attached.sessionId ? attached.sessionId : null;
+    if (!sessionId) throw new Error("bridge_auth_attach_failed");
+
+    try {
+      await cdp.send("Page.bringToFront", {}, sessionId);
+    } catch {}
+    await cdp.send("DOM.enable", {}, sessionId);
+
+    const bootDeadline = Date.now() + bootWaitMs;
+    const bootMaxAttempts = Math.max(
+      1,
+      Math.ceil(Math.max(1, bootWaitMs) / Math.max(1, pollMs)) + 8
+    );
+    const first = await waitForActivateReady(cdp, sessionId, {
+      deadline: bootDeadline,
+      maxAttempts: bootMaxAttempts,
+      options,
+      wait,
+      pollMs,
+      hoverWaitMs,
+    });
+    if (first.status === "missing") {
+      return { ok: true, skipped: true, reason: "bridge_button_not_found" };
+    }
+    if (first.status === "activated") {
+      return { ok: true, alreadyActivated: true, skipped: true };
+    }
+    if (first.status === "dryRun") {
+      return { ok: true, dryRun: true, foundButton: true, alreadyActivated: false };
+    }
+    if (first.status !== "ready") {
+      return {
+        ok: false,
+        reason: first.status,
+        clicked: 0,
+        ticketFound: false,
+        retries: 0,
+      };
+    }
+
+    const firstClicked = await clickActivateButton(
+      cdp,
+      sessionId,
+      first.rect,
+      wait,
+      hoverWaitMs
+    );
+    if (!firstClicked) {
+      return {
+        ok: false,
+        reason: "bridge_button_click_failed",
+        clicked: 0,
+        ticketFound: false,
+        retries: 0,
+      };
+    }
+
+    const effectiveRetryAfterMs =
+      retryClickWaitMs <= 0
+        ? 0
+        : retryClickWaitMs >= ticketWaitMs
+        ? Math.max(1, Math.floor(ticketWaitMs / 2))
+        : retryClickWaitMs;
+    const flowTimeout = (retryAfterMs) =>
+      Math.max(
+        5000,
+        ticketWaitMs + bindWaitMs + sendReadyWaitMs + retryAfterMs + 5000
+      );
+
+    let value = await evaluateAuthContinue(
+      cdp,
+      sessionId,
+      {
+        ticketWaitMs,
+        bindWaitMs,
+        pollMs,
+        retryAfterMs: effectiveRetryAfterMs,
+        sendReadyWaitMs,
+      },
+      flowTimeout(effectiveRetryAfterMs)
+    );
+
+    const retryableFirstFailure =
+      value &&
+      value.ok === false &&
+      value.ticketFound !== true &&
+      (value.retryable === true ||
+        value.reason === "click_not_registered" ||
+        value.reason === "ticket_timeout");
+    if (retryableFirstFailure) {
+      // The extension panel often mounts after the first click and swallows
+      // it. Re-query the latest nodeId + coordinates and click once more.
+      const retryWait = Math.max(0, Math.min(bootWaitMs, retryBootWaitMs));
+      const retryDeadline = Date.now() + retryWait;
+      const retryMaxAttempts = Math.max(
+        1,
+        Math.ceil(Math.max(1, retryWait) / Math.max(1, pollMs)) + 5
+      );
+      const second = await waitForActivateReady(cdp, sessionId, {
+        deadline: retryDeadline,
+        maxAttempts: retryMaxAttempts,
+        options,
+        wait,
+        pollMs,
+        hoverWaitMs,
+      });
+      if (second.status === "activated") {
+        return {
+          ok: true,
+          activated: true,
+          sent: false,
+          clicked: 1,
+          retries: 0,
+        };
+      }
+      if (second.status !== "ready") {
+        return {
+          ok: false,
+          reason:
+            second.status === "missing"
+              ? "bridge_button_not_found_after_retry"
+              : second.status,
+          clicked: 1,
+          ticketFound: false,
+          retries: 0,
+        };
+      }
+      const secondClicked = await clickActivateButton(
+        cdp,
+        sessionId,
+        second.rect,
+        wait,
+        hoverWaitMs
+      );
+      if (!secondClicked) {
+        return {
+          ok: false,
+          reason: "bridge_button_click_failed",
+          clicked: 1,
+          ticketFound: false,
+          retries: 0,
+        };
+      }
+      value = await evaluateAuthContinue(
+        cdp,
+        sessionId,
+        {
+          ticketWaitMs,
+          bindWaitMs,
+          pollMs,
+          retryAfterMs: 0,
+          sendReadyWaitMs,
+        },
+        flowTimeout(0)
+      );
+      if (value.ok === false) {
+        return {
+          ...value,
+          ok: false,
+          reason: String(value.reason || "authorize_failed"),
+          clicked: 2,
+          ticketFound: value.ticketFound === true,
+          retries: 1,
+        };
+      }
+      return {
+        ...value,
+        clicked: 2,
+        ticketFound: value.ticketFound === true,
+        retries: 1,
+      };
+    }
+
+    if (value.ok === false) {
+      return {
+        ...value,
+        ok: false,
+        reason: String(value.reason || "authorize_failed"),
+        clicked: 1,
+        ticketFound: value.ticketFound === true,
+        retries: 0,
+      };
+    }
+    return {
+      ...value,
+      clicked: 1,
+      ticketFound: value.ticketFound === true,
+      retries: 0,
+    };
+  } finally {
+    if (sessionId) {
+      try {
+        await cdp.send("Target.detachFromTarget", { sessionId }, undefined, 3000);
+      } catch {}
+    }
+  }
+}
+
 export function readScript(filePath) {
   return fs.readFileSync(filePath, "utf8").trim().replace(/;+\s*$/, "");
 }
@@ -202,9 +989,104 @@ export function extractGeminiChatId(url) {
   return match ? match[1] : null;
 }
 
+/** Extract the Gemini account index from `/u/<n>/app`; defaults to 0. */
+export function extractGeminiAccountIndex(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return 0;
+  let pathname = raw.split(/[?#]/)[0];
+  try {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) pathname = new URL(raw).pathname;
+  } catch {}
+  const match = pathname.match(/\/u\/(\d+)(?=\/(?:app(?:\/|$)|$)|$)/i);
+  if (!match) return 0;
+  const index = Number(match[1]);
+  return Number.isSafeInteger(index) && index >= 0 ? index : 0;
+}
+
+/** Build a fresh Gemini app URL for the requested account index. */
+export function buildGeminiAppUrl(accountIndex) {
+  const index = Number(accountIndex);
+  if (!Number.isFinite(index) || index <= 0) return "https://gemini.google.com/app";
+  return `https://gemini.google.com/u/${Math.trunc(index)}/app`;
+}
+
+/**
+ * Pure account-health evaluator. Usability is checked first so an expired
+ * account that still reports a healthy quota is never recommended.
+ */
+export function evaluateAccountHealth(status, { minQuotaPercent = 5 } = {}) {
+  const src = status && typeof status === "object" ? status : {};
+  const rawQuota = src.quotaPercent;
+  const parsedQuota =
+    typeof rawQuota === "number"
+      ? rawQuota
+      : typeof rawQuota === "string" && rawQuota.trim() !== ""
+      ? Number(rawQuota)
+      : null;
+  const quotaPercent =
+    parsedQuota !== null && Number.isFinite(parsedQuota) ? parsedQuota : null;
+  const usable = src.usable !== false;
+  if (!usable) {
+    const authReason =
+      typeof src.authReason === "string" && src.authReason.trim()
+        ? src.authReason.trim()
+        : "account_error";
+    return { usable: false, quotaOk: false, quotaPercent, reason: authReason };
+  }
+  const thresholdNumber = Number(minQuotaPercent);
+  const threshold =
+    Number.isFinite(thresholdNumber) && thresholdNumber >= 0 ? thresholdNumber : 5;
+  const quotaOk = !(
+    src.lowQuota === true ||
+    (quotaPercent !== null && quotaPercent < threshold)
+  );
+  return {
+    usable: true,
+    quotaOk,
+    quotaPercent,
+    reason: quotaOk ? null : "low_quota",
+  };
+}
+
 function trimText(value) {
   if (value === undefined || value === null) return "";
   return String(value).trim();
+}
+
+function collectGeminiAccountCandidates(source) {
+  if (source === undefined || source === null) return [];
+  const items = Array.isArray(source) ? source : [source];
+  const out = [];
+  for (const item of items) {
+    if (item === undefined || item === null) continue;
+    let accountIndex = null;
+    let targetId = "";
+    let url = "";
+    if (typeof item === "object") {
+      url = trimText(item.url);
+      targetId = trimText(item.targetId || item.tabId);
+      if (item.accountIndex !== undefined && item.accountIndex !== null) {
+        accountIndex = Number(item.accountIndex);
+      } else if (item.index !== undefined && item.index !== null) {
+        accountIndex = Number(item.index);
+      } else if (url) {
+        accountIndex = extractGeminiAccountIndex(url);
+      } else if (
+        item.id !== undefined &&
+        item.id !== null &&
+        /^\d+$/.test(String(item.id).trim())
+      ) {
+        accountIndex = Number(String(item.id).trim());
+      }
+    } else {
+      const value = String(item).trim();
+      if (/^\d+$/.test(value)) accountIndex = Number(value);
+      else if (value) accountIndex = extractGeminiAccountIndex(value);
+    }
+    if (!Number.isSafeInteger(accountIndex) || accountIndex < 0) continue;
+    out.push({ accountIndex, targetId, url });
+  }
+  return out;
 }
 
 function toIdSet(value) {
@@ -456,7 +1338,7 @@ function makeTargetError(reason, message, extra = {}) {
 
 const GEMINI_APP_URL = "https://gemini.google.com/app";
 const GEMINI_EDITOR_READY_EXPR =
-  '(() => { const tb = document.querySelector(\'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]\'); return { ready: !!tb, href: String(location.href || ""), title: String(document.title || "") }; })()';
+  '(() => { const tb = document.querySelector(\'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]\'); const r = tb ? tb.getBoundingClientRect() : null; const visible = !!(r && r.width > 0 && r.height > 0); return { ready: !!tb, visible, readyState: String(document.readyState || ""), href: String(location.href || ""), title: String(document.title || "") }; })()';
 
 export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const statusScriptPath = path.join(scriptsDir, "check_gemini_status.js");
@@ -468,15 +1350,45 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
   const loadConfigDep = typeof deps.loadConfig === "function" ? deps.loadConfig : loadConfig;
+  const cdpAuthorize =
+    typeof deps.authorizeBridgeViaCdp === "function"
+      ? deps.authorizeBridgeViaCdp
+      : authorizeBridgeViaCdp;
 
   function summarizeBridgeAuth(authRes, warning) {
     const src = authRes && typeof authRes === "object" ? authRes : {};
     const out = {};
+    const hasSuccessSignal =
+      src.activated === true ||
+      src.sent === true ||
+      src.alreadyActivated === true ||
+      src.skipped === true;
+    const explicitFailure =
+      src.ok === false ||
+      ((Boolean(warning) || Boolean(src.reason)) && !hasSuccessSignal && src.ok !== true);
+    if (explicitFailure) {
+      out.ok = false;
+      const reason = String(src.reason || warning || "authorize_failed")
+        .split(":")[0]
+        .trim()
+        .slice(0, 160);
+      if (reason) out.reason = reason;
+      if (src.clicked !== undefined && Number.isFinite(Number(src.clicked))) {
+        out.clicked = Number(src.clicked);
+      }
+      if (src.ticketFound !== undefined) out.ticketFound = Boolean(src.ticketFound);
+      if (src.retries !== undefined && Number.isFinite(Number(src.retries))) {
+        out.retries = Number(src.retries);
+      }
+    }
     if (src.activated === true) out.activated = true;
     if (src.alreadyActivated === true) out.alreadyActivated = true;
     if (src.skipped === true) out.skipped = true;
     if (src.sent === true) out.sent = true;
-    const warn = warning || (src.ok === false ? String(src.reason || "authorize_failed") : "");
+    if (src.warning) out.warning = String(src.warning).slice(0, 200);
+    const warn =
+      warning ||
+      (src.ok === false && !out.warning ? String(src.reason || "authorize_failed") : "");
     if (warn) out.warning = String(warn).slice(0, 200);
     return out;
   }
@@ -506,7 +1418,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       .map((t) => ({ targetId: t.targetId, title: t.title || "", url: t.url }));
   }
 
-  async function waitForEditorReady(targetId, fallbackUrl = "", timeoutMs = 15000) {
+  async function waitForEditorReady(targetId, fallbackUrl = "", timeoutMs = 20000, { settleMs = 1200 } = {}) {
     const deadline = Date.now() + timeoutMs;
     let lastUrl = fallbackUrl;
     let lastTitle = "";
@@ -516,16 +1428,21 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         if (info && typeof info === "object") {
           if (info.href) lastUrl = String(info.href);
           if (info.title) lastTitle = String(info.title);
-          if (info.ready && String(lastUrl).includes("gemini.google.com")) {
+          const docComplete = info.readyState === undefined || info.readyState === "complete";
+          const editorVisible = info.visible === undefined || info.visible === true;
+          if (info.ready && docComplete && editorVisible && String(lastUrl).includes("gemini.google.com")) {
+            // Let Gemini's SPA streaming listener and Bridge extension finish attaching
+            // before filling and sending on freshly opened tabs.
+            if (settleMs > 0) await wait(settleMs);
             return { targetId, url: lastUrl, title: lastTitle };
           }
         }
       } catch {}
-      await wait(200);
+      await wait(250);
     }
     throw makeTargetError(
       "gemini_editor_not_ready",
-      `Gemini tab targetId=${targetId} did not become editor-ready within ${timeoutMs}ms.`,
+      `Gemini tab targetId=${targetId} did not become fully loaded and editor-ready within ${timeoutMs}ms.`,
       { targetId }
     );
   }
@@ -539,9 +1456,353 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         `Target.createTarget did not return a targetId for ${url}.`
       );
     }
-    await wait(100);
-    const ready = await waitForEditorReady(targetId, url, 15000);
+    await wait(250);
+    const ready = await waitForEditorReady(targetId, url, 20000, { settleMs: 1200 });
     return { targetId, url: ready.url || url, title: ready.title || "" };
+  }
+
+  async function probeTargetStatus(target, { includeQuota = true } = {}) {
+    const fnSrc = read(statusScriptPath);
+    const data = await evaluate(
+      cdp,
+      target.targetId,
+      `(${fnSrc})(${JSON.stringify({ includeQuota })})`,
+      12000
+    );
+    const status = data && typeof data === "object" ? data : {};
+    const sessionId =
+      status.sessionId ||
+      extractGeminiChatId(status.url) ||
+      extractGeminiChatId(target.url) ||
+      null;
+    return { worker: "gemini-web", targetId: target.targetId, ...status, sessionId };
+  }
+
+  async function closeTemporaryTarget(targetId) {
+    if (!targetId) return false;
+    try {
+      await cdp.send("Target.closeTarget", { targetId });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function createRawTarget(url) {
+    const created = await cdp.send("Target.createTarget", { url });
+    const targetId = created && created.targetId ? String(created.targetId) : "";
+    if (!targetId) {
+      throw makeTargetError(
+        "target_create_failed",
+        `Target.createTarget did not return a targetId for ${url}.`
+      );
+    }
+    await wait(250);
+    return { targetId, url, title: "" };
+  }
+
+  async function openNewAccountTarget(url) {
+    const created = await cdp.send("Target.createTarget", { url });
+    const targetId = created && created.targetId ? String(created.targetId) : "";
+    if (!targetId) {
+      throw makeTargetError(
+        "target_create_failed",
+        `Target.createTarget did not return a targetId for ${url}.`
+      );
+    }
+    await wait(250);
+    try {
+      const ready = await waitForEditorReady(targetId, url, 20000, { settleMs: 1200 });
+      return { targetId, url: ready.url || url, title: ready.title || "" };
+    } catch (err) {
+      await closeTemporaryTarget(targetId);
+      throw err;
+    }
+  }
+
+  async function maybeSwitchGeminiAccount({ args, cfg, target }) {
+    if (args.dryRun === true || args.disableAccountSwitch === true) {
+      return { action: "continue" };
+    }
+    let tabs = [];
+    try {
+      tabs = await listTabs();
+    } catch {
+      tabs = [];
+    }
+    const geminiCfg =
+      cfg && cfg.workers && cfg.workers.geminiWeb && typeof cfg.workers.geminiWeb === "object"
+        ? cfg.workers.geminiWeb
+        : {};
+    const explicitCandidateSource =
+      args.candidateAccounts !== undefined
+        ? args.candidateAccounts
+        : geminiCfg.candidateAccounts;
+    const accountSource =
+      args.accounts !== undefined ? args.accounts : geminiCfg.accounts;
+    const explicitCandidates = collectGeminiAccountCandidates(explicitCandidateSource);
+    const configuredAccounts = collectGeminiAccountCandidates(accountSource);
+    const tabsById = new Map(tabs.map((tab) => [tab.targetId, tab]));
+    const tabsByIndex = new Map();
+    for (const tab of tabs) {
+      const index = extractGeminiAccountIndex(tab.url);
+      if (!tabsByIndex.has(index)) tabsByIndex.set(index, []);
+      tabsByIndex.get(index).push(tab);
+    }
+    const multiAccountTabsExist = tabsByIndex.size > 1;
+    const hasSwitchOption =
+      args.candidateAccounts !== undefined ||
+      args.accounts !== undefined ||
+      Object.prototype.hasOwnProperty.call(args, "disableAccountSwitch") ||
+      Object.prototype.hasOwnProperty.call(args, "minQuotaPercent") ||
+      Object.prototype.hasOwnProperty.call(args, "autoSwitchAccount");
+    const shouldCheck =
+      hasSwitchOption ||
+      explicitCandidates.length > 0 ||
+      configuredAccounts.length > 0 ||
+      multiAccountTabsExist;
+    if (!shouldCheck) {
+      return { action: "continue" };
+    }
+
+    const thresholdSource =
+      args.minQuotaPercent !== undefined ? args.minQuotaPercent : geminiCfg.minQuotaPercent;
+    const rawThreshold = Number(thresholdSource);
+    const minQuotaPercent =
+      thresholdSource !== undefined &&
+      thresholdSource !== null &&
+      Number.isFinite(rawThreshold) &&
+      rawThreshold >= 0
+        ? rawThreshold
+        : 5;
+
+    let currentStatus = null;
+    try {
+      currentStatus = await probeTargetStatus(target, { includeQuota: true });
+    } catch (err) {
+      currentStatus = {
+        usable: false,
+        authReason: "account_error",
+        quotaPercent: null,
+        error: String(err?.message || err),
+      };
+    }
+    const currentHealth = evaluateAccountHealth(currentStatus, { minQuotaPercent });
+    const rawStatusIndex =
+      currentStatus &&
+      currentStatus.accountIndex !== undefined &&
+      currentStatus.accountIndex !== null &&
+      currentStatus.accountIndex !== ""
+        ? Number(currentStatus.accountIndex)
+        : Number.NaN;
+    const statusIndex = rawStatusIndex;
+    const currentIndex =
+      Number.isSafeInteger(statusIndex) && statusIndex >= 0
+        ? statusIndex
+        : extractGeminiAccountIndex(
+            (currentStatus && currentStatus.url) || target.url || ""
+          );
+    if (currentHealth.usable && currentHealth.quotaOk) {
+      return { action: "continue", currentHealth, currentIndex };
+    }
+
+    const baseCandidates = [
+      ...configuredAccounts,
+      ...Array.from(tabsByIndex.keys()).map((accountIndex) => ({
+        accountIndex,
+        targetId: "",
+        url: "",
+      })),
+    ];
+    const candidateMap = new Map();
+    for (const candidate of [...baseCandidates, ...explicitCandidates]) {
+      if (candidate.accountIndex === currentIndex) continue;
+      if (!candidateMap.has(candidate.accountIndex)) {
+        candidateMap.set(candidate.accountIndex, { ...candidate });
+      } else {
+        const previous = candidateMap.get(candidate.accountIndex);
+        if (!previous.targetId && candidate.targetId) previous.targetId = candidate.targetId;
+        if (!previous.url && candidate.url) previous.url = candidate.url;
+      }
+    }
+    const candidates = Array.from(candidateMap.values());
+    const canOpenProbeTab =
+      args.autoSwitchAccount !== false &&
+      (explicitCandidates.length > 0 || multiAccountTabsExist);
+    const findExistingTab = (candidate) => {
+      if (candidate.targetId && tabsById.has(candidate.targetId)) {
+        return tabsById.get(candidate.targetId);
+      }
+      if (candidate.url) {
+        const byUrl = tabs.find((tab) => tab.url === candidate.url);
+        if (byUrl) return byUrl;
+      }
+      return (tabsByIndex.get(candidate.accountIndex) || [])[0] || null;
+    };
+
+    const skippedAccounts = [];
+    const healthy = [];
+    for (let order = 0; order < candidates.length; order += 1) {
+      const candidate = candidates[order];
+      const accountIndex = candidate.accountIndex;
+      let tab = findExistingTab(candidate);
+      let tempTargetId = "";
+      let tempCandidate = false;
+      let status = null;
+      try {
+        if (!tab) {
+          if (!canOpenProbeTab) {
+            skippedAccounts.push({ accountIndex, reason: "not_open", quotaPercent: null });
+            continue;
+          }
+          tab = await createRawTarget(buildGeminiAppUrl(accountIndex));
+          tempTargetId = tab.targetId;
+          tempCandidate = true;
+        }
+        const maxProbeAttempts = tempCandidate ? 3 : 1;
+        for (let attempt = 0; attempt < maxProbeAttempts; attempt += 1) {
+          try {
+            status = await probeTargetStatus(tab, { includeQuota: true });
+          } catch {
+            status = null;
+          }
+          if (status) {
+            const provisionalHealth = evaluateAccountHealth(status, { minQuotaPercent });
+            if (
+              provisionalHealth.usable ||
+              provisionalHealth.reason !== "editor_unavailable"
+            ) {
+              break;
+            }
+          }
+          if (attempt + 1 < maxProbeAttempts) await wait(150);
+        }
+        if (!status) {
+          if (tempTargetId) await closeTemporaryTarget(tempTargetId);
+          skippedAccounts.push({
+            accountIndex,
+            reason: "account_error",
+            quotaPercent: null,
+          });
+          continue;
+        }
+        const health = evaluateAccountHealth(status, { minQuotaPercent });
+        if (!health.usable || !health.quotaOk) {
+          if (tempTargetId) await closeTemporaryTarget(tempTargetId);
+          skippedAccounts.push({
+            accountIndex,
+            reason:
+              health.reason || (health.usable ? "low_quota" : "account_error"),
+            quotaPercent: health.quotaPercent,
+          });
+          continue;
+        }
+        healthy.push({
+          accountIndex,
+          order,
+          health,
+          tab,
+          tempTargetId,
+          candidateUrl: buildGeminiAppUrl(accountIndex),
+        });
+      } catch (err) {
+        if (tempTargetId) await closeTemporaryTarget(tempTargetId);
+        skippedAccounts.push({
+          accountIndex,
+          reason: "account_error",
+          quotaPercent: null,
+        });
+      }
+    }
+
+    healthy.sort((a, b) => {
+      const aq = a.health.quotaPercent;
+      const bq = b.health.quotaPercent;
+      const av = aq === null ? -Infinity : aq;
+      const bv = bq === null ? -Infinity : bq;
+      if (av !== bv) return bv - av;
+      return a.order - b.order;
+    });
+    const toRecommendation = (item) => ({
+      accountIndex: item.accountIndex,
+      quotaPercent: item.health.quotaPercent,
+      usable: true,
+      reason: null,
+    });
+    const failedOpenIndexes = new Set();
+    let chosen = null;
+    let chosenTarget = null;
+    for (let i = 0; i < healthy.length; i += 1) {
+      const item = healthy[i];
+      try {
+        let opened;
+        if (item.tempTargetId) {
+          try {
+            const ready = await waitForEditorReady(
+              item.tempTargetId,
+              item.candidateUrl,
+              20000,
+              { settleMs: 1200 }
+            );
+            opened = {
+              targetId: item.tempTargetId,
+              url: ready.url || item.candidateUrl,
+              title: ready.title || "",
+            };
+          } catch (err) {
+            await closeTemporaryTarget(item.tempTargetId);
+            throw err;
+          }
+        } else {
+          opened = await openNewAccountTarget(item.candidateUrl);
+        }
+        chosen = item;
+        chosenTarget = opened;
+        break;
+      } catch (err) {
+        failedOpenIndexes.add(item.accountIndex);
+        skippedAccounts.push({
+          accountIndex: item.accountIndex,
+          reason: "editor_unavailable",
+          quotaPercent: item.health.quotaPercent,
+        });
+      }
+    }
+    const recommendedAccounts = healthy
+      .filter((item) => !failedOpenIndexes.has(item.accountIndex))
+      .map(toRecommendation);
+    if (chosen && chosenTarget) {
+      return {
+        action: "switched",
+        target: chosenTarget,
+        switchedAccount: {
+          from: currentIndex,
+          to: chosen.accountIndex,
+          reason:
+            currentHealth.reason ||
+            (currentHealth.usable ? "low_quota" : "account_error"),
+          fromQuota: currentHealth.quotaPercent,
+          toQuota: chosen.health.quotaPercent,
+        },
+        recommendedAccounts,
+        skippedAccounts,
+      };
+    }
+    return {
+      action: "unavailable",
+      currentAccount: {
+        accountIndex: currentIndex,
+        usable: currentHealth.usable,
+        authReason: currentHealth.usable ? null : currentHealth.reason,
+        quotaPercent: currentHealth.quotaPercent,
+        reason: currentHealth.reason,
+        ...(currentStatus && currentStatus.error
+          ? { error: currentStatus.error }
+          : {}),
+      },
+      recommendedAccounts,
+      skippedAccounts,
+    };
   }
 
   async function resolveTarget(args = {}, { forSend = false } = {}) {
@@ -850,7 +2111,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           throw err;
         }
       }
-      const targetId = target.targetId;
+      let targetId = target.targetId;
       const releaseProvisional = () => {
         if (!provisional || !provisional.acquired) return;
         try {
@@ -866,6 +2127,58 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       } catch {
         cfg = {};
       }
+      let switchedAccount = null;
+      let recommendedAccounts = null;
+      let skippedAccounts = null;
+      if (args.dryRun !== true && args.disableAccountSwitch !== true) {
+        const accountSwitch = await maybeSwitchGeminiAccount({ args, cfg, target });
+        if (accountSwitch.action === "unavailable") {
+          releaseProvisional();
+          return {
+            worker: "gemini-web",
+            ok: false,
+            reason: "no_available_account",
+            targetId,
+            ...(sessionId ? { sessionId } : {}),
+            currentAccount: accountSwitch.currentAccount,
+            recommendedAccounts: accountSwitch.recommendedAccounts,
+            skippedAccounts: accountSwitch.skippedAccounts,
+            error: `No usable Gemini account with sufficient quota is available (current account ${accountSwitch.currentAccount.accountIndex}: ${accountSwitch.currentAccount.reason || "unavailable"}).`,
+          };
+        }
+        if (accountSwitch.action === "switched") {
+          releaseProvisional();
+          if (openedNewTab && targetId) {
+            await closeTemporaryTarget(targetId);
+          }
+          target = accountSwitch.target;
+          targetId = target.targetId;
+          sessionId = extractGeminiChatId(target.url) || null;
+          openedNewTab = true;
+          try {
+            provisional = acquireProvisionalLeases(
+              args,
+              target,
+              sessionId,
+              args.jobKey || args.leaseJobKey
+            );
+          } catch (err) {
+            return {
+              worker: "gemini-web",
+              ok: false,
+              reason: err && err.reason ? err.reason : "no_free_gemini_tab",
+              targetId,
+              switchedAccount: accountSwitch.switchedAccount,
+              recommendedAccounts: accountSwitch.recommendedAccounts,
+              skippedAccounts: accountSwitch.skippedAccounts,
+              error: String((err && err.message) || err),
+            };
+          }
+          switchedAccount = accountSwitch.switchedAccount;
+          recommendedAccounts = accountSwitch.recommendedAccounts;
+          skippedAccounts = accountSwitch.skippedAccounts;
+        }
+      }
       const bridgeAuthEnabled = cfg?.workers?.geminiWeb?.autoAuthorizeBridge !== false;
       const shouldAuthorizeBridge =
         args.dryRun !== true &&
@@ -874,18 +2187,39 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         (openedNewTab === true || args.autoAuthorizeBridge === true);
       if (shouldAuthorizeBridge) {
         try {
-          const authFnSrc = read(authScriptPath);
           const rawAuthTimeout = Number(args.authorizeTimeoutMs);
           const authTimeoutMs =
             Number.isFinite(rawAuthTimeout) && rawAuthTimeout > 0
               ? Math.min(120000, Math.max(5000, rawAuthTimeout))
-              : 45000;
-          let authRes = await evaluate(
-            cdp,
-            targetId,
-            `(${authFnSrc})(${JSON.stringify({ dryRun: false })})`,
-            authTimeoutMs
-          );
+              : 60000;
+          let authRes = null;
+          try {
+            // Real-browser path: closed Shadow DOM needs raw CDP DOM pierce +
+            // trusted Input.dispatchMouseEvent click. If CDP is unavailable
+            // (mock transports / older builds), fall back to the legacy JS.
+            const viaCdp = await cdpAuthorize(cdp, targetId, {
+              bootWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.bootWaitMs, authTimeoutMs),
+              ticketWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.ticketWaitMs, authTimeoutMs),
+              bindWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.bindWaitMs, authTimeoutMs),
+              retryClickWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.retryClickWaitMs,
+              hoverWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.hoverWaitMs,
+              sendReadyWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.sendReadyWaitMs,
+              pollMs: 120,
+              sleep: wait,
+            });
+            if (viaCdp && typeof viaCdp === "object") authRes = viaCdp;
+          } catch {
+            authRes = null;
+          }
+          if (!authRes) {
+            const authFnSrc = read(authScriptPath);
+            authRes = await evaluate(
+              cdp,
+              targetId,
+              `(${authFnSrc})(${JSON.stringify({ dryRun: false })})`,
+              authTimeoutMs
+            );
+          }
           bridgeAuth = summarizeBridgeAuth(authRes);
           if (authRes && authRes.ok === false) {
             bridgeAuth = summarizeBridgeAuth(authRes, String(authRes.reason || "authorize_failed"));
@@ -974,6 +2308,9 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           ...(sessionId ? { sessionId } : {}),
           ...(data && typeof data === "object" ? data : { ok: false }),
           ...(bridgeAuth ? { bridgeAuth } : {}),
+          ...(switchedAccount
+            ? { switchedAccount, recommendedAccounts, skippedAccounts }
+            : {}),
         };
       }
       let finalSessionId =
@@ -1014,6 +2351,9 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         sessionId: sessionId || null,
         ...(provisional.acquired ? { leaseJobKey: provisional.jobKey } : {}),
         ...(bridgeAuth ? { bridgeAuth } : {}),
+        ...(switchedAccount
+          ? { switchedAccount, recommendedAccounts, skippedAccounts }
+          : {}),
       };
     },
     close() {

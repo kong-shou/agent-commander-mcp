@@ -16,8 +16,8 @@ import {
 } from "../server.mjs";
 import { saveConfig } from "../adapters/commander-config.mjs";
 
-test("server v1.6.6 instructions and tool schemas expose compact/doubao/workspace/lease controls", () => {
-  assert.equal(SERVER_INFO.version, "1.6.6");
+test("server v1.7.0 instructions and tool schemas expose compact/doubao/workspace/lease controls", () => {
+  assert.equal(SERVER_INFO.version, "1.7.1");
   assert.match(INSTRUCTIONS, /doubao_control/);
   assert.match(INSTRUCTIONS, /workspace/);
   assert.match(INSTRUCTIONS, /verbose/);
@@ -297,14 +297,19 @@ test("worker_status via handleToolCall is compact (no promptPreview) and doubao_
 async function withTempCommanderConfig(config, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-server-policy-"));
   const file = path.join(dir, "config.json");
+  const traceFile = path.join(dir, "trace.jsonl");
   const previous = process.env.AGENT_COMMANDER_CONFIG;
+  const previousTrace = process.env.AGENT_COMMANDER_TRACE;
   process.env.AGENT_COMMANDER_CONFIG = file;
+  process.env.AGENT_COMMANDER_TRACE = traceFile;
   saveConfig(config, { env: { AGENT_COMMANDER_CONFIG: file } });
   try {
     return await fn({ dir, file });
   } finally {
     if (previous === undefined) delete process.env.AGENT_COMMANDER_CONFIG;
     else process.env.AGENT_COMMANDER_CONFIG = previous;
+    if (previousTrace === undefined) delete process.env.AGENT_COMMANDER_TRACE;
+    else process.env.AGENT_COMMANDER_TRACE = previousTrace;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }

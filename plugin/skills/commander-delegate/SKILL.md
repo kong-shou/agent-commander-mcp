@@ -49,6 +49,7 @@ description: >-
    - 独立代码审校 → `api_agent(role="reviewer", cwd, files|git diff)`；完工核验 → `api_agent(role="judge", cwd, goal, workerOutput, testOutput)`；极速问答 → `api_agent(role="ask", prompt)`；API 状态/连通性 → `api_agent(role="status"|"test")`
    - 给 `deepseek` 派活时可按需带 `provider`+`model`、`workspacePath`（自动建工作区）、`sessionId`（续聊同一 DSH 会话）、`mode:"steer"`；它会在 DSH 桌面端建一个用户看得见的会话。DSH 的模型/工作区/斜杠命令/子代理开关用 `dsh_control`。
    - DeepSeek 新建会话默认 `permission:"danger-full-access"`（完全权限）；需要更保守可传 `permission:"read-only"` 或 `"workspace-write"`，`"default"` 保留 DSH 默认；续聊 `sessionId` 时只有显式传 `permission` 才切换。查询/切换用 `dsh_control` 的 `permission_get` / `permission_set`（旧版桥自动走 `/permission` 斜杠命令）。
+   - **DeepSeek 子代理火力全开**：向 `deepseek` 派发多文件改动、排查+修复+补测、重构或全量验证等任务时，**尽量在 prompt 中明确要求 DSH 多使用内部子代理并行协作、火力全开、不用在意 token 消耗**；必要时先用 `dsh_control` 的 `subagent_get` / `subagent_set` 确认并开启子代理能力。
    - 两个助手都可用统一 `workspace` 一步直达：直接写工作区名（忽略大小写）、ID 或本地目录路径（不存在会自动创建）。deepseek 的 `model` 可写 `"provider/model"` 简写。
    - 给 `doubao` 派活默认新开工作任务（`newChat=true`, `chatMode="task"`），不会污染用户当前聊天；需要普通对话用 `chatMode:"chat"`，续聊用 `sessionId`，进项目工作区用 `workspaceId`/`workspace`。豆包工作区/会话管理用 `doubao_control`（`workspaces`/`create_workspace`/`open_workspace`/`new_chat`/`conversations`/`open_conversation`/`inspect`）。查询类输出默认精简，需要完整细节传 `verbose:true`。
    - 给 `gemini-web` 派活时，prompt 尽量用单行或分号串联，避免裸换行（发送脚本已用多段落注入防回车截断，单行最稳）。
