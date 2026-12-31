@@ -2,11 +2,14 @@ import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { loadConfig } from "./commander-config.mjs";
 
 const DEFAULT_DSH_CWD = "D:\\dsh-work\\小鲸鱼2号";
 const BRIDGE_GRACE_MS = 8000;
 const BRIDGE_CACHE_MS = 2500;
+const BRIDGE_FAILURE_BACKOFF_BASE_MS = 250;
+const BRIDGE_FAILURE_BACKOFF_MAX_MS = 8000;
 
 function resolveCommand(cmd) {
   try {
@@ -223,6 +226,68 @@ export function formatModelRef(ref) {
   return id || provider || null;
 }
 
+/**
+ * Parse a model selection from either a string ("provider/model (effort)")
+ * or an object ({ provider|providerId, model|modelId, reasoningEffort }).
+ */
+export function parseModelSelection(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    let s = value.trim();
+    if (!s) return null;
+    let reasoningEffort = null;
+    const pm = s.match(/^(.*?)\s*\(([^()]*)\)\s*$/);
+    if (pm && pm[1].trim()) {
+      s = pm[1].trim();
+      reasoningEffort = pm[2].trim() || null;
+    }
+    const slash = s.indexOf("/");
+    if (slash > 0) {
+      const provider = s.slice(0, slash).trim();
+      const model = s.slice(slash + 1).trim();
+      if (provider && model) {
+        return { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) };
+      }
+    }
+    return { provider: null, model: s, ...(reasoningEffort ? { reasoningEffort } : {}) };
+  }
+  if (typeof value !== "object") return null;
+  if (
+    value.selected !== undefined &&
+    value.provider === undefined &&
+    value.providerId === undefined &&
+    value.model === undefined &&
+    value.modelId === undefined
+  ) {
+    return parseModelSelection(value.selected);
+  }
+  const rawProvider = value.provider ?? value.providerId ?? value.providerID ?? null;
+  const rawModel = value.model ?? value.modelId ?? value.modelID ?? value.id ?? null;
+  if (rawProvider === null && rawModel === null) return null;
+  const rawEffort = value.reasoningEffort ?? value.reasoning_effort ?? value.effort ?? null;
+  const provider = rawProvider !== null && rawProvider !== undefined ? String(rawProvider).trim() : null;
+  const model = rawModel !== null && rawModel !== undefined ? String(rawModel).trim() : null;
+  const effort = rawEffort !== null && rawEffort !== undefined ? String(rawEffort).trim() : "";
+  return {
+    provider: provider || null,
+    model: model || null,
+    ...(effort ? { reasoningEffort: effort } : {}),
+  };
+}
+
+function modelSelectionMatches(actual, want) {
+  if (!actual || !actual.provider || !actual.model) return false;
+  if (actual.provider !== want.provider || actual.model !== want.model) return false;
+  if (want.reasoningEffort && String(actual.reasoningEffort || "") !== String(want.reasoningEffort)) {
+    return false;
+  }
+  return true;
+}
+
+function formatWantModel(want) {
+  return `${want.provider}/${want.model}${want.reasoningEffort ? ` (${want.reasoningEffort})` : ""}`;
+}
+
 export function formatModelEntry(entry) {
   if (typeof entry === "string") return entry;
   if (!entry || typeof entry !== "object") return "";
@@ -391,18 +456,20 @@ async function bridgeJson(base, method, pathname, body, timeoutMs = 15000) {
   return r.data;
 }
 
-export function createDeepSeekAdapter() {
+export function createDeepSeekAdapter(deps = {}) {
   const jobs = new Map();
   let lastJobId = null;
   let seq = 1;
   const bridgeCache = { at: 0, url: null, info: null };
+  const spawnImpl = typeof deps.spawn === "function" ? deps.spawn : spawn;
 
   function findBinary() {
+    if (typeof deps.findBinary === "function") return deps.findBinary();
     if (process.env.DSH_BIN) return process.env.DSH_BIN;
     return resolveCommand("dsh");
   }
 
-  async function findBridge(force = false) {
+  async function findBridgeDefault(force = false) {
     const now = Date.now();
     if (!force && now - bridgeCache.at < BRIDGE_CACHE_MS) {
       return bridgeCache.url ? { url: bridgeCache.url, info: bridgeCache.info } : null;
@@ -437,14 +504,23 @@ export function createDeepSeekAdapter() {
     return null;
   }
 
+  async function findBridge(force = false) {
+    if (typeof deps.findBridge === "function") return await deps.findBridge(force);
+    return await findBridgeDefault(force);
+  }
+
   function snapshot(job) {
     const modelText = formatModelString(job.model);
+    const warnings = [...(job.warnings || [])];
+    if (job.bridgeReconnecting && job.bridgeLastError) {
+      warnings.push("bridge: " + job.bridgeLastError);
+    }
     return {
       worker: "deepseek",
       available: true,
       mode: job.mode,
       jobId: job.id,
-      ...(job.mode === "bridge" ? { sessionId: job.id } : {}),
+      ...(job.mode === "bridge" ? { sessionId: job.sessionId || job.id } : {}),
       state: job.state,
       cwd: job.cwd,
       ...(job.title ? { title: job.title } : {}),
@@ -456,7 +532,10 @@ export function createDeepSeekAdapter() {
       exitCode: job.exitCode,
       stdoutTail: job.stdout.slice(-4000),
       stderrTail: job.stderr.slice(-2000),
-      ...(job.warnings && job.warnings.length ? { warnings: job.warnings } : {}),
+      ...(warnings.length ? { warnings } : {}),
+      ...(job.bridgeReconnecting
+        ? { bridgeReconnecting: true, bridgeFailures: job.bridgeFailures || 0 }
+        : {}),
     };
   }
 
@@ -470,24 +549,57 @@ export function createDeepSeekAdapter() {
 
   function applyBridgeState(job, st) {
     const now = Date.now();
+    const startedAt = Number(job.startedAt) || 0;
     if (st && st.running) {
       job.sawRunning = true;
       job.bridgeFailures = 0;
-      if (job.state !== "error") job.state = "running";
+      job.bridgeReconnecting = false;
+      if (job.state !== "error" && job.state !== "cancelled") job.state = "running";
     } else if (job.state === "running") {
-      if (st && st.error) {
-        finish(job, "error", 1, st.lastReply?.text || "", st.error);
+      const reasonRaw = String(st?.turnEndReason || "").trim().toLowerCase();
+      const isCancelled = ["cancelled", "canceled", "aborted", "interrupted"].includes(reasonRaw);
+      const isError = ["error", "failed", "blocked"].includes(reasonRaw);
+      const lastReply =
+        st?.lastReply && typeof st.lastReply === "object" ? st.lastReply : null;
+      const replyAt = Number(lastReply?.at);
+      const freshReply =
+        Boolean(lastReply && lastReply.text) && Number.isFinite(replyAt) && replyAt >= startedAt;
+      const turnEndedFresh =
+        Boolean(reasonRaw) ||
+        (st?.lastTurnEndAt !== undefined &&
+          st?.lastTurnEndAt !== null &&
+          Number(st.lastTurnEndAt) >= startedAt);
+      if (isCancelled) {
+        finish(
+          job,
+          "cancelled",
+          1,
+          freshReply ? lastReply.text : "",
+          `DSH turn ${st?.turnEndReason || "cancelled"}`
+        );
+      } else if (isError) {
+        finish(
+          job,
+          "error",
+          1,
+          freshReply ? lastReply.text : "",
+          String(st?.error || `DSH turn ${st?.turnEndReason || "error"}`)
+        );
+      } else if (st && st.error) {
+        finish(job, "error", 1, freshReply ? lastReply.text : "", st.error);
       } else if (job.commandResult !== null && !job.sawRunning) {
         finish(job, "idle", 0, job.commandResult || "(命令已执行)", "");
-      } else if (job.sawRunning) {
-        finish(job, "idle", 0, st?.lastReply?.text || "", "");
-      } else if (st?.lastReply && st.lastReply.text && Number(st.lastReply.at) >= job.startedAt - 1500) {
-        finish(job, "idle", 0, st.lastReply.text, "");
+      } else if (freshReply) {
+        finish(job, "idle", 0, lastReply.text, "");
+      } else if (job.sawRunning && turnEndedFresh) {
+        finish(job, "error", 1, "", "DSH 会话本轮没有返回有效回复（empty_reply）");
       } else if (now - job.startedAt >= BRIDGE_GRACE_MS) {
-        finish(job, "error", 1, "", "DSH 会话收到任务后一直空闲（可能被权限确认或命令阻塞）");
+        finish(job, "error", 1, "", "DSH 会话收到任务后一直空闲（可能被权限确认或命令阻塞或回复为空）");
       }
     }
-    if (st?.lastReply?.text) job.liveReply = st.lastReply.text;
+    if (st?.lastReply && typeof st.lastReply === "object" && st.lastReply.text) {
+      job.liveReply = st.lastReply.text;
+    }
     if (st?.model) job.model = st.model;
     const out = snapshot(job);
     if (Array.isArray(st?.pendingInput) && st.pendingInput.length) out.pendingInput = st.pendingInput;
@@ -497,25 +609,98 @@ export function createDeepSeekAdapter() {
 
   async function bridgeStatus(job) {
     if (job.state !== "running") return snapshot(job);
+    const now = Date.now();
+    if (job.bridgeRetryAt && now < job.bridgeRetryAt) {
+      return snapshot(job);
+    }
+    const sessionId = job.sessionId || (job.mode === "bridge" ? job.id : "");
     try {
-      const base = await findBridge(false);
+      const base = await findBridge(Boolean(job.bridgeFailures || job.bridgeReconnecting));
       if (!base) throw new Error("DSH bridge unreachable");
-      const st = await bridgeJson(base, "GET", `/state?sessionId=${encodeURIComponent(job.id)}`, null, 8000);
+      const st = await bridgeJson(
+        base,
+        "GET",
+        `/state?sessionId=${encodeURIComponent(sessionId)}`,
+        null,
+        8000
+      );
+      job.bridgeFailures = 0;
+      job.bridgeRetryAt = 0;
+      job.bridgeReconnecting = false;
+      job.bridgeLastError = null;
       return applyBridgeState(job, st);
     } catch (err) {
       job.bridgeFailures = (job.bridgeFailures || 0) + 1;
-      if (job.bridgeFailures >= 3) {
-        finish(job, "error", 1, "", "DSH bridge 连接失败：" + String(err?.message || err));
-      }
+      const delay = Math.min(
+        BRIDGE_FAILURE_BACKOFF_MAX_MS,
+        BRIDGE_FAILURE_BACKOFF_BASE_MS * Math.pow(2, Math.min(job.bridgeFailures - 1, 8))
+      );
+      job.bridgeRetryAt = Date.now() + delay;
+      job.bridgeReconnecting = true;
+      job.bridgeLastError = String(err?.message || err);
+      bridgeCache.at = 0;
+      bridgeCache.url = null;
+      bridgeCache.info = null;
       return snapshot(job);
     }
+  }
+
+  function directBridgeStatus(sessionId, st) {
+    const running = Boolean(st?.running);
+    const reasonRaw = String(st?.turnEndReason || "").trim().toLowerCase();
+    const cancelled = ["cancelled", "canceled", "aborted", "interrupted"].includes(reasonRaw);
+    const failed = ["error", "failed", "blocked"].includes(reasonRaw) || Boolean(st?.error);
+    const state = running ? "running" : cancelled ? "cancelled" : failed ? "error" : "idle";
+    const lastReplyText =
+      typeof st?.lastReply === "string" ? st.lastReply : st?.lastReply?.text || "";
+    return {
+      worker: "deepseek",
+      ok: true,
+      available: true,
+      mode: "bridge",
+      jobId: sessionId,
+      sessionId,
+      state,
+      exitCode: running ? null : state === "idle" ? 0 : 1,
+      stdoutTail: lastReplyText,
+      stderrTail: failed && st?.error ? String(st.error) : "",
+      model: formatModelString(st?.model),
+      lastReply: st?.lastReply || null,
+      turnEndReason: st?.turnEndReason || null,
+      requestId: st?.requestId || null,
+      turnRequestId: st?.turnRequestId || null,
+      ...(st?.turnId ? { turnId: st.turnId } : {}),
+      lastTurnStartAt: st?.lastTurnStartAt ?? null,
+      lastTurnEndAt: st?.lastTurnEndAt ?? null,
+      ...(Array.isArray(st?.pendingInput) && st.pendingInput.length
+        ? { pendingInput: st.pendingInput }
+        : {}),
+      ...(st?.error ? { error: st.error } : {}),
+    };
+  }
+
+  function unknownBridgeStatus(sessionId, error, extra = {}) {
+    return {
+      worker: "deepseek",
+      ok: false,
+      available: false,
+      mode: "bridge",
+      jobId: sessionId,
+      sessionId,
+      state: "unknown",
+      exitCode: null,
+      stdoutTail: "",
+      stderrTail: String(error || ""),
+      error: String(error || "DSH bridge /state query failed"),
+      ...extra,
+    };
   }
 
   function isBridgeNotFound(result) {
     if (!result) return false;
     if (result.status === 404) return true;
     const message = String(result.data?.error || result.data?.message || "");
-    return /not\s*found/i.test(message);
+    return /not[\s_-]*found/i.test(message);
   }
 
   async function permissionGet(base, sessionId) {
@@ -615,38 +800,51 @@ export function createDeepSeekAdapter() {
       };
     },
     async status(args = {}) {
-      const targetId = args.jobId || args.sessionId || lastJobId;
-      const job = targetId ? jobs.get(targetId) : null;
+      let job = null;
+      if (args.jobId) {
+        job = jobs.get(String(args.jobId)) || null;
+      }
+      if (!job && args.sessionId) {
+        const sid = String(args.sessionId);
+        for (const candidate of jobs.values()) {
+          const owner =
+            candidate.sessionId || (candidate.mode === "bridge" ? candidate.id : null);
+          if (owner === sid) job = candidate;
+        }
+      }
+      if (!job && !args.jobId && !args.sessionId && lastJobId) {
+        job = jobs.get(lastJobId) || null;
+      }
       if (job) {
         if (job.mode === "bridge") return await bridgeStatus(job);
         return snapshot(job);
       }
       if (args.sessionId) {
         // Direct status query for an arbitrary DSH session (e.g. a session created via dsh_control).
+        const sessionId = String(args.sessionId);
+        let base = null;
         try {
-          const base = await findBridge(false);
-          if (base) {
-            const st = await bridgeJson(base, "GET", `/state?sessionId=${encodeURIComponent(args.sessionId)}`, null, 8000);
-            const running = Boolean(st.running);
-            const lastReplyText =
-              typeof st.lastReply === "string" ? st.lastReply : st.lastReply?.text || "";
-            return {
-              worker: "deepseek",
-              available: true,
-              mode: "bridge",
-              jobId: args.sessionId,
-              sessionId: args.sessionId,
-              state: running ? "running" : "idle",
-              exitCode: running ? null : st.error ? 1 : 0,
-              stdoutTail: lastReplyText,
-              stderrTail: st.error ? String(st.error) : "",
-              model: formatModelString(st.model),
-              lastReply: st.lastReply || null,
-              ...(Array.isArray(st.pendingInput) && st.pendingInput.length ? { pendingInput: st.pendingInput } : {}),
-              ...(st.error ? { error: st.error } : {}),
-            };
-          }
-        } catch {}
+          base = await findBridge(false);
+        } catch (err) {
+          return unknownBridgeStatus(sessionId, String(err?.message || err));
+        }
+        if (!base) {
+          return unknownBridgeStatus(sessionId, "DSH bridge unreachable");
+        }
+        try {
+          const st = await bridgeJson(
+            base,
+            "GET",
+            `/state?sessionId=${encodeURIComponent(sessionId)}`,
+            null,
+            8000
+          );
+          return directBridgeStatus(sessionId, st);
+        } catch (err) {
+          return unknownBridgeStatus(sessionId, String(err?.message || err), {
+            available: true,
+          });
+        }
       }
       // MCP restart can leave bridgeCache empty until the first probe; probe
       // once before reporting mode so a reachable bridge is not misreported
@@ -670,6 +868,21 @@ export function createDeepSeekAdapter() {
       const bridge = await findBridge(true);
       if (bridge) {
         return await sendViaBridge(bridge, prompt, args);
+      }
+      const sessionId =
+        args.sessionId !== undefined && args.sessionId !== null
+          ? String(args.sessionId).trim()
+          : "";
+      if (sessionId || args.mode === "steer") {
+        return {
+          worker: "deepseek",
+          ok: false,
+          mode: "bridge",
+          reason: "bridge_unavailable",
+          error:
+            "DSH 桌面桥不可用：带 sessionId 的续聊或 steer 任务不能回退 headless（未发送任何 prompt）",
+          ...(sessionId ? { sessionId } : {}),
+        };
       }
       return await sendViaCli(prompt, args);
     },
@@ -832,21 +1045,52 @@ export function createDeepSeekAdapter() {
     const key = workspaceSpec || explicitPath;
     const keyLower = key.toLowerCase();
     const keyNorm = normalizeWorkspaceCompare(key);
-    let match = null;
+    const describeCandidates = (items) =>
+      items
+        .map((w) => `${String(w.id ?? "")}: ${String(w.title ?? "")} @ ${String(w.path ?? "")}`)
+        .join("；");
+    const makeAmbiguous = (what, items) => {
+      const err = new Error(
+        `ambiguous_workspace: ${what}匹配到 ${items.length} 个工作区，无法确定（${describeCandidates(items)}），请改用 workspaceId 或完整路径`
+      );
+      err.code = "ambiguous_workspace";
+      err.candidates = items.map((w) => ({
+        id: String(w.id ?? ""),
+        title: String(w.title ?? ""),
+        path: String(w.path ?? ""),
+      }));
+      return err;
+    };
+    let matches = [];
     if (workspaceSpec) {
-      match = list.find((w) => String(w.id) === workspaceSpec);
-      if (!match) {
-        match = list.find((w) => String(w.title || "").trim().toLowerCase() === keyLower);
+      const byId = list.filter((w) => String(w.id) === workspaceSpec);
+      if (byId.length) {
+        matches = byId;
+      } else {
+        const byTitle = list.filter(
+          (w) => String(w.title || "").trim().toLowerCase() === keyLower
+        );
+        if (byTitle.length) {
+          matches = byTitle;
+        } else {
+          matches = list.filter((w) => normalizeWorkspaceCompare(w.path) === keyNorm);
+        }
       }
-      if (!match) match = list.find((w) => normalizeWorkspaceCompare(w.path) === keyNorm);
+      if (matches.length > 1) {
+        throw makeAmbiguous(`workspace "${workspaceSpec}" `, matches);
+      }
     } else {
-      match = list.find((w) => normalizeWorkspaceCompare(w.path) === keyNorm);
-      if (!match && explicitTitle) {
-        match = list.find(
+      matches = list.filter((w) => normalizeWorkspaceCompare(w.path) === keyNorm);
+      if (!matches.length && explicitTitle) {
+        matches = list.filter(
           (w) => String(w.title || "").trim().toLowerCase() === explicitTitle.toLowerCase()
         );
       }
+      if (matches.length > 1) {
+        throw makeAmbiguous(`workspacePath "${explicitPath}" `, matches);
+      }
     }
+    const match = matches[0] || null;
     if (match) {
       return {
         workspaceId: String(match.id),
@@ -894,6 +1138,8 @@ export function createDeepSeekAdapter() {
         : null;
     let workspaceCreated = false;
     let model = null;
+    let createdModelError = null;
+    let createdPermission = null;
     const explicitPermission =
       args.permission !== undefined && args.permission !== null && String(args.permission).trim() !== ""
         ? args.permission
@@ -938,10 +1184,49 @@ export function createDeepSeekAdapter() {
         if (desiredPermission && desiredPermission !== "default") {
           want.permission = desiredPermission;
         }
-        const created = await bridgeJson(base, "POST", "/session/create", want, 30000);
+        const createdRes = await bridgeCall(base, "POST", "/session/create", want, 30000);
+        const created = createdRes.data;
+        if (!created || typeof created !== "object") {
+          throw new Error(
+            `DSH bridge POST /session/create -> HTTP ${createdRes.status} (invalid response)`
+          );
+        }
+        const createdWarnings = Array.isArray(created.warnings)
+          ? created.warnings.map(String)
+          : [];
+        const createdWarnedModel =
+          Boolean(created.modelError) || createdWarnings.some((w) => /^model:/i.test(w));
+        if (!created.sessionId) {
+          if (createdWarnedModel) {
+            return {
+              worker: "deepseek",
+              ok: false,
+              mode: "bridge",
+              reason: "bridge_model_failed",
+              error: String(
+                created.modelError ||
+                  created.error ||
+                  createdWarnings.find((w) => /^model:/i.test(w)) ||
+                  "model selection failed"
+              ),
+              ...(createdWarnings.length ? { warnings: createdWarnings } : {}),
+            };
+          }
+          throw new Error(
+            created.error ||
+              created.message ||
+              `DSH bridge POST /session/create -> HTTP ${createdRes.status}`
+          );
+        }
+        if (created.ok === false && !createdWarnedModel) {
+          throw new Error(
+            created.error ||
+              created.message ||
+              `DSH bridge POST /session/create -> HTTP ${createdRes.status}`
+          );
+        }
         jobCwd = created.cwd || jobCwd;
         sessionId = String(created.sessionId || "");
-        if (!sessionId) throw new Error("session create returned no sessionId");
         model = created.model || null;
         title = created.title || title;
         if (
@@ -949,42 +1234,128 @@ export function createDeepSeekAdapter() {
           created.permission !== null &&
           String(created.permission).trim() !== ""
         ) {
-          const applied = normalizePermission(created.permission);
-          if (applied && applied !== "default") permission = applied;
+          createdPermission = normalizePermission(created.permission);
         }
-        for (const w of created.warnings || []) warnings.push(String(w));
+        createdModelError = created.modelError ? String(created.modelError) : null;
+        for (const w of createdWarnings) warnings.push(w);
       } catch (err) {
+        if (
+          err?.code === "ambiguous_workspace" ||
+          /ambiguous_workspace/.test(String(err?.message || ""))
+        ) {
+          return {
+            worker: "deepseek",
+            ok: false,
+            mode: "bridge",
+            reason: "ambiguous_workspace",
+            error: String(err?.message || err),
+            ...(Array.isArray(err?.candidates) ? { candidates: err.candidates } : {}),
+          };
+        }
         return { worker: "deepseek", ok: false, mode: "bridge", reason: "bridge_create_failed", error: String(err?.message || err) };
       }
     }
 
-    if (desiredPermission && desiredPermission !== "default" && !permission) {
-      try {
-        const applied = await permissionSet(base, sessionId, desiredPermission);
-        permission = applied.current || desiredPermission;
-      } catch (e) {
-        warnings.push("permission: " + String(e?.message || e));
+    const enforcePermission = Boolean(desiredPermission && desiredPermission !== "default");
+    if (enforcePermission) {
+      let current = "";
+      if (isNewSession && createdPermission) current = createdPermission;
+      if (!current || current !== desiredPermission) {
+        try {
+          const applied = await permissionSet(base, sessionId, desiredPermission);
+          current = normalizePermission(applied?.current) || "";
+        } catch (e) {
+          return {
+            worker: "deepseek",
+            ok: false,
+            mode: "bridge",
+            reason: "bridge_permission_failed",
+            error: String(e?.message || e),
+            sessionId,
+          };
+        }
+        if (current !== desiredPermission) {
+          return {
+            worker: "deepseek",
+            ok: false,
+            mode: "bridge",
+            reason: "bridge_permission_failed",
+            error: `权限应用失败：请求 ${desiredPermission}，实际 ${current || "(未知)"}`,
+            sessionId,
+            requestedPermission: desiredPermission,
+            permission: current || null,
+          };
+        }
+      }
+      permission = current || desiredPermission;
+    }
+
+    const wantModel =
+      provider && modelId
+        ? {
+            provider,
+            model: modelId,
+            ...(args.reasoningEffort ? { reasoningEffort: String(args.reasoningEffort) } : {}),
+          }
+        : null;
+    if (wantModel) {
+      const modelWarned = warnings.some((w) => /^model:/i.test(w));
+      let needsFix = true;
+      if (isNewSession && !createdModelError && !modelWarned) {
+        const createdActual = parseModelSelection(model);
+        if (modelSelectionMatches(createdActual, wantModel)) needsFix = false;
+      }
+      if (needsFix) {
+        let m;
+        try {
+          m = await bridgeJson(base, "POST", "/model", { sessionId, ...wantModel }, 20000);
+        } catch (e) {
+          return {
+            worker: "deepseek",
+            ok: false,
+            mode: "bridge",
+            reason: "bridge_model_failed",
+            error: `模型选择失败：${String(e?.message || e)}`,
+            sessionId,
+            requested: wantModel,
+            ...(e?.bridgeData && e.bridgeData.selected !== undefined
+              ? { selected: e.bridgeData.selected }
+              : {}),
+          };
+        }
+        const rawSelected = m && m.selected !== undefined ? m.selected : null;
+        const actual = parseModelSelection(rawSelected);
+        if (!actual || !modelSelectionMatches(actual, wantModel)) {
+          return {
+            worker: "deepseek",
+            ok: false,
+            mode: "bridge",
+            reason: "bridge_model_failed",
+            error: `模型选择未生效：请求 ${formatWantModel(wantModel)}，实际 ${
+              formatModelString(rawSelected) || "(缺失)"
+            }`,
+            sessionId,
+            requested: wantModel,
+            selected: rawSelected ?? null,
+          };
+        }
+        model = rawSelected ?? actual;
       }
     }
 
     try {
-      if (provider && modelId && (args.sessionId || !model)) {
-        try {
-          const m = await bridgeJson(base, "POST", "/model", {
-            sessionId,
-            provider,
-            model: modelId,
-            ...(args.reasoningEffort ? { reasoningEffort: String(args.reasoningEffort) } : {}),
-          });
-          model = m.selected || model;
-        } catch (e) {
-          warnings.push("model: " + String(e?.message || e));
-        }
-      }
       const mode = args.mode === "steer" ? "steer" : "queue";
+      const dispatchStartedAt = Date.now();
       const sent = await bridgeJson(base, "POST", "/send", { sessionId, text: prompt, mode }, 130000);
+      let jobId = sessionId;
+      if (jobs.has(jobId)) {
+        do {
+          jobId = `${sessionId}#${seq++}`;
+        } while (jobs.has(jobId));
+      }
       const job = {
-        id: sessionId,
+        id: jobId,
+        sessionId,
         mode: "bridge",
         state: sent.command ? "idle" : "running",
         cwd: jobCwd,
@@ -993,7 +1364,7 @@ export function createDeepSeekAdapter() {
         model,
         permission,
         prompt,
-        startedAt: Date.now(),
+        startedAt: dispatchStartedAt,
         finishedAt: sent.command ? Date.now() : null,
         exitCode: sent.command ? (sent.ok === false ? 1 : 0) : null,
         stdout: sent.command ? String(sent.result?.text || sent.message || "(命令已执行)") : "",
@@ -1002,15 +1373,17 @@ export function createDeepSeekAdapter() {
         bridgeFailures: 0,
         commandResult: sent.command ? String(sent.result?.text || "(命令已执行)") : null,
         warnings,
+        requestId: sent.requestId || null,
+        turnId: sent.turnId || null,
       };
-      jobs.set(sessionId, job);
-      lastJobId = sessionId;
+      jobs.set(jobId, job);
+      lastJobId = jobId;
       return {
         worker: "deepseek",
         ok: true,
         sent: true,
         mode: "bridge",
-        jobId: sessionId,
+        jobId,
         sessionId,
         state: job.state,
         cwd: jobCwd,
@@ -1021,6 +1394,8 @@ export function createDeepSeekAdapter() {
         model: formatModelString(model),
         ...(permission ? { permission } : {}),
         ...(sent.command ? { command: true, result: sent.result || null } : {}),
+        ...(sent.requestId ? { requestId: sent.requestId } : {}),
+        ...(sent.turnId ? { turnId: sent.turnId } : {}),
         ...(warnings.length ? { warnings } : {}),
       };
     } catch (err) {
@@ -1081,25 +1456,29 @@ export function createDeepSeekAdapter() {
     const isPs1 = process.platform === "win32" && /\.ps1$/i.test(bin);
     const isCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     const child = isPs1
-      ? spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin, "headless", prompt], {
+      ? spawnImpl("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin, "headless", prompt], {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
         })
       : isCmd
-      ? spawn("cmd.exe", ["/c", bin, "headless", prompt], {
+      ? spawnImpl("cmd.exe", ["/c", bin, "headless", prompt], {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
         })
-      : spawn(bin, ["headless", prompt], {
+      : spawnImpl(bin, ["headless", prompt], {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
         });
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stdout.on("data", (buf) => {
-      job.stdout = appendTail(job.stdout, buf.toString("utf8"));
+      const text = typeof buf === "string" ? buf : stdoutDecoder.write(buf);
+      if (text) job.stdout = appendTail(job.stdout, text);
     });
     child.stderr.on("data", (buf) => {
-      job.stderr = appendTail(job.stderr, buf.toString("utf8"));
+      const text = typeof buf === "string" ? buf : stderrDecoder.write(buf);
+      if (text) job.stderr = appendTail(job.stderr, text);
     });
     child.on("error", (err) => {
       job.state = "error";
@@ -1107,6 +1486,10 @@ export function createDeepSeekAdapter() {
       job.stderr = appendTail(job.stderr, String(err));
     });
     child.on("close", (code) => {
+      const stdoutRest = stdoutDecoder.end();
+      if (stdoutRest) job.stdout = appendTail(job.stdout, stdoutRest);
+      const stderrRest = stderrDecoder.end();
+      if (stderrRest) job.stderr = appendTail(job.stderr, stderrRest);
       job.exitCode = code;
       job.state = code === 0 ? "idle" : "error";
       job.finishedAt = Date.now();

@@ -16,6 +16,9 @@ import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../adapters/commander-co
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
+const controlScriptSrc = fs.readFileSync(path.join(scriptsDir, "doubao_control.js"), "utf8");
+const statusScriptSrc = fs.readFileSync(path.join(scriptsDir, "check_doubao_status.js"), "utf8");
+const sendScriptSrc = fs.readFileSync(path.join(scriptsDir, "send_doubao_prompt.js"), "utf8");
 
 const makeProject = (id, title, dir, convIds = []) => ({
   projectId: String(id),
@@ -151,19 +154,49 @@ function createHarness(overrides = {}) {
     );
     return await fn(
       async (action, args = {}) => {
-        calls.push({ kind: "control", action, args, targetId });
         if (action === "__ready") {
+          calls.push({ kind: "ready", action, args, targetId });
+          const customReady =
+            overrides.readyResponse || overrides.ready || overrides.control?.__ready;
+          if (customReady) {
+            return await resolveOverride(customReady, args, calls);
+          }
+          const hasSession =
+            args &&
+            args.expectSessionId !== undefined &&
+            args.expectSessionId !== null &&
+            String(args.expectSessionId).trim() !== "";
+          const hasWs =
+            args &&
+            args.expectWorkspaceId !== undefined &&
+            args.expectWorkspaceId !== null &&
+            String(args.expectWorkspaceId).trim() !== "";
+          let sid = hasSession ? String(args.expectSessionId) : "999";
+          if (
+            !hasSession &&
+            args &&
+            args.rejectSessionId !== undefined &&
+            args.rejectSessionId !== null &&
+            String(args.rejectSessionId) === sid
+          ) {
+            sid = "1001";
+          }
+          const wsid = hasWs ? String(args.expectWorkspaceId) : hasSession ? null : "777";
+          const url = wsid
+            ? `chrome://doubao-chat/chat/workspace/${wsid}`
+            : `chrome://doubao-chat/chat/${sid}`;
           return {
             ok: true,
             ready: true,
             editorReady: true,
-            url: "chrome://doubao-chat/chat/999",
-            sessionId: "999",
-            workspaceId: "777",
-            inWorkspace: true,
+            url,
+            sessionId: sid,
+            workspaceId: wsid,
+            inWorkspace: Boolean(wsid),
             plainChat: false,
           };
         }
+        calls.push({ kind: "control", action, args, targetId });
         const custom = overrides.control?.[action];
         if (custom) {
           return await resolveOverride(custom, args, calls);
@@ -183,7 +216,14 @@ function createHarness(overrides = {}) {
     );
   };
 
-  const adapter = createDoubaoAdapter(scriptsDir, { cdp, evalInTarget, readScript });
+  const adapter = createDoubaoAdapter(scriptsDir, {
+    cdp,
+    evalInTarget,
+    readScript,
+    ...(overrides.adapterDeps && typeof overrides.adapterDeps === "object"
+      ? overrides.adapterDeps
+      : {}),
+  });
   return { adapter, calls };
 }
 
@@ -864,4 +904,852 @@ test("resolveDoubaoWsUrl keeps original error when autoRestartWithCdp=false or D
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// Audit regression tests: P0-4 / P1-6 / P1-7 / P1-8 / P1-9 / P2-4
+// ---------------------------------------------------------------------------
+
+function makeInstantAdapterDeps() {
+  const clock = { now: 0 };
+  return {
+    clock,
+    deps: {
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += Math.max(1, Number(ms) || 1);
+      },
+      withOperationLock: async (_name, fn) => await fn(),
+    },
+  };
+}
+
+function makePromptSendEnv({ initialHref = "chrome://doubao-chat/chat/111", messages = ["old answer"] } = {}) {
+  const state = {
+    messages: [...messages],
+    bodyText: "",
+    clicked: false,
+    events: [],
+    buttons: null,
+    onClick: null,
+  };
+  const location = { href: initialHref };
+  const editor = {
+    tagName: "DIV",
+    innerText: "",
+    textContent: "",
+    focus() {},
+    dispatchEvent(ev) {
+      state.events.push(
+        `${ev && ev.type ? ev.type : ""}${ev && ev.key ? ":" + ev.key : ""}`
+      );
+      return true;
+    },
+  };
+  const sendButton = {
+    disabled: false,
+    innerText: "",
+    getAttribute(name) {
+      if (name === "aria-label") return "发送";
+      if (name === "data-testid") return "send";
+      return "";
+    },
+    click() {
+      state.clicked = true;
+      if (typeof state.onClick === "function") state.onClick(state, location);
+    },
+  };
+  const document = {
+    title: "豆包",
+    body: {
+      get innerText() {
+        return state.bodyText;
+      },
+    },
+    querySelector(sel) {
+      if (/ProseMirror|chat_input_input/.test(sel)) return editor;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "button") return state.buttons ? state.buttons(state) : [sendButton];
+      if (sel.includes("receive_message")) {
+        return state.messages.map((t) =>
+          typeof t === "string" ? { innerText: t } : t
+        );
+      }
+      return [];
+    },
+    execCommand(cmd, _ui, value) {
+      if (cmd === "selectAll") return true;
+      if (cmd === "delete") {
+        editor.innerText = "";
+        editor.textContent = "";
+        return true;
+      }
+      if (cmd === "insertText") {
+        editor.innerText = String(value);
+        editor.textContent = String(value);
+        return true;
+      }
+      return true;
+    },
+  };
+  return { document, location, state, editor, sendButton };
+}
+
+async function runPromptSend(prompt, options, env) {
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      Object.assign(this, init);
+    }
+  }
+  class FakeInputEvent extends FakeEvent {}
+  class FakeKeyboardEvent extends FakeEvent {}
+  const fn = new Function(
+    "document",
+    "location",
+    "Event",
+    "InputEvent",
+    "KeyboardEvent",
+    `return (${sendScriptSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(options)});`
+  );
+  return await fn(env.document, env.location, FakeEvent, FakeInputEvent, FakeKeyboardEvent);
+}
+
+function runStatusScript(document, location) {
+  const fn = new Function("document", "location", `return (${statusScriptSrc})();`);
+  return fn(document, location);
+}
+
+function makeControlTimer() {
+  const clock = { now: 0 };
+  class FakeDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(clock.now);
+      else super(...args);
+    }
+    static now() {
+      return clock.now;
+    }
+  }
+  const fakeSetTimeout = (fn, ms = 0) => {
+    const id = setTimeout(() => {
+      clock.now += Math.max(0, Number(ms) || 0);
+      fn();
+    }, 1);
+    return id;
+  };
+  return {
+    clock,
+    async run(action, args, env) {
+      const fn = new Function(
+        "document",
+        "location",
+        "setTimeout",
+        "URL",
+        "HTMLInputElement",
+        "HTMLTextAreaElement",
+        "Event",
+        "Date",
+        `return (${controlScriptSrc})(${JSON.stringify(action)}, ${JSON.stringify(args)});`
+      );
+      return await fn(
+        env.document,
+        env.location,
+        fakeSetTimeout,
+        URL,
+        class {},
+        class {},
+        class {},
+        FakeDate
+      );
+    },
+  };
+}
+
+test("P0-4 open_conversation ready:false fails control and never invokes send", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const h = createHarness({
+    adapterDeps: deps,
+    control: {
+      open_conversation: () => ({
+        ok: true,
+        method: "navigate",
+        sessionId: "123",
+        url: "chrome://doubao-chat/chat/100",
+        navigating: true,
+        switched: true,
+      }),
+    },
+    readyResponse: () => ({
+      ok: true,
+      ready: false,
+      editorReady: true,
+      url: "chrome://doubao-chat/chat/100",
+      sessionId: "100",
+      workspaceId: null,
+      plainChat: false,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "follow-up", sessionId: "123" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "control_not_ready");
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+  assert.ok(h.calls.some((c) => c.kind === "ready"));
+});
+
+test("P0-4 waitForReady ready:false fails even if editorReady is true", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const h = createHarness({
+    adapterDeps: deps,
+    control: {
+      open_conversation: () => ({
+        ok: true,
+        method: "click",
+        sessionId: "123",
+        url: "chrome://doubao-chat/chat/123",
+        ready: false,
+        editorReady: false,
+        switched: true,
+      }),
+    },
+    readyResponse: () => ({
+      ok: true,
+      ready: false,
+      editorReady: true,
+      url: "chrome://doubao-chat/chat/123",
+      sessionId: "123",
+      workspaceId: null,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "follow-up", sessionId: "123" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "control_not_ready");
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-4 direct control result with mismatched URL sessionId blocks send", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const h = createHarness({
+    adapterDeps: deps,
+    control: {
+      open_conversation: (args) => ({
+        ok: true,
+        method: "click",
+        sessionId: args.sessionId,
+        url: "chrome://doubao-chat/chat/999",
+        editorReady: true,
+        switched: true,
+      }),
+    },
+  });
+  const res = await h.adapter.send({ prompt: "follow-up", sessionId: "123" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "control_not_ready");
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-4 send preflight rejects a target whose sessionId no longer matches", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const h = createHarness({
+    adapterDeps: deps,
+    readyResponse: (args) => ({
+      ok: true,
+      ready: true,
+      editorReady: true,
+      url: "chrome://doubao-chat/chat/456",
+      sessionId: "456",
+      workspaceId: null,
+      plainChat: false,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "follow-up", sessionId: "123" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "target_not_ready");
+  assert.equal(res.error, "control_not_ready");
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-4 new_chat redirected to /chat/<newSessionId> is accepted without forcing plain /chat", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  let sawRejectSession = false;
+  const h = createHarness({
+    adapterDeps: deps,
+    control: {
+      new_chat: () => ({
+        ok: true,
+        chatMode: "task",
+        mode: "new_chat",
+        sessionId: "200",
+        previousSessionId: "100",
+        workspaceId: null,
+        url: "chrome://doubao-chat/chat/200",
+        editorReady: false,
+        navigating: true,
+      }),
+    },
+    readyResponse: (args) => {
+      if (args.rejectSessionId !== undefined) {
+        assert.equal(String(args.rejectSessionId), "100");
+        sawRejectSession = true;
+      }
+      return {
+        ok: true,
+        ready: true,
+        editorReady: true,
+        url: "chrome://doubao-chat/chat/200",
+        sessionId: "200",
+        workspaceId: null,
+        plainChat: false,
+      };
+    },
+  });
+  const res = await h.adapter.send({ prompt: "hello" });
+  assert.equal(res.ok, true);
+  assert.equal(res.route, "new_chat");
+  assert.equal(sawRejectSession, true);
+  assert.ok(h.calls.some((c) => c.kind === "send"));
+});
+
+test("P1-6 stale DevToolsActivePort is probed and falls back to configured port probe", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-stale-port-"));
+  try {
+    const portFile = path.join(dir, "DevToolsActivePort");
+    fs.writeFileSync(portFile, "9444\n/devtools/browser/stale\n", "utf8");
+    const probed = [];
+    const wsUrl = "ws://127.0.0.1:9223/devtools/browser/live";
+    const res = await resolveDoubaoWsUrl({
+      env: {},
+      activePortPath: portFile,
+      port: 9223,
+      autoLaunch: false,
+      readDoubaoConfig: () => ({ cdpPort: 9223 }),
+      probeDoubaoHttp: async (port) => {
+        probed.push(port);
+        return port === 9223 ? wsUrl : null;
+      },
+    });
+    assert.equal(res, wsUrl);
+    assert.deepEqual(probed, [9444, 9223]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-6 stale DevToolsActivePort falls back to auto-launch inside doubao-cdp-launch lock", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-stale-launch-"));
+  try {
+    const portFile = path.join(dir, "DevToolsActivePort");
+    const exePath = path.join(dir, "Doubao.exe");
+    fs.writeFileSync(portFile, "9444\n/devtools/browser/stale\n", "utf8");
+    fs.writeFileSync(exePath, "");
+    const wsUrl = "ws://127.0.0.1:9223/devtools/browser/launched";
+    const state = { launched: false, launches: 0, probes: [] };
+    const locks = [];
+    const res = await resolveDoubaoWsUrl({
+      env: {},
+      activePortPath: portFile,
+      exePath,
+      port: 9223,
+      autoLaunch: true,
+      autoRestartWithCdp: true,
+      readDoubaoConfig: () => ({ cdpPort: 9223 }),
+      isDoubaoRunning: () => false,
+      withOperationLock: async (name, fn) => {
+        locks.push(name);
+        return await fn();
+      },
+      launchDoubaoDetached: async () => {
+        state.launches += 1;
+        state.launched = true;
+      },
+      probeDoubaoHttp: async (port) => {
+        state.probes.push(port);
+        return state.launched && port === 9223 ? wsUrl : null;
+      },
+      waitForDoubaoWs: async (port) => {
+        assert.equal(port, 9223);
+        return state.launched ? wsUrl : null;
+      },
+      sleep: async () => {},
+    });
+    assert.equal(res, wsUrl);
+    assert.deepEqual(locks, ["doubao-cdp-launch"]);
+    assert.equal(state.launches, 1);
+    assert.deepEqual(state.probes, [9444, 9223, 9444, 9223]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-6 concurrent resolveDoubaoWsUrl shares single-flight and launches only once", async () => {
+  const wsUrl = "ws://127.0.0.1:9223/devtools/browser/concurrent";
+  const activePortPath = path.join(
+    os.tmpdir(),
+    `acm-doubao-missing-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+  const state = { launched: false, launches: 0, restarts: 0, locks: 0, probes: 0 };
+  const deps = {
+    env: {},
+    activePortPath,
+    port: 9223,
+    exePath: "D:\\Fake\\Doubao.exe",
+    exeExists: true,
+    autoLaunch: true,
+    autoRestartWithCdp: true,
+    readDoubaoConfig: () => ({}),
+    fileExists: () => false,
+    withOperationLock: async (_name, fn) => {
+      state.locks += 1;
+      await new Promise((r) => setTimeout(r, 5));
+      return await fn();
+    },
+    isDoubaoRunning: async () => false,
+    launchDoubaoDetached: async () => {
+      state.launches += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      state.launched = true;
+    },
+    restartDoubaoWithCdp: async () => {
+      state.restarts += 1;
+      return wsUrl;
+    },
+    probeDoubaoHttp: async (port) => {
+      state.probes += 1;
+      await new Promise((r) => setTimeout(r, 2));
+      return state.launched && port === 9223 ? wsUrl : null;
+    },
+    waitForDoubaoWs: async () => (state.launched ? wsUrl : null),
+    sleep: async () => {},
+  };
+  const [a, b] = await Promise.all([resolveDoubaoWsUrl(deps), resolveDoubaoWsUrl(deps)]);
+  assert.equal(a, wsUrl);
+  assert.equal(b, wsUrl);
+  assert.equal(state.launches, 1);
+  assert.equal(state.restarts, 0);
+  assert.equal(state.locks, 1);
+  assert.ok(state.probes >= 2);
+});
+
+test("P1-6 single-flight failure is cleaned up and lock re-probes before killing or launching", async () => {
+  const wsUrl = "ws://127.0.0.1:9223/devtools/browser/retry";
+  const missing1 = path.join(
+    os.tmpdir(),
+    `acm-doubao-retry-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+  let launchAttempts = 0;
+  let launched = false;
+  const retryDeps = {
+    env: {},
+    activePortPath: missing1,
+    port: 9223,
+    exePath: "D:\\Fake\\Doubao.exe",
+    exeExists: true,
+    autoLaunch: true,
+    autoRestartWithCdp: true,
+    readDoubaoConfig: () => ({}),
+    fileExists: () => false,
+    withOperationLock: async (_name, fn) => await fn(),
+    isDoubaoRunning: async () => false,
+    launchDoubaoDetached: async () => {
+      launchAttempts += 1;
+      if (launchAttempts === 1) throw new Error("launch boom");
+      launched = true;
+    },
+    probeDoubaoHttp: async (port) => (launched && port === 9223 ? wsUrl : null),
+    waitForDoubaoWs: async () => (launched ? wsUrl : null),
+    sleep: async () => {},
+  };
+  await assert.rejects(() => resolveDoubaoWsUrl(retryDeps), /launch boom/);
+  const retried = await resolveDoubaoWsUrl(retryDeps);
+  assert.equal(retried, wsUrl);
+  assert.equal(launchAttempts, 2);
+
+  const wsUrl2 = "ws://127.0.0.1:9223/devtools/browser/reprobed";
+  const missing2 = path.join(
+    os.tmpdir(),
+    `acm-doubao-reprobe-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+  let live = false;
+  let locks = 0;
+  let launches = 0;
+  let restarts = 0;
+  const res = await resolveDoubaoWsUrl({
+    env: {},
+    activePortPath: missing2,
+    port: 9223,
+    exePath: "D:\\Fake\\Doubao.exe",
+    exeExists: true,
+    autoLaunch: true,
+    autoRestartWithCdp: true,
+    readDoubaoConfig: () => ({}),
+    fileExists: () => false,
+    withOperationLock: async (_name, fn) => {
+      locks += 1;
+      live = true;
+      return await fn();
+    },
+    isDoubaoRunning: () => {
+      throw new Error("isDoubaoRunning must not run after a live in-lock re-probe");
+    },
+    launchDoubaoDetached: () => {
+      launches += 1;
+    },
+    restartDoubaoWithCdp: () => {
+      restarts += 1;
+      return wsUrl2;
+    },
+    probeDoubaoHttp: async (port) => (live && port === 9223 ? wsUrl2 : null),
+    sleep: async () => {},
+  });
+  assert.equal(res, wsUrl2);
+  assert.equal(locks, 1);
+  assert.equal(launches, 0);
+  assert.equal(restarts, 0);
+});
+
+test("P1-7 status rejects empty or mismatched bound session/workspace as foreign", async () => {
+  const lock = { withOperationLock: async (_name, fn) => await fn() };
+  const emptyPageStatus = {
+    ok: true,
+    state: "idle",
+    title: "豆包",
+    url: "chrome://doubao-chat/chat/",
+    sessionId: null,
+    workspaceId: null,
+    inWorkspace: false,
+    textboxReady: true,
+    responseCount: 0,
+    lastResponseTail: "",
+  };
+  const h = createHarness({ adapterDeps: lock, statusResponse: emptyPageStatus });
+  const sess = await h.adapter.status({ sessionId: "123" });
+  assert.equal(sess.ok, false);
+  assert.equal(sess.state, "foreign");
+  assert.equal(sess.foreign, true);
+  assert.equal(sess.reason, "foreign_session");
+  assert.equal(sess.url, "chrome://doubao-chat/chat/");
+  assert.equal(sess.sessionId, null);
+  assert.equal(sess.workspaceId, null);
+  assert.equal("lastResponseTail" in sess, false);
+  assert.equal("responseCount" in sess, false);
+
+  const ws = await h.adapter.status({ workspaceId: "777" });
+  assert.equal(ws.ok, false);
+  assert.equal(ws.state, "foreign");
+  assert.equal(ws.foreign, true);
+  assert.equal(ws.reason, "foreign_workspace");
+  assert.equal(ws.workspaceId, null);
+  assert.equal("lastResponseTail" in ws, false);
+  const proj = await h.adapter.status({ projectId: "777" });
+  assert.equal(proj.reason, "foreign_workspace");
+
+  const h2 = createHarness({
+    adapterDeps: lock,
+    statusResponse: {
+      ok: true,
+      state: "idle",
+      title: "豆包",
+      url: "chrome://doubao-chat/chat/123",
+      sessionId: "123",
+      workspaceId: null,
+      inWorkspace: false,
+      textboxReady: true,
+      responseCount: 2,
+      lastResponseTail: "done",
+    },
+  });
+  const matched = await h2.adapter.status({ sessionId: "123" });
+  assert.equal(matched.ok, true);
+  assert.equal(matched.state, "idle");
+  assert.equal(matched.sessionId, "123");
+  assert.equal(matched.lastResponseTail, "done");
+  assert.equal(matched.foreign, undefined);
+
+  const h3 = createHarness({
+    adapterDeps: lock,
+    statusResponse: {
+      ok: true,
+      state: "idle",
+      title: "豆包",
+      url: "chrome://doubao-chat/chat/workspace/777",
+      sessionId: null,
+      workspaceId: "777",
+      inWorkspace: true,
+      textboxReady: true,
+      responseCount: 1,
+      lastResponseTail: "",
+    },
+  });
+  const matchedWs = await h3.adapter.status({ workspaceId: "777", projectId: "777" });
+  assert.equal(matchedWs.ok, true);
+  assert.equal(matchedWs.state, "idle");
+  assert.equal(matchedWs.workspaceId, "777");
+  assert.equal(matchedWs.foreign, undefined);
+});
+
+test("P1-8: stale non-empty receive_message with live body progress is running", () => {
+  const makeDoc = ({ bodyText = "", messages = ["old answer"], buttons = [] }) => ({
+    title: "豆包",
+    body: { innerText: bodyText },
+    querySelector(sel) {
+      if (/ProseMirror|chat_input_input|textarea/.test(sel)) {
+        return { innerText: "", value: undefined };
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "button") return buttons;
+      if (sel.includes("receive_message")) return messages.map((t) => ({ innerText: t }));
+      return [];
+    },
+  });
+  const location = {
+    href: "chrome://doubao-chat/chat/workspace/777",
+    pathname: "/chat/workspace/777",
+    origin: "",
+  };
+  const progressOnly = runStatusScript(
+    makeDoc({ bodyText: "正在执行工具\n已处理 48 秒", messages: ["old answer"] }),
+    location
+  );
+  assert.equal(progressOnly.state, "running");
+  assert.equal(progressOnly.lastResponseTail, "old answer");
+
+  const bodyBusy = runStatusScript(
+    makeDoc({ bodyText: "正在思考", messages: ["old answer"] }),
+    location
+  );
+  assert.equal(bodyBusy.state, "running");
+
+  const completed = runStatusScript(
+    makeDoc({ bodyText: "已完成\n共用时 2 分 12 秒", messages: ["old answer"] }),
+    location
+  );
+  assert.equal(completed.state, "idle");
+});
+
+test("P1-8 send refuses when body progress is running even without a stop button", async () => {
+  const progressEnv = makePromptSendEnv();
+  progressEnv.editor.innerText = "old draft";
+  progressEnv.editor.textContent = "old draft";
+  progressEnv.state.bodyText = "正在执行工具\n已处理 48 秒";
+  const progressRes = await runPromptSend(
+    "new prompt",
+    { dryRun: false, clearExisting: true, waitMs: 0, confirmWaitMs: 20 },
+    progressEnv
+  );
+  assert.equal(progressRes.ok, false);
+  assert.equal(progressRes.reason, "running");
+  assert.equal(progressEnv.state.clicked, false);
+  assert.equal(progressEnv.editor.innerText, "old draft");
+
+  const busyEnv = makePromptSendEnv();
+  busyEnv.state.bodyText = "正在思考";
+  const busyRes = await runPromptSend("new prompt", { dryRun: false, waitMs: 0 }, busyEnv);
+  assert.equal(busyRes.ok, false);
+  assert.equal(busyRes.reason, "running");
+  assert.equal(busyEnv.state.clicked, false);
+});
+
+test("P1-9 send rejects empty or whitespace prompt without touching the old draft", async () => {
+  const env = makePromptSendEnv();
+  env.editor.innerText = "old draft";
+  env.editor.textContent = "old draft";
+  for (const prompt of ["", "   \n\t "]) {
+    const res = await runPromptSend(
+      prompt,
+      { dryRun: false, clearExisting: true, waitMs: 0, confirmWaitMs: 20 },
+      env
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "empty_prompt");
+    assert.equal(env.state.clicked, false);
+    assert.equal(env.editor.innerText, "old draft");
+  }
+  const dry = await runPromptSend("   ", { dryRun: true }, env);
+  assert.equal(dry.ok, false);
+  assert.equal(dry.reason, "empty_prompt");
+  assert.equal(env.editor.innerText, "old draft");
+});
+
+test("P1-9 click without any submission signal returns send_not_confirmed sent:false", async () => {
+  const env = makePromptSendEnv();
+  const res = await runPromptSend(
+    "hello",
+    { dryRun: false, clearExisting: true, waitMs: 0, confirmWaitMs: 40 },
+    env
+  );
+  assert.equal(env.state.clicked, true);
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(env.editor.innerText, "hello");
+});
+
+test("P1-9 swallowed Enter fallback without any confirmation returns send_not_confirmed", async () => {
+  const env = makePromptSendEnv();
+  env.state.buttons = () => [];
+  const res = await runPromptSend(
+    "hello",
+    { dryRun: false, clearExisting: true, waitMs: 0, confirmWaitMs: 40 },
+    env
+  );
+  assert.ok(env.state.events.includes("keydown:Enter"));
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(env.editor.innerText, "hello");
+});
+
+test("P1-9 confirmed response_count growth returns ok:true sent:true with confirmedBy", async () => {
+  const env = makePromptSendEnv();
+  env.state.onClick = (state) => {
+    state.messages.push("new answer");
+  };
+  const res = await runPromptSend(
+    "hello",
+    { dryRun: false, clearExisting: true, waitMs: 0, confirmWaitMs: 100 },
+    env
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(res.confirmedBy, "response_count");
+  assert.equal(res.responseCountBefore, 1);
+  assert.equal(res.lastResponseTailBefore, "old answer");
+  assert.equal(res.sessionId, "111");
+  assert.equal(env.editor.innerText, "hello");
+});
+
+test("P2-4 doubao_control new_chat reads beforeSession before click and is immediately ready", async () => {
+  const location = {
+    href: "chrome://doubao-chat/chat/100",
+    pathname: "/chat/100",
+    origin: "",
+  };
+  const editor = { tagName: "DIV" };
+  const btn = {
+    click() {
+      location.href = "chrome://doubao-chat/chat/200";
+      location.pathname = "/chat/200";
+    },
+  };
+  const document = {
+    title: "豆包",
+    querySelector(sel) {
+      if (sel.includes("create_office_task_button")) return btn;
+      if (/ProseMirror|chat_input_input/.test(sel)) return editor;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const timer = makeControlTimer();
+  const res = await timer.run("new_chat", { chatMode: "task" }, { document, location });
+  assert.equal(res.ok, true);
+  assert.equal(res.editorReady, true);
+  assert.equal(res.sessionId, "200");
+  assert.equal(res.previousSessionId, "100");
+  assert.equal(timer.clock.now, 0);
+});
+
+function makeCreateWorkspaceEnv({ projectAfterCreate = null } = {}) {
+  const clicked = { value: false };
+  const handlerFiber = {
+    memoizedProps: {
+      onFoldersChange: () => {},
+      currentDeviceId: "device-1",
+      currentDeviceName: "PC",
+    },
+    memoizedState: null,
+    return: null,
+  };
+  const folderList = {
+    __reactFiber$test: handlerFiber,
+    getClientRects() {
+      return [{}];
+    },
+  };
+  const confirmBtn = {
+    getClientRects() {
+      return [{}];
+    },
+    click() {
+      clicked.value = true;
+    },
+  };
+  const trigger = { click() {} };
+  const section = projectAfterCreate
+    ? {
+        __reactFiber$project: {
+          memoizedProps: { project: projectAfterCreate },
+          child: null,
+          sibling: null,
+          return: null,
+        },
+      }
+    : null;
+  const document = {
+    title: "豆包",
+    querySelector(sel) {
+      if (sel.includes("project-create-menu-trigger")) return trigger;
+      if (sel === '[data-testid="project-shared-project-folder-list"]') {
+        return clicked.value ? null : folderList;
+      }
+      if (sel === '[data-testid="project-shared-create-project-confirm"]') {
+        return clicked.value ? null : confirmBtn;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('section[data-testid="project-grouped-section"]')) {
+        return clicked.value && section ? [section] : [];
+      }
+      return [];
+    },
+  };
+  const location = {
+    href: "chrome://doubao-chat/chat/",
+    pathname: "/chat/",
+    origin: "",
+  };
+  return { document, location };
+}
+
+test("P2-4 create_workspace returns create_unconfirmed when dialog closes but list never shows the project", async () => {
+  const env = makeCreateWorkspaceEnv();
+  const timer = makeControlTimer();
+  const res = await timer.run("create_workspace", { path: "D:\\NewProj" }, env);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, "create_unconfirmed");
+  assert.equal(res.workspace, "D:\\NewProj");
+  assert.equal(res.workspaceId, null);
+  assert.equal(res.projectId, null);
+  assert.ok(Array.isArray(res.warnings));
+});
+
+test("P2-4 create_workspace returns ok:true only when a valid projectId is found in the list", async () => {
+  const env = makeCreateWorkspaceEnv({
+    projectAfterCreate: {
+      projectId: "p-new",
+      name: "NewProj",
+      folders: [
+        {
+          projectFolderId: "f-new",
+          projectId: "p-new",
+          workspace: "D:\\NewProj",
+          isPrimary: true,
+        },
+      ],
+      conversationIds: [],
+    },
+  });
+  const timer = makeControlTimer();
+  const res = await timer.run("create_workspace", { path: "D:\\NewProj" }, env);
+  assert.equal(res.ok, true);
+  assert.equal(res.workspaceId, "p-new");
+  assert.equal(res.projectId, "p-new");
 });

@@ -2,23 +2,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import {
+import * as commanderInbox from "./commander-inbox.mjs";
+import { workerProfile } from "./worker-roles.mjs";
+import { loadConfig, resolveApiKey } from "./commander-config.mjs";
+import * as commanderJobs from "./commander-jobs.mjs";
+import * as commanderLeases from "./commander-leases.mjs";
+import { traceAppend } from "./commander-trace.mjs";
+
+// Namespace imports keep this module loadable while the shared modules gain
+// newer claim/heartbeat helpers, and bind to the real exports at call time.
+const {
   formatInboxNotice,
   inboxAppendEvent,
   inboxConsumeEvent,
   inboxGet,
   inboxMark,
-} from "./commander-inbox.mjs";
-import { workerProfile } from "./worker-roles.mjs";
-import { loadConfig, resolveApiKey } from "./commander-config.mjs";
-import {
+} = commanderInbox;
+const {
   jobsList,
   jobsMark,
   jobsPending,
   jobsUpsert,
-} from "./commander-jobs.mjs";
-import { releaseByJobKey } from "./commander-leases.mjs";
-import { traceAppend } from "./commander-trace.mjs";
+} = commanderJobs;
+const { releaseByJobKey } = commanderLeases;
 
 /**
  * Antigravity (反重力) completion delivery.
@@ -48,10 +54,73 @@ const HUB_DIRS = [
 export const TOOL_LIMIT_CONTINUE_PROMPT =
   "请仅继续完成原任务中尚未完成的部分，不要重复已完成内容，也不要扩展任何未要求的新功能或优化。";
 
-/** Hard signal: Gemini stopped because its tool-call limit was reached. */
+const TOOL_LIMIT_ERROR_CODE_RE = /tool[_\s-]?call[_\s-]?limit|TOOL_LIMIT/i;
+const TOOL_LIMIT_LEGACY_TAIL_RE =
+  /^(?:工具调用已达上限|tool call limit|you(?:'ve| have)? reached)/i;
+
+function matchesToolLimitErrorCode(value, depth = 0) {
+  if (value === undefined || value === null || depth > 2) return false;
+  if (typeof value === "string" || typeof value === "number") {
+    return TOOL_LIMIT_ERROR_CODE_RE.test(String(value));
+  }
+  if (typeof value !== "object") return false;
+  for (const key of ["code", "type", "errorCode", "reason", "name"]) {
+    const field = value[key];
+    if (
+      (typeof field === "string" || typeof field === "number") &&
+      TOOL_LIMIT_ERROR_CODE_RE.test(String(field))
+    ) {
+      return true;
+    }
+  }
+  for (const key of ["error", "cause", "detail", "data"]) {
+    const nested = value[key];
+    if (nested && nested !== value && typeof nested === "object") {
+      if (matchesToolLimitErrorCode(nested, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Hard signal: Gemini stopped because its tool-call limit was reached.
+ *
+ * Only real structured markers / system error codes count. Legacy status
+ * snapshots are accepted only when state is "tool_limit" AND the response tail
+ * is a short standalone limit notice (never a normal answer that merely
+ * quotes or explains the limit wording).
+ */
 export function isToolLimitSnapshot(snap) {
   if (!snap || typeof snap !== "object") return false;
-  return snap.state === "tool_limit" || snap.hasToolLimit === true;
+  const signal =
+    typeof snap.toolLimitSignal === "string"
+      ? snap.toolLimitSignal.trim().toLowerCase()
+      : snap.toolLimitSignal;
+  if (
+    snap.toolLimitStructured === true ||
+    snap.toolLimitUi === true ||
+    signal === true ||
+    signal === "ui" ||
+    signal === "system_error"
+  ) {
+    return true;
+  }
+  if (
+    matchesToolLimitErrorCode(snap.systemError) ||
+    matchesToolLimitErrorCode(snap.structuredError) ||
+    matchesToolLimitErrorCode(snap.errorCode) ||
+    matchesToolLimitErrorCode(snap.code)
+  ) {
+    return true;
+  }
+  if (snap.hasToolLimit === true) return true;
+  if (snap.state === "tool_limit" && snap.hasToolLimit !== false) return true;
+  if (snap.state !== "tool_limit" || snap.hasToolLimit === false) return false;
+  const tail = typeof snap.lastResponseTail === "string" ? snap.lastResponseTail.trim() : "";
+  if (!tail) return false;
+  const compact = tail.replace(/\s+/g, " ");
+  if (compact.length > 200) return false;
+  return TOOL_LIMIT_LEGACY_TAIL_RE.test(compact);
 }
 
 /**
@@ -63,11 +132,11 @@ export function isToolLimitSnapshot(snap) {
 export function isForeignSessionSnapshot(boundSessionId, snapshot) {
   const bound = String(boundSessionId || "").trim();
   if (!bound) return false;
-  if (!snapshot || typeof snapshot !== "object") return false;
+  if (!snapshot || typeof snapshot !== "object") return true;
   const raw = snapshot.sessionId;
-  if (raw === undefined || raw === null) return false;
+  if (raw === undefined || raw === null) return true;
   const actual = String(raw).trim();
-  if (!actual) return false;
+  if (!actual) return true;
   return actual !== bound;
 }
 
@@ -242,18 +311,50 @@ async function postConversationService(transport, method, body, timeoutMs = 5000
 }
 
 /**
- * Returns the ID of the conversation that is RUNNING right now (most recently
- * updated if several are). Called from inside an MCP tool call, that is the
- * Commander's own conversation.
+ * Detects the Commander's own conversation only when it is unambiguous:
+ * exactly one conversation may be RUN_STATE_RUNNING. Zero or multiple running
+ * conversations deliberately return ok:false instead of guessing by
+ * updateTime (which could bind A's job to B's conversation).
  */
-export async function detectRunningConversationId(transport = resolveWakeTransport()) {
-  if (!transport?.ok) return null;
+export async function detectRunningConversation(transport = resolveWakeTransport()) {
+  if (!transport?.ok) {
+    return {
+      ok: false,
+      conversationId: null,
+      reason: "antigravity_wake_unavailable",
+      runningCount: 0,
+      runningIds: [],
+    };
+  }
   const data = await postConversationService(transport, "ListConversations", { pageSize: 50 });
   const list = Array.isArray(data.conversations) ? data.conversations : [];
-  const running = list
-    .filter((c) => c && c.state && c.state.runState === "RUN_STATE_RUNNING")
-    .sort((a, b) => String(b.state.updateTime || "").localeCompare(String(a.state.updateTime || "")));
-  return running.length ? running[0].id : null;
+  const running = list.filter(
+    (c) => c && c.state && c.state.runState === "RUN_STATE_RUNNING"
+  );
+  const runningIds = running
+    .map((c) => (c && c.id !== undefined && c.id !== null ? String(c.id) : ""))
+    .filter(Boolean);
+  if (running.length === 1 && runningIds.length === 1) {
+    return {
+      ok: true,
+      conversationId: runningIds[0],
+      runningCount: 1,
+      runningIds,
+    };
+  }
+  return {
+    ok: false,
+    conversationId: null,
+    reason: "conversation_not_detected",
+    runningCount: running.length,
+    runningIds,
+  };
+}
+
+/** Returns the unique RUNNING conversation ID, or null when ambiguous/absent. */
+export async function detectRunningConversationId(transport = resolveWakeTransport()) {
+  const detected = await detectRunningConversation(transport);
+  return detected.ok ? detected.conversationId : null;
 }
 
 /** Reads a conversation's run state: RUN_STATE_RUNNING / RUN_STATE_IDLE / "" (unknown). */
@@ -461,6 +562,9 @@ function buildPreview(kind, snapshot) {
  */
 export function createWakeManager(deps = {}) {
   const records = new Map();
+  let generationSeq = 0;
+  let claimSeq = 0;
+  const WAKE_CLAIM_TTL_MS = 60 * 1000;
   const now = deps.now || (() => Date.now());
   const schedule = deps.setTimeout || setTimeout;
   const unschedule = deps.clearTimeout || clearTimeout;
@@ -468,12 +572,113 @@ export function createWakeManager(deps = {}) {
   const getState = deps.getConversationState || getConversationState;
   const resolveTransport = deps.resolveTransport || resolveWakeTransport;
   const log = deps.log || defaultLog;
+
+  // Claim emulation over inboxGet/inboxMark for harnesses (or older shared
+  // modules) that do not inject the atomic claim/ack/release functions.
+  function fallbackClaimEvent(eventId, via, opts = {}) {
+    if (!eventId) return null;
+    const evt = inbox.get(eventId);
+    if (!evt) return null;
+    if (evt.deliveredAt || evt.consumedAt) return null;
+    const at =
+      typeof opts?.now === "number" && Number.isFinite(opts.now) ? opts.now : now();
+    if (evt.deliveryClaimId) {
+      const expires = Date.parse(String(evt.deliveryClaimExpiresAt || ""));
+      if (!Number.isFinite(expires) || expires > at) return null;
+    }
+    const ttlMs = Math.max(
+      1000,
+      Number(opts?.claimTtlMs) || Number(opts?.ttlMs) || WAKE_CLAIM_TTL_MS
+    );
+    const claimId = `wake-claim-${at}-${process.pid || 0}-${++claimSeq}`;
+    const patch = {
+      deliveryClaimId: claimId,
+      deliveringAt: new Date(at).toISOString(),
+      deliveringVia: via || "agentapi-wake",
+      deliveryClaimExpiresAt: new Date(at + ttlMs).toISOString(),
+    };
+    try {
+      inbox.mark(eventId, patch);
+    } catch {
+      return null;
+    }
+    const after = inbox.get(eventId);
+    return { ...(after || evt), ...patch };
+  }
+
+  function fallbackAckClaim(eventId, claimId, opts = {}) {
+    if (!eventId) return null;
+    const evt = inbox.get(eventId);
+    if (!evt) return null;
+    if (!claimId || evt.deliveryClaimId !== claimId) return null;
+    const patch = {
+      deliveredAt: new Date(now()).toISOString(),
+      deliveredVia: opts?.via || "agentapi-wake",
+      deliveryClaimId: null,
+      deliveringAt: null,
+      deliveringVia: null,
+      deliveryClaimExpiresAt: null,
+    };
+    try {
+      inbox.mark(eventId, patch);
+    } catch {
+      return null;
+    }
+    return { ...evt, ...patch };
+  }
+
+  function fallbackReleaseClaim(eventId, claimId) {
+    if (!eventId || !claimId) return false;
+    const evt = inbox.get(eventId);
+    if (!evt || !evt.deliveryClaimId || evt.deliveryClaimId !== claimId) return false;
+    try {
+      inbox.mark(eventId, {
+        deliveryClaimId: null,
+        deliveringAt: null,
+        deliveringVia: null,
+        deliveryClaimExpiresAt: null,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const hasCustomInboxStore = Boolean(
+    deps.inboxAppend || deps.inboxGet || deps.inboxMark || deps.inboxConsume
+  );
+  const moduleClaim =
+    typeof commanderInbox.inboxClaimEvent === "function" ? commanderInbox.inboxClaimEvent : null;
+  const moduleAck =
+    typeof commanderInbox.inboxAckClaim === "function" ? commanderInbox.inboxAckClaim : null;
+  const moduleRelease =
+    typeof commanderInbox.inboxReleaseClaim === "function"
+      ? commanderInbox.inboxReleaseClaim
+      : null;
   const inbox = {
     appendEvent: deps.inboxAppend || inboxAppendEvent,
     get: deps.inboxGet || inboxGet,
     mark: deps.inboxMark || inboxMark,
     consume: deps.inboxConsume || inboxConsumeEvent,
     format: deps.inboxFormat || formatInboxNotice,
+    claim:
+      typeof deps.inboxClaimEvent === "function"
+        ? deps.inboxClaimEvent
+        : moduleClaim && !hasCustomInboxStore
+        ? moduleClaim
+        : fallbackClaimEvent,
+    ack:
+      typeof deps.inboxAckClaim === "function"
+        ? deps.inboxAckClaim
+        : moduleAck && !hasCustomInboxStore
+        ? moduleAck
+        : fallbackAckClaim,
+    release:
+      typeof deps.inboxReleaseClaim === "function"
+        ? deps.inboxReleaseClaim
+        : moduleRelease && !hasCustomInboxStore
+        ? moduleRelease
+        : fallbackReleaseClaim,
   };
   const profileOf = deps.workerProfile || workerProfile;
   const jobs = {
@@ -481,9 +686,23 @@ export function createWakeManager(deps = {}) {
     mark: typeof deps.jobsMark === "function" ? deps.jobsMark : jobsMark,
     pending: typeof deps.jobsPending === "function" ? deps.jobsPending : jobsPending,
     list: typeof deps.jobsList === "function" ? deps.jobsList : jobsList,
+    touch:
+      typeof deps.jobsTouch === "function"
+        ? deps.jobsTouch
+        : typeof commanderJobs.jobsTouch === "function"
+        ? commanderJobs.jobsTouch
+        : null,
   };
   const releaseLease =
     typeof deps.releaseByJobKey === "function" ? deps.releaseByJobKey : releaseByJobKey;
+  const renewLease =
+    typeof deps.renewLeasesByJobKey === "function"
+      ? deps.renewLeasesByJobKey
+      : typeof commanderLeases.renewLeasesByJobKey === "function"
+      ? commanderLeases.renewLeasesByJobKey
+      : null;
+  const customRenewLease = typeof deps.renewLeasesByJobKey === "function";
+  const customTouchJob = typeof deps.jobsTouch === "function";
   function safeReleaseLease(rec) {
     if (!rec || !rec.key) return;
     if (
@@ -499,6 +718,199 @@ export function createWakeManager(deps = {}) {
       log(`[agent-commander] lease release failed: ${err?.message || err}`);
     }
   }
+  function safeRenewLease(rec) {
+    if (!rec || !rec.key || rec.done) return;
+    if (
+      rec.kind !== "web" &&
+      rec.worker !== "gemini-web" &&
+      rec.worker !== "doubao"
+    ) {
+      return;
+    }
+    if (typeof renewLease !== "function") return;
+    try {
+      // The default module writes the real lease state file. Tests often use a
+      // synthetic clock starting at 0; never stamp real leases with epoch 0
+      // (custom injected renewers still receive the manager clock).
+      renewLease(rec.key, {
+        ttlMs: rec.leaseTtlMs,
+        now: customRenewLease ? now() : Date.now(),
+      });
+    } catch (err) {
+      log(`[agent-commander] lease renew failed: ${err?.message || err}`);
+    }
+  }
+  function safeTouchJob(rec) {
+    if (!rec || !rec.key || rec.done) return;
+    if (typeof jobs.touch !== "function") return;
+    try {
+      jobs.touch(rec.key, rec.ownerInstanceId || undefined, {
+        now: customTouchJob ? now() : Date.now(),
+      });
+    } catch (err) {
+      log(`[agent-commander] jobs touch failed: ${err?.message || err}`);
+    }
+  }
+
+  function isCurrentRec(rec) {
+    if (!rec) return false;
+    const current = records.get(rec.key);
+    return Boolean(
+      current === rec &&
+        rec.generation === current.generation &&
+        !rec.closed &&
+        !rec.cancelled &&
+        !rec.superseded
+    );
+  }
+
+  function isWakeStale(rec) {
+    if (!rec) return true;
+    return Boolean(rec.observed || !isCurrentRec(rec));
+  }
+
+  function settleObservedIfCurrent(rec) {
+    if (!rec || !isCurrentRec(rec)) return;
+    safeConsume(rec.eventId, "observe-before-finalize");
+    markJob(rec, "observed", { reason: "observed" });
+    safeReleaseLease(rec);
+  }
+
+  // True when an awaited continuation must stop: observed, closed, superseded,
+  // or replaced by a newer generation with the same key.
+  function stopIfStale(rec) {
+    if (!rec) return true;
+    if (rec.observed) {
+      settleObservedIfCurrent(rec);
+      return true;
+    }
+    return !isCurrentRec(rec);
+  }
+
+  function supersedeRecord(oldRec) {
+    if (!oldRec) return;
+    if (oldRec.timer) {
+      unschedule(oldRec.timer);
+      oldRec.timer = null;
+    }
+    if (oldRec.pumpTimer) {
+      unschedule(oldRec.pumpTimer);
+      oldRec.pumpTimer = null;
+    }
+    oldRec.superseded = true;
+    oldRec.cancelled = true;
+    oldRec.closed = true;
+    oldRec.done = true;
+    markJob(oldRec, "superseded", { reason: "superseded" });
+    safeReleaseLease(oldRec);
+  }
+
+  function scheduleWakePump(rec, delayMs) {
+    if (!rec || !rec.armed) return;
+    if (isWakeStale(rec)) return;
+    if (rec.pumpTimer) {
+      unschedule(rec.pumpTimer);
+      rec.pumpTimer = null;
+    }
+    const wait = Math.max(0, Number(delayMs) || 0);
+    rec.pumpTimer = schedule(() => {
+      rec.pumpTimer = null;
+      return runWake(rec);
+    }, wait);
+    if (rec.pumpTimer && rec.pumpTimer.unref) rec.pumpTimer.unref();
+  }
+
+  function schedulePump(rec) {
+    scheduleWakePump(rec, rec.pumpIntervalMs);
+  }
+
+  async function releaseInboxClaim(rec, claimId) {
+    if (!rec || !rec.eventId || !claimId) return false;
+    try {
+      return Boolean(await inbox.release(rec.eventId, claimId));
+    } catch (err) {
+      log(`[agent-commander] inbox release claim failed: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  async function ackInboxDelivery(rec, claimId) {
+    if (!rec || !rec.eventId) return true;
+    let acked = null;
+    try {
+      acked = await inbox.ack(rec.eventId, claimId, { via: "agentapi-wake", now: now() });
+    } catch (err) {
+      log(`[agent-commander] inbox ack failed: ${err?.message || err}`);
+    }
+    if (acked) return true;
+    let latest = null;
+    try {
+      latest = inbox.get(rec.eventId);
+    } catch {
+      return false;
+    }
+    if (!latest) return false;
+    if (latest.deliveredAt) return true;
+    if (latest.consumedAt) return false;
+    if (!claimId || latest.deliveryClaimId !== claimId) return false;
+    safeMark(rec.eventId, {
+      deliveredAt: new Date(now()).toISOString(),
+      deliveredVia: "agentapi-wake",
+      deliveryClaimId: null,
+      deliveringAt: null,
+      deliveringVia: null,
+      deliveryClaimExpiresAt: null,
+    });
+    return true;
+  }
+
+  function deriveAdapterJobId(jobId) {
+    const raw = jobId === undefined || jobId === null ? "" : String(jobId).trim();
+    if (!raw) return null;
+    const hashIndex = raw.lastIndexOf("#");
+    return hashIndex > 0 ? raw.slice(0, hashIndex) : raw;
+  }
+
+  function collectSendOverrides(sendRes) {
+    const overrides = {};
+    if (!sendRes || typeof sendRes !== "object") return overrides;
+    if (sendRes.jobId !== undefined && sendRes.jobId !== null && String(sendRes.jobId).trim() !== "") {
+      overrides.jobId = sendRes.jobId;
+    }
+    if (
+      sendRes.adapterJobId !== undefined &&
+      sendRes.adapterJobId !== null &&
+      String(sendRes.adapterJobId).trim() !== ""
+    ) {
+      overrides.adapterJobId = sendRes.adapterJobId;
+    }
+    if (
+      sendRes.sessionId !== undefined &&
+      sendRes.sessionId !== null &&
+      String(sendRes.sessionId).trim() !== ""
+    ) {
+      overrides.sessionId = sendRes.sessionId;
+    }
+    if (
+      sendRes.targetId !== undefined &&
+      sendRes.targetId !== null &&
+      String(sendRes.targetId).trim() !== ""
+    ) {
+      overrides.targetId = sendRes.targetId;
+    }
+    if (
+      sendRes.urlContains !== undefined &&
+      sendRes.urlContains !== null &&
+      String(sendRes.urlContains).trim() !== ""
+    ) {
+      overrides.urlContains = sendRes.urlContains;
+    }
+    if (typeof sendRes.cwd === "string" && sendRes.cwd.trim()) {
+      overrides.cwd = sendRes.cwd;
+    }
+    return overrides;
+  }
+
   const loadConfigDep = typeof deps.loadConfig === "function" ? deps.loadConfig : loadConfig;
   const autoGateHook = typeof deps.autoGate === "function" ? deps.autoGate : null;
   const sendFixHook = typeof deps.sendFix === "function" ? deps.sendFix : null;
@@ -625,6 +1037,7 @@ export function createWakeManager(deps = {}) {
       key: rec.key,
       worker: rec.worker,
       jobId: rec.jobId,
+      adapterJobId: rec.adapterJobId || null,
       sessionId: rec.sessionId || null,
       kind: rec.kind,
       conversationId: rec.conversationId,
@@ -638,6 +1051,7 @@ export function createWakeManager(deps = {}) {
       toolLimitContinues: Math.max(0, Math.floor(Number(rec.toolLimitContinues) || 0)),
       lastToolLimitTail: typeof rec.lastToolLimitTail === "string" ? rec.lastToolLimitTail : "",
       createdAt: rec.createdAt,
+      ...(rec.ownerInstanceId ? { ownerInstanceId: rec.ownerInstanceId } : {}),
       state: "pending",
     };
     try {
@@ -701,12 +1115,22 @@ export function createWakeManager(deps = {}) {
   }
 
   function rearmRecord(rec, overrides = {}) {
-    const hasOverride = (key) => Object.prototype.hasOwnProperty.call(overrides, key);
-    return arm({
+    const hasOverride = (key) =>
+      Object.prototype.hasOwnProperty.call(overrides, key) && overrides[key] !== undefined;
+    const nextJobId = hasOverride("jobId") ? overrides.jobId : rec.jobId;
+    const nextAdapterJobId = hasOverride("adapterJobId")
+      ? overrides.adapterJobId
+        ? String(overrides.adapterJobId)
+        : null
+      : hasOverride("jobId")
+      ? deriveAdapterJobId(nextJobId)
+      : rec.adapterJobId || null;
+    const result = arm({
       key: rec.key,
       worker: rec.worker,
       profile: rec.profile,
-      jobId: hasOverride("jobId") ? overrides.jobId : rec.jobId,
+      jobId: nextJobId,
+      adapterJobId: nextAdapterJobId,
       kind: rec.kind,
       poll: rec.poll,
       baseline: hasOverride("baseline") ? overrides.baseline : rec.baseline,
@@ -715,7 +1139,7 @@ export function createWakeManager(deps = {}) {
       title: rec.title,
       sessionId: hasOverride("sessionId") ? overrides.sessionId : rec.sessionId,
       targetId: hasOverride("targetId") ? overrides.targetId : rec.targetId,
-      urlContains: rec.urlContains,
+      urlContains: hasOverride("urlContains") ? overrides.urlContains : rec.urlContains,
       goal: rec.goal,
       cwd: hasOverride("cwd") ? overrides.cwd : rec.cwd,
       autoRetryCount: hasOverride("autoRetryCount") ? overrides.autoRetryCount : rec.autoRetryCount,
@@ -734,7 +1158,16 @@ export function createWakeManager(deps = {}) {
       maxWakeWaitMs: rec.maxWakeWaitMs,
       forceWakeAfterMs: rec.forceWakeAfterMs,
       idleGiveUpMs: rec.idleGiveUpMs,
+      leaseTtlMs: rec.leaseTtlMs,
+      persist: rec.persist,
+      ownerInstanceId: rec.ownerInstanceId || undefined,
     });
+    // A failed re-arm (wake disabled/transport lost) must not orphan the
+    // finishing record: restore it as current so finalize can still notify.
+    if (!result || result.armed !== true) {
+      if (records.get(rec.key) !== rec) records.set(rec.key, rec);
+    }
+    return result;
   }
 
   function resolveContinueBaseline(rec, sendRes, snapshot) {
@@ -762,6 +1195,14 @@ export function createWakeManager(deps = {}) {
   async function handleToolLimitAutoContinue(rec, snapshot, preview) {
     const cfg = readToolLimitConfig();
     if (!cfg.autoContinueOnToolLimit) return { handled: false };
+    const stale = () => ({
+      handled: true,
+      continued: false,
+      aborted: true,
+      stale: true,
+      banner: "",
+    });
+    if (stopIfStale(rec)) return stale();
     const tail = typeof snapshot?.lastResponseTail === "string" ? snapshot.lastResponseTail : "";
     const currentCount = Math.max(0, Math.floor(Number(rec.toolLimitContinues) || 0));
     const max = cfg.maxToolLimitContinues;
@@ -810,8 +1251,10 @@ export function createWakeManager(deps = {}) {
           maxToolLimitContinues: max,
         });
       } catch (err) {
+        if (stopIfStale(rec)) return stale();
         return abort(`continue_check 异常: ${String(err?.message || err).slice(0, 300)}`);
       }
+      if (stopIfStale(rec)) return stale();
       if (!judgeRes || typeof judgeRes !== "object") {
         return abort("continue_check 返回无效结果，停止自动续跑并唤醒总指挥");
       }
@@ -845,6 +1288,7 @@ export function createWakeManager(deps = {}) {
     if (!sendContinueHook) {
       return abort("续跑发送通道不可用，停止自动续跑并唤醒总指挥");
     }
+    if (stopIfStale(rec)) return stale();
     const nextCount = currentCount + 1;
     let sendRes;
     try {
@@ -869,13 +1313,16 @@ export function createWakeManager(deps = {}) {
     } catch (err) {
       sendRes = { ok: false, error: String(err?.message || err) };
     }
+    if (stopIfStale(rec)) return stale();
     if (!sendRes || sendRes.ok === false || sendRes.sent === false) {
       return abort(
         `续跑发送失败: ${String(sendRes?.error || sendRes?.reason || "send_failed").slice(0, 200)}`
       );
     }
     const newBaseline = resolveContinueBaseline(rec, sendRes, snapshot);
+    if (stopIfStale(rec)) return stale();
     const wake = rearmRecord(rec, {
+      ...collectSendOverrides(sendRes),
       baseline: newBaseline,
       toolLimitContinues: nextCount,
       lastToolLimitTail: tail,
@@ -890,6 +1337,7 @@ export function createWakeManager(deps = {}) {
   }
 
   async function tryAutoRetry(rec, judgeRes) {
+    if (stopIfStale(rec)) return { ok: false, error: "stale" };
     const nextRetryCount = (Number(rec.autoRetryCount) || 0) + 1;
     const issues = normalizeIssues(judgeRes.issues).slice(0, 8);
     const prompt = buildFixPrompt({
@@ -924,6 +1372,7 @@ export function createWakeManager(deps = {}) {
     } catch (err) {
       fixRes = { ok: false, error: String(err?.message || err) };
     }
+    if (stopIfStale(rec)) return { ok: false, error: "stale" };
     if (!fixRes || fixRes.ok === false || fixRes.sent === false) {
       return { ok: false, error: fixRes?.error || fixRes?.reason || "fix_send_failed" };
     }
@@ -935,12 +1384,10 @@ export function createWakeManager(deps = {}) {
           ? resolvePostSendBaseline(fixRes)
           : rec.baseline
         : rec.baseline;
+    if (stopIfStale(rec)) return { ok: false, error: "stale" };
     const wake = rearmRecord(rec, {
-      jobId: fixRes.jobId || rec.jobId,
+      ...collectSendOverrides(fixRes),
       baseline: newBaseline,
-      sessionId: fixRes.sessionId || rec.sessionId,
-      targetId: fixRes.targetId || rec.targetId,
-      cwd: fixRes.cwd || rec.cwd,
       autoRetryCount: nextRetryCount,
     });
     if (!wake || wake.armed !== true) {
@@ -968,71 +1415,203 @@ export function createWakeManager(deps = {}) {
   }
 
   async function runWake(rec) {
+    if (!rec) return;
+    if (
+      rec.closed ||
+      rec.cancelled ||
+      rec.superseded ||
+      records.get(rec.key) !== rec
+    ) {
+      return;
+    }
     if (rec.observed) {
       safeConsume(rec.eventId, "observe");
       return;
     }
-    const evt = rec.eventId ? inbox.get(rec.eventId) : rec.fallbackEvent;
+    let evt = null;
+    try {
+      evt = rec.eventId ? inbox.get(rec.eventId) : rec.fallbackEvent;
+    } catch (err) {
+      rec.deliveryError = "inbox_get_failed";
+      log(`[agent-commander] inbox get failed: ${err?.message || err}`);
+      return;
+    }
     if (!evt) return;
-    if (evt.deliveredAt || evt.consumedAt) return;
+    if (evt.deliveredAt || evt.consumedAt) {
+      rec.delivered = Boolean(evt.deliveredAt);
+      if (evt.deliveredAt) {
+        rec.deliveryError = null;
+        if (evt.deliveredVia) rec.deliveredVia = evt.deliveredVia;
+      }
+      return;
+    }
     if (now() - (rec.finishedAt || now()) > rec.maxWakeWaitMs) {
       rec.deliveryError = "wake_timeout";
       return;
     }
     let state = "";
+    let stateErr = null;
     try {
-      state = await getState(rec.transport, rec.conversationId);
-    } catch {
+      state = String((await getState(rec.transport, rec.conversationId)) || "").trim();
+    } catch (err) {
       state = "";
+      stateErr = err;
+    }
+    if (isWakeStale(rec)) return;
+    const knownStates = new Set([
+      "RUN_STATE_RUNNING",
+      "RUN_STATE_CANCELLING",
+      "RUN_STATE_IDLE",
+    ]);
+    if (!state || !knownStates.has(state)) {
+      // Unknown/errored conversation state must never be treated as IDLE.
+      rec.deliveryError = stateErr ? "state_unavailable" : "state_unknown";
+      schedulePump(rec);
+      return;
     }
     const running = state === "RUN_STATE_RUNNING" || state === "RUN_STATE_CANCELLING";
     const overdue = running && now() - (rec.finishedAt || now()) >= rec.forceWakeAfterMs;
-    if (!running || overdue) {
-      let res;
+    if (running && !overdue) {
+      rec.deliveryError = "waiting_hook_or_idle";
+      schedulePump(rec);
+      return;
+    }
+
+    // Atomically claim the event before sending so a concurrent hook drain
+    // cannot deliver the same notification twice.
+    let claimed = null;
+    let claimId = null;
+    if (rec.eventId) {
       try {
-        res = await send(
-          { conversationId: rec.conversationId, title: rec.title, content: inbox.format(evt) },
-          rec.transport
-        );
+        claimed = await inbox.claim(rec.eventId, "agentapi-wake", {
+          now: now(),
+          claimTtlMs: WAKE_CLAIM_TTL_MS,
+          ttlMs: WAKE_CLAIM_TTL_MS,
+        });
       } catch (err) {
-        res = { ok: false, error: String(err?.message || err) };
+        log(`[agent-commander] inbox claim failed: ${err?.message || err}`);
+        claimed = null;
       }
-      const latest = rec.eventId ? inbox.get(rec.eventId) : null;
-      if (latest && (latest.deliveredAt || latest.consumedAt)) {
-        rec.delivered = Boolean(latest.deliveredAt);
+      if (isWakeStale(rec)) {
+        const pendingClaimId = claimed && claimed.deliveryClaimId;
+        if (pendingClaimId) await releaseInboxClaim(rec, pendingClaimId);
         return;
       }
-      if (res && res.ok) {
+      if (!claimed) {
+        let latest = null;
+        try {
+          latest = inbox.get(rec.eventId);
+        } catch {}
+        if (latest && (latest.deliveredAt || latest.consumedAt)) {
+          rec.delivered = Boolean(latest.deliveredAt);
+          rec.deliveryError = null;
+          if (latest.deliveredAt && latest.deliveredVia) {
+            rec.deliveredVia = latest.deliveredVia;
+          }
+          return;
+        }
+        if (!latest) {
+          rec.deliveryError = "event_missing";
+          return;
+        }
+        // Another channel (hook) is actively delivering: wait, never send.
+        rec.deliveryError = "delivery_in_progress";
+        schedulePump(rec);
+        return;
+      }
+      claimId = claimed.deliveryClaimId || null;
+    }
+
+    // Re-check the event after claiming (observe may consume while awaiting).
+    if (rec.eventId) {
+      let latest = null;
+      try {
+        latest = inbox.get(rec.eventId);
+      } catch {}
+      if (isWakeStale(rec) || !latest || latest.deliveredAt || latest.consumedAt) {
+        if (claimId) await releaseInboxClaim(rec, claimId);
+        if (latest && (latest.deliveredAt || latest.consumedAt)) {
+          rec.delivered = Boolean(latest.deliveredAt);
+          rec.deliveryError = null;
+        }
+        return;
+      }
+    }
+    if (isWakeStale(rec)) {
+      if (claimId) await releaseInboxClaim(rec, claimId);
+      return;
+    }
+    rec.delivering = true;
+    let res;
+    try {
+      res = await send(
+        { conversationId: rec.conversationId, title: rec.title, content: inbox.format(evt) },
+        rec.transport
+      );
+    } catch (err) {
+      res = { ok: false, error: String(err?.message || err) };
+    } finally {
+      rec.delivering = false;
+    }
+    if (rec.eventId) {
+      let latest = null;
+      try {
+        latest = inbox.get(rec.eventId);
+      } catch {}
+      if (latest && (latest.deliveredAt || latest.consumedAt)) {
+        if (claimId) await releaseInboxClaim(rec, claimId);
+        rec.delivered = Boolean(latest.deliveredAt);
+        rec.deliveryError = null;
+        if (latest.deliveredAt && latest.deliveredVia) {
+          rec.deliveredVia = latest.deliveredVia;
+        }
+        return;
+      }
+    }
+    if (res && res.ok === true) {
+      let recorded = true;
+      if (rec.eventId) recorded = await ackInboxDelivery(rec, claimId);
+      if (recorded) {
         rec.delivered = true;
         rec.deliveryError = null;
         rec.deliveredVia = "agentapi-wake";
-        safeMark(rec.eventId, { deliveredAt: new Date(now()).toISOString(), deliveredVia: "agentapi-wake" });
         return;
       }
-      rec.deliveryError = res?.error || "send_failed";
-      const errorBrief = String(rec.deliveryError).replace(/\s+/g, " ").trim().slice(0, 200);
-      safeTrace({
-        kind: "submit",
-        from: "agentapi-wake",
-        to: rec.conversationId || "",
-        ...(rec.key ? { jobKey: rec.key } : {}),
-        ...(rec.conversationId ? { conversationId: rec.conversationId } : {}),
-        status: "failed",
-        summary: `唤醒投递失败：${errorBrief}`,
-        delivery: { via: "agentapi-wake", state: "pending" },
-        meta: {
-          error: errorBrief,
-          ...(rec.jobId ? { jobId: rec.jobId } : {}),
-        },
-      });
-    } else {
-      rec.deliveryError = "waiting_hook_or_idle";
+      let latest = null;
+      try {
+        latest = rec.eventId ? inbox.get(rec.eventId) : null;
+      } catch {}
+      if (latest && (latest.deliveredAt || latest.consumedAt)) {
+        rec.delivered = Boolean(latest.deliveredAt);
+        rec.deliveryError = null;
+        return;
+      }
+      rec.deliveryError = "ack_failed";
+      schedulePump(rec);
+      return;
     }
-    rec.pumpTimer = schedule(() => {
-      rec.pumpTimer = null;
-      void runWake(rec);
-    }, rec.pumpIntervalMs);
-    if (rec.pumpTimer && rec.pumpTimer.unref) rec.pumpTimer.unref();
+
+    // Explicit send failure/timeout: roll back the claim so the event stays
+    // pending for the hook or a later pump attempt.
+    if (claimId) await releaseInboxClaim(rec, claimId);
+    if (isWakeStale(rec)) return;
+    rec.deliveryError = res?.error || res?.reason || "send_failed";
+    const errorBrief = String(rec.deliveryError).replace(/\s+/g, " ").trim().slice(0, 200);
+    safeTrace({
+      kind: "submit",
+      from: "agentapi-wake",
+      to: rec.conversationId || "",
+      ...(rec.key ? { jobKey: rec.key } : {}),
+      ...(rec.conversationId ? { conversationId: rec.conversationId } : {}),
+      status: "failed",
+      summary: `唤醒投递失败：${errorBrief}`,
+      delivery: { via: "agentapi-wake", state: "pending" },
+      meta: {
+        error: errorBrief,
+        ...(rec.jobId ? { jobId: rec.jobId } : {}),
+      },
+    });
+    schedulePump(rec);
   }
 
   async function finalize(rec, snapshot) {
@@ -1045,15 +1624,81 @@ export function createWakeManager(deps = {}) {
       rec.timer = null;
     }
     if (!rec.detected) {
-      if (!rec.observed) {
-        markJob(rec, "expired", { reason: rec.timedOut ? "timeout" : "not_detected" });
+      if (rec.observed) {
+        if (isCurrentRec(rec)) {
+          safeConsume(rec.eventId, "observe-before-finalize");
+          markJob(rec, "observed", { reason: "observed" });
+          safeReleaseLease(rec);
+          traceComplete(rec, "observed", "任务结果已被读取，无需通知");
+        }
+        return;
       }
-      safeReleaseLease(rec);
-      traceComplete(
-        rec,
-        rec.timedOut ? "timeout" : rec.observed ? "observed" : "not_detected",
-        rec.timedOut ? "任务等待超时，未检测到完工" : "未检测到任务完工快照"
+      if (!isCurrentRec(rec)) return;
+      const shouldNotify = Boolean(
+        rec.timedOut || rec.pollExhausted || rec.waitingPermission
       );
+      if (!shouldNotify) {
+        // Plain idle give-up (no running/increase/tail change): keep legacy
+        // silent expiry semantics.
+        markJob(rec, "expired", { reason: "not_detected" });
+        safeReleaseLease(rec);
+        traceComplete(rec, "not_detected", "未检测到任务完工快照");
+        return;
+      }
+      const lastState = String(snapshot?.state || "").trim().toLowerCase();
+      const waitingPermission =
+        lastState === "waiting_permission" ||
+        snapshot?.hasPendingPermission === true ||
+        Boolean(rec.waitingPermission);
+      let status;
+      let reason;
+      let preview;
+      if (rec.pollExhausted) {
+        status = "timeout";
+        reason = "poll_exhausted";
+        preview = `轮询连续失败 ${rec.errors} 次，最后错误：${rec.lastError || "unknown"}`;
+      } else if (waitingPermission) {
+        status = "blocked";
+        reason = "waiting_permission_timeout";
+        preview = "任务持续等待授权至超时，请总指挥检查/授权";
+      } else {
+        status = "timeout";
+        reason = "timeout";
+        preview = `等待超过 maxWaitMs=${rec.maxWaitMs}ms 未检测到完工快照`;
+      }
+      traceComplete(rec, status, preview);
+      let event = null;
+      try {
+        event = inbox.appendEvent({
+          conversationId: rec.conversationId,
+          worker: rec.worker,
+          workerLabel: rec.profile.label,
+          role: rec.profile.role,
+          jobId: rec.jobId,
+          jobKey: rec.key,
+          sessionId: rec.sessionId,
+          status,
+          exitCode: null,
+          preview,
+        });
+        rec.eventId = event?.id || null;
+      } catch (err) {
+        log(`[agent-commander] inbox append failed: ${err?.message || err}`);
+      }
+      rec.fallbackEvent = {
+        id: null,
+        conversationId: rec.conversationId,
+        worker: rec.worker,
+        workerLabel: rec.profile.label,
+        role: rec.profile.role,
+        jobId: rec.jobId,
+        status,
+        exitCode: null,
+        preview,
+      };
+      markJob(rec, "expired", { reason });
+      safeReleaseLease(rec);
+      scheduleWakePump(rec, rec.wakeDelayMs);
       return;
     }
 
@@ -1070,10 +1715,11 @@ export function createWakeManager(deps = {}) {
     const exitCode = rec.kind === "cli" && snapshot ? snapshot.exitCode ?? null : null;
     let preview = buildPreview(rec.kind, snapshot);
 
-    // Gemini web tool_limit auto-continue: hard-signal only (state/hasToolLimit),
-    // gated by config, repetition/max limits, and an optional goal-vs-output judge.
+    // Gemini web tool_limit auto-continue: structured signal only, gated by
+    // config, repetition/max limits, and an optional goal-vs-output judge.
     if (!rec.observed && !rec.timedOut && toolLimitSignal) {
       const toolLimit = await handleToolLimitAutoContinue(rec, snapshot, preview);
+      if (stopIfStale(rec)) return;
       if (toolLimit && toolLimit.continued) {
         // Re-armed with the same key; do not wake the Commander early.
         return;
@@ -1095,6 +1741,7 @@ export function createWakeManager(deps = {}) {
       ) {
         const judgeStarted = Date.now();
         const judgeRes = await runAutoGateJudge(rec, preview);
+        if (stopIfStale(rec)) return;
         const judgeDurationMs = Math.max(0, Date.now() - judgeStarted);
         const gateStatus =
           judgeRes.ok === false
@@ -1121,6 +1768,7 @@ export function createWakeManager(deps = {}) {
           sendFixHook
         ) {
           const retry = await tryAutoRetry(rec, judgeRes);
+          if (stopIfStale(rec)) return;
           if (retry.ok) {
             // Re-armed with the same key; do not wake the Commander early.
             return;
@@ -1135,10 +1783,12 @@ export function createWakeManager(deps = {}) {
       }
     }
 
+    if (stopIfStale(rec)) return;
     traceComplete(rec, rec.timedOut ? "timeout" : status, preview || `任务结束（${status}）`, {
       exitCode,
     });
 
+    if (stopIfStale(rec)) return;
     let event = null;
     try {
       event = inbox.appendEvent({
@@ -1153,7 +1803,7 @@ export function createWakeManager(deps = {}) {
         exitCode,
         preview,
       });
-      rec.eventId = event.id;
+      rec.eventId = event?.id || null;
     } catch (err) {
       log(`[agent-commander] inbox append failed: ${err?.message || err}`);
     }
@@ -1177,12 +1827,7 @@ export function createWakeManager(deps = {}) {
     }
     markJob(rec, rec.timedOut ? "expired" : "done", rec.timedOut ? { reason: "timeout" } : {});
     safeReleaseLease(rec);
-    if (!rec.armed) return;
-    rec.pumpTimer = schedule(() => {
-      rec.pumpTimer = null;
-      void runWake(rec);
-    }, rec.wakeDelayMs);
-    if (rec.pumpTimer && rec.pumpTimer.unref) rec.pumpTimer.unref();
+    scheduleWakePump(rec, rec.wakeDelayMs);
   }
 
   function arm(params = {}) {
@@ -1236,10 +1881,28 @@ export function createWakeManager(deps = {}) {
       ? "antigravity_wake_unavailable"
       : "conversation_not_detected";
     const profile = params.profile || profileOf(params.worker);
+    const rawJobId = params.jobId ? String(params.jobId) : null;
+    const hasExplicitAdapterJobId = Object.prototype.hasOwnProperty.call(
+      params,
+      "adapterJobId"
+    );
+    const adapterJobId = hasExplicitAdapterJobId
+      ? params.adapterJobId
+        ? String(params.adapterJobId)
+        : null
+      : deriveAdapterJobId(rawJobId);
+    const rawLeaseTtl = Number(params.leaseTtlMs);
+    const leaseTtlMs =
+      Number.isFinite(rawLeaseTtl) && rawLeaseTtl > 0 ? rawLeaseTtl : 30 * 60 * 1000;
+    const ownerInstanceId =
+      (typeof params.ownerInstanceId === "string" && params.ownerInstanceId.trim()) ||
+      (typeof deps.ownerInstanceId === "string" && deps.ownerInstanceId.trim()) ||
+      null;
     const rec = {
       key: String(params.key || `${params.worker}:${params.jobId || now()}`),
       worker: String(params.worker || "unknown"),
-      jobId: params.jobId ? String(params.jobId) : null,
+      jobId: rawJobId,
+      adapterJobId,
       sessionId: params.sessionId ? String(params.sessionId) : null,
       targetId: params.targetId ? String(params.targetId) : null,
       urlContains: params.urlContains ? String(params.urlContains) : null,
@@ -1260,6 +1923,7 @@ export function createWakeManager(deps = {}) {
       maxWakeWaitMs,
       forceWakeAfterMs,
       idleGiveUpMs: Math.max(1000, Number(params.idleGiveUpMs) || 120000),
+      leaseTtlMs,
       goal: typeof params.goal === "string" ? params.goal : "",
       cwd: typeof params.cwd === "string" ? params.cwd : "",
       autoRetryCount: Math.max(0, Math.floor(Number(params.autoRetryCount) || 0)),
@@ -1268,8 +1932,13 @@ export function createWakeManager(deps = {}) {
         typeof params.lastToolLimitTail === "string" ? params.lastToolLimitTail : "",
       createdAt: params.createdAt || new Date().toISOString(),
       persist: params.persist !== false,
+      ownerInstanceId,
       startedAt: now(),
       finishedAt: null,
+      generation: ++generationSeq,
+      closed: false,
+      cancelled: false,
+      superseded: false,
       done: false,
       detected: false,
       delivered: false,
@@ -1278,6 +1947,9 @@ export function createWakeManager(deps = {}) {
       deliveryError: null,
       deliveredVia: null,
       timedOut: false,
+      waitingPermission: false,
+      pollExhausted: false,
+      lastError: null,
       sawRunning: false,
       errors: 0,
       eventId: null,
@@ -1286,6 +1958,32 @@ export function createWakeManager(deps = {}) {
       pumpTimer: null,
       finalSnapshot: null,
     };
+
+    // Supersede overlapping active monitors: the same key re-armed while
+    // active, or another active record for the same worker + non-empty
+    // sessionId (a new dispatch replaced that job). A rearm after the old
+    // record finished (done=true) just cancels any leftover timers; its job
+    // state is owned by the new persistJob below.
+    for (const old of Array.from(records.values())) {
+      if (old === rec) continue;
+      if (old.key === rec.key) {
+        if (old.timer) {
+          unschedule(old.timer);
+          old.timer = null;
+        }
+        if (old.pumpTimer) {
+          unschedule(old.pumpTimer);
+          old.pumpTimer = null;
+        }
+        if (!old.done) supersedeRecord(old);
+        continue;
+      }
+      if (old.done || old.worker !== rec.worker) continue;
+      const nextSession = String(rec.sessionId || "").trim();
+      const oldSession = String(old.sessionId || "").trim();
+      if (!nextSession || !oldSession || nextSession !== oldSession) continue;
+      supersedeRecord(old);
+    }
     records.set(rec.key, rec);
     if (!armed) {
       rec.done = true;
@@ -1302,28 +2000,48 @@ export function createWakeManager(deps = {}) {
     const tick = async () => {
       rec.timer = null;
       if (rec.done) return;
+      if (isWakeStale(rec)) return;
+      safeRenewLease(rec);
+      safeTouchJob(rec);
       if (now() - rec.startedAt > rec.maxWaitMs) {
         rec.timedOut = true;
         return finalize(rec, rec.finalSnapshot);
       }
       let snap;
+      const ctx = {
+        key: rec.key,
+        worker: rec.worker,
+        jobId: rec.adapterJobId || rec.jobId,
+        adapterJobId: rec.adapterJobId,
+        sessionId: rec.sessionId,
+        targetId: rec.targetId,
+        urlContains: rec.urlContains,
+        conversationId: rec.conversationId,
+      };
       try {
-        snap = await rec.poll();
+        snap = await rec.poll(ctx);
+        if (rec.done || isWakeStale(rec)) return;
         rec.errors = 0;
       } catch (err) {
+        if (rec.done || isWakeStale(rec)) return;
         rec.errors += 1;
         rec.lastError = String(err?.message || err);
         if (rec.errors >= (rec.kind === "web" ? 3 : 5)) {
+          rec.pollExhausted = true;
           rec.timedOut = true;
           return finalize(rec, rec.finalSnapshot);
         }
       }
+      if (rec.done || isWakeStale(rec)) return;
       if (snap && typeof snap === "object") {
-        if (isForeignSessionSnapshot(rec.sessionId, snap)) {
+        const snapWaiting =
+          snap.state === "waiting_permission" || snap.hasPendingPermission === true;
+        if (rec.kind === "web" && isForeignSessionSnapshot(rec.sessionId, snap)) {
           rec.timer = schedule(tick, rec.pollMs);
           if (rec.timer && rec.timer.unref) rec.timer.unref();
           return;
         }
+        rec.waitingPermission = snapWaiting;
         rec.finalSnapshot = snap;
         if (rec.kind === "web") {
           const inProgress = isTransientWebState(snap);

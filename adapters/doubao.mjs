@@ -397,27 +397,65 @@ export async function resolveDoubaoWsUrl(deps = {}) {
   if (env.DOUBAO_WS_URL) return env.DOUBAO_WS_URL;
 
   const exists = typeof d.fileExists === "function" ? d.fileExists : (p) => fs.existsSync(p);
-  const portFile = d.activePortPath || resolveDoubaoActivePortPath(env);
-  if (exists(portFile)) {
-    const lines = fs
-      .readFileSync(portFile, "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length >= 2) {
-      const wsPath = lines[1].startsWith("/") ? lines[1] : `/${lines[1]}`;
-      return `ws://127.0.0.1:${lines[0]}${wsPath}`;
-    }
-  }
-
+  const activePortPath = d.activePortPath || resolveDoubaoActivePortPath(env);
   const cfg =
-    typeof d.readDoubaoConfig === "function" ? d.readDoubaoConfig() : readDoubaoConfig(env);
+    typeof d.readDoubaoConfig === "function" ? d.readDoubaoConfig(env) : readDoubaoConfig(env);
   const port =
     Number.isFinite(Number(d.port)) && Number(d.port) > 0
       ? Math.floor(Number(d.port))
       : getDoubaoCdpPort(env, cfg);
+  const exePath = d.exePath || env.DOUBAO_EXE || DEFAULT_DOUBAO_EXE;
+  const flightKey = `${port}|${exePath}|${activePortPath}`;
+  const pending = doubaoWsResolveInFlight.get(flightKey);
+  if (pending) return pending;
+  const promise = resolveDoubaoWsUrlUncached(d, {
+    env,
+    exists,
+    activePortPath,
+    cfg,
+    port,
+    exePath,
+  });
+  doubaoWsResolveInFlight.set(flightKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (doubaoWsResolveInFlight.get(flightKey) === promise) {
+      doubaoWsResolveInFlight.delete(flightKey);
+    }
+  }
+}
+
+const doubaoWsResolveInFlight = new Map();
+
+async function resolveDoubaoWsUrlUncached(d, ctx) {
+  const { env, exists, activePortPath, cfg, port, exePath } = ctx;
   const probe =
     typeof d.probeDoubaoHttp === "function" ? d.probeDoubaoHttp : probeDoubaoHttp;
+
+  // A stale DevToolsActivePort file from a crashed instance must never be
+  // returned without proving that its port is actually alive.
+  const probeActivePortFile = async () => {
+    try {
+      if (!exists(activePortPath)) return null;
+      const lines = fs
+        .readFileSync(activePortPath, "utf8")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length < 2) return null;
+      const filePort = Number(lines[0]);
+      if (!Number.isFinite(filePort) || filePort <= 0) return null;
+      const live = await probe(Math.floor(filePort));
+      return live || null;
+    } catch {
+      return null;
+    }
+  };
+
+  const fromPortFile = await probeActivePortFile();
+  if (fromPortFile) return fromPortFile;
+
   const existing = await probe(port);
   if (existing) return existing;
 
@@ -427,79 +465,158 @@ export async function resolveDoubaoWsUrl(deps = {}) {
     d.autoRestartWithCdp !== undefined
       ? Boolean(d.autoRestartWithCdp)
       : resolveDoubaoAutoRestart(env, cfg);
-  const exePath = d.exePath || env.DOUBAO_EXE || DEFAULT_DOUBAO_EXE;
   const exeExists =
     d.exeExists !== undefined ? Boolean(d.exeExists) : Boolean(exists(exePath));
-  if (autoLaunch && exeExists) {
-    const isRunningFn =
-      typeof d.isDoubaoRunning === "function"
-        ? d.isDoubaoRunning
-        : () => isDoubaoRunning(d.execFileSync || execFileSync);
+  const endpointError = () =>
+    new Error(
+      `Doubao CDP endpoint not reachable. Start Doubao with: "${exePath}" --remote-debugging-port=${port} (or set DOUBAO_WS_URL).`
+    );
+  if (!(autoLaunch && exeExists)) throw endpointError();
+
+  const isRunningFn =
+    typeof d.isDoubaoRunning === "function"
+      ? d.isDoubaoRunning
+      : () => isDoubaoRunning(d.execFileSync || execFileSync);
+  const launchFn =
+    typeof d.launchDoubaoDetached === "function"
+      ? d.launchDoubaoDetached
+      : (exe, p) => launchDoubaoDetached(exe, p, d.execFileSync || execFileSync);
+  const sleepFn = typeof d.sleep === "function" ? d.sleep : sleep;
+  const waitForWs =
+    typeof d.waitForDoubaoWs === "function"
+      ? d.waitForDoubaoWs
+      : (p, timeout) =>
+          waitForDoubaoWs(p, timeout, {
+            probeDoubaoHttp: probe,
+            sleep: sleepFn,
+            now: d.now,
+            cdpPollMs: d.cdpPollMs ?? d.pollMs,
+          });
+  const restartDeps = {
+    ...(d.restartDeps && typeof d.restartDeps === "object" ? d.restartDeps : {}),
+  };
+  const assignIf = (key, value) => {
+    if (value !== undefined) restartDeps[key] = value;
+  };
+  assignIf("platform", d.platform);
+  assignIf("execFileSync", d.execFileSync);
+  assignIf("launchDoubaoDetached", d.launchDoubaoDetached);
+  assignIf("probeDoubaoHttp", d.probeDoubaoHttp);
+  assignIf("isDoubaoRunning", d.isDoubaoRunning);
+  assignIf("waitForDoubaoWs", d.waitForDoubaoWs);
+  assignIf("sleep", d.sleep);
+  assignIf("now", d.now);
+  assignIf("stopTimeoutMs", d.stopTimeoutMs);
+  assignIf("cdpTimeoutMs", d.cdpTimeoutMs);
+  assignIf("processPollMs", d.processPollMs);
+  assignIf("cdpPollMs", d.cdpPollMs);
+  const restartFn =
+    typeof d.restartDoubaoWithCdp === "function" ? d.restartDoubaoWithCdp : restartDoubaoWithCdp;
+  const withLock =
+    typeof d.withOperationLock === "function" ? d.withOperationLock : withOperationLock;
+
+  return await withLock("doubao-cdp-launch", async () => {
+    // Re-probe under the cross-process lock: another process may have started
+    // (or restarted) Doubao between our first probe and acquiring the lock.
+    const fromFileInLock = await probeActivePortFile();
+    if (fromFileInLock) return fromFileInLock;
+    const existingInLock = await probe(port);
+    if (existingInLock) return existingInLock;
+
     if (await isRunningFn()) {
-      if (autoRestart) {
-        const restartDeps = {
-          ...(d.restartDeps && typeof d.restartDeps === "object" ? d.restartDeps : {}),
-        };
-        const assignIf = (key, value) => {
-          if (value !== undefined) restartDeps[key] = value;
-        };
-        assignIf("platform", d.platform);
-        assignIf("execFileSync", d.execFileSync);
-        assignIf("launchDoubaoDetached", d.launchDoubaoDetached);
-        assignIf("probeDoubaoHttp", d.probeDoubaoHttp);
-        assignIf("isDoubaoRunning", d.isDoubaoRunning);
-        assignIf("waitForDoubaoWs", d.waitForDoubaoWs);
-        assignIf("sleep", d.sleep);
-        assignIf("now", d.now);
-        assignIf("stopTimeoutMs", d.stopTimeoutMs);
-        assignIf("cdpTimeoutMs", d.cdpTimeoutMs);
-        assignIf("processPollMs", d.processPollMs);
-        assignIf("cdpPollMs", d.cdpPollMs);
-        const restartFn =
-          typeof d.restartDoubaoWithCdp === "function"
-            ? d.restartDoubaoWithCdp
-            : restartDoubaoWithCdp;
-        try {
-          const ws = await restartFn(exePath, port, restartDeps);
-          if (ws) return ws;
-        } catch (err) {
-          throw new Error(
-            `Doubao is already running without CDP port ${port}; auto-restart failed: ${String(
-              err?.message || err
-            )}. Exit Doubao completely (including system tray) and retry.`
-          );
-        }
+      if (!autoRestart) {
+        throw new Error(
+          `Doubao is already running without CDP port ${port}. Exit Doubao completely (including system tray) and retry.`
+        );
       }
-      throw new Error(
-        `Doubao is already running without CDP port ${port}. Exit Doubao completely (including system tray) and retry.`
-      );
+      try {
+        const ws = await restartFn(exePath, port, restartDeps);
+        if (ws) return ws;
+        throw new Error("auto-restart returned no websocket URL");
+      } catch (err) {
+        throw new Error(
+          `Doubao is already running without CDP port ${port}; auto-restart failed: ${String(
+            err?.message || err
+          )}. Exit Doubao completely (including system tray) and retry.`
+        );
+      }
     }
-    const launchFn =
-      typeof d.launchDoubaoDetached === "function"
-        ? d.launchDoubaoDetached
-        : (exe, p) => launchDoubaoDetached(exe, p, d.execFileSync || execFileSync);
+
     await Promise.resolve(launchFn(exePath, port));
-    const sleepFn = typeof d.sleep === "function" ? d.sleep : sleep;
-    const waitForWs =
-      typeof d.waitForDoubaoWs === "function"
-        ? d.waitForDoubaoWs
-        : (p, timeout) =>
-            waitForDoubaoWs(p, timeout, {
-              probeDoubaoHttp: probe,
-              sleep: sleepFn,
-              now: d.now,
-              cdpPollMs: d.cdpPollMs ?? d.pollMs,
-            });
     const launchedWs = await waitForWs(port, 15000);
     if (launchedWs) return launchedWs;
-  }
-
-  throw new Error(
-    `Doubao CDP endpoint not reachable. Start Doubao with: "${exePath}" --remote-debugging-port=${port} (or set DOUBAO_WS_URL).`
-  );
+    throw endpointError();
+  });
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const DOUBAO_NAV_ACTIONS = new Set(["open_conversation", "new_chat", "open_workspace"]);
+
+function hasNonEmptyId(value) {
+  return value !== undefined && value !== null && String(value).trim() !== "";
+}
+
+function extractDoubaoUrlPathname(url) {
+  const raw = String(url || "");
+  if (!raw) return "";
+  try {
+    return new URL(raw).pathname || "";
+  } catch {
+    const m = raw.match(/^[a-zA-Z][\w+.-]*:\/\/[^/]*(\/[^?#]*)?/);
+    return m ? m[1] || "/" : "";
+  }
+}
+
+function parseDoubaoTargetIds(url) {
+  const raw = String(url || "");
+  const sessionMatch = raw.match(/\/chat\/(\d+)(?:[/?#]|$)/);
+  const workspaceMatch = raw.match(/\/chat\/workspace\/([^/?#]+)/);
+  return {
+    sessionId: sessionMatch ? sessionMatch[1] : null,
+    workspaceId: workspaceMatch ? workspaceMatch[1] : null,
+  };
+}
+
+function targetMatchesDoubaoExpect(result, expect = {}) {
+  if (!result || typeof result !== "object") return false;
+  const url = typeof result.url === "string" ? result.url : "";
+  const parsed = parseDoubaoTargetIds(url);
+  const actualSession = url
+    ? parsed.sessionId
+    : hasNonEmptyId(result.sessionId)
+    ? String(result.sessionId).trim()
+    : null;
+  const actualWorkspace = url
+    ? parsed.workspaceId
+    : hasNonEmptyId(result.workspaceId)
+    ? String(result.workspaceId).trim()
+    : null;
+  if (
+    expect.expectSessionId !== undefined &&
+    String(actualSession || "") !== String(expect.expectSessionId)
+  ) {
+    return false;
+  }
+  if (
+    expect.expectWorkspaceId !== undefined &&
+    String(actualWorkspace || "") !== String(expect.expectWorkspaceId)
+  ) {
+    return false;
+  }
+  const pathname = extractDoubaoUrlPathname(url);
+  const plainChat = pathname === "/chat" || pathname === "/chat/";
+  if (expect.rejectSessionId !== undefined) {
+    if (
+      !plainChat &&
+      (!actualSession || String(actualSession) === String(expect.rejectSessionId))
+    ) {
+      return false;
+    }
+  }
+  if (expect.expectPlainChat && !plainChat) return false;
+  return true;
+}
 
 function summarizeControl(data) {
   if (!data || typeof data !== "object") return data;
@@ -538,6 +655,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     "launchDoubaoDetached",
     "waitForDoubaoWs",
     "sleep",
+    "now",
     "autoLaunch",
     "autoRestartWithCdp",
     "stopTimeoutMs",
@@ -547,6 +665,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     "fileExists",
     "exeExists",
     "readDoubaoConfig",
+    "withOperationLock",
   ]) {
     if (deps[key] !== undefined && injectedWsDeps[key] === undefined) {
       injectedWsDeps[key] = deps[key];
@@ -560,6 +679,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
+  const now = typeof deps.now === "function" ? deps.now : Date.now;
   const runOperationLock =
     typeof deps.withOperationLock === "function" ? deps.withOperationLock : withOperationLock;
 
@@ -584,10 +704,10 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
   }
 
   async function waitForReady(target, expect = {}, timeoutMs = 8000) {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = now() + timeoutMs;
     const fnSrc = read(controlScriptPath);
     let last = null;
-    while (Date.now() < deadline) {
+    while (now() < deadline) {
       try {
         last = await evaluate(
           cdp,
@@ -609,20 +729,51 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     const wsId = data?.workspaceId ?? data?.projectId ?? args?.workspaceId ?? args?.projectId;
     if (
       (action === "open_workspace" || action === "new_chat") &&
-      wsId !== undefined &&
-      wsId !== null &&
-      String(wsId).trim() !== ""
+      hasNonEmptyId(wsId)
     ) {
-      expect.expectWorkspaceId = wsId;
-    } else if (
-      action === "open_conversation" &&
-      (args?.sessionId || args?.conversationId || data?.sessionId)
-    ) {
-      expect.expectSessionId = args?.sessionId || args?.conversationId || data?.sessionId;
+      expect.expectWorkspaceId = String(wsId).trim();
+    } else if (action === "open_conversation") {
+      const sid = args?.sessionId || args?.conversationId || data?.sessionId;
+      if (hasNonEmptyId(sid)) expect.expectSessionId = String(sid).trim();
     } else if (action === "new_chat") {
-      expect.expectPlainChat = true;
+      // A pure new-chat click may stay on /chat/ or immediately redirect to
+      // /chat/<newSessionId>. Accept either, but never the old conversation.
+      if (hasNonEmptyId(data?.previousSessionId)) {
+        expect.rejectSessionId = String(data.previousSessionId).trim();
+      }
     }
     return expect;
+  }
+
+  function controlNotReady(data, ready) {
+    const merged =
+      ready && typeof ready === "object"
+        ? {
+            ...(data && typeof data === "object" ? data : {}),
+            url: ready.url ?? data?.url ?? null,
+            sessionId:
+              ready.sessionId !== undefined ? ready.sessionId : data?.sessionId ?? null,
+            workspaceId:
+              ready.workspaceId !== undefined ? ready.workspaceId : data?.workspaceId ?? null,
+            ready: ready.ready === true,
+            editorReady: ready.editorReady === true,
+          }
+        : {
+            ...(data && typeof data === "object" ? data : {}),
+            url: data?.url ?? null,
+            sessionId: data?.sessionId ?? null,
+            workspaceId: data?.workspaceId ?? null,
+            ready: data?.ready === true,
+            editorReady: data?.editorReady === true,
+          };
+    return {
+      ...merged,
+      ok: false,
+      error: "control_not_ready",
+      url: merged.url ?? null,
+      sessionId: merged.sessionId ?? null,
+      workspaceId: merged.workspaceId ?? null,
+    };
   }
 
   async function finishControl(action, args, target) {
@@ -646,36 +797,54 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
         ok: true,
         navigating: true,
         url: ready?.url,
-        sessionId: ready?.sessionId || null,
-        workspaceId: ready?.workspaceId || null,
+        sessionId: ready?.sessionId ?? null,
+        workspaceId: ready?.workspaceId ?? null,
         ready: ready?.ready === true,
         editorReady: ready?.editorReady === true,
       };
     }
-    if (data && data.ok !== false) {
-      const needsReadyWait =
-        data.navigating === true ||
-        data.editorReady === false ||
-        data.ready === false ||
-        ((action === "open_workspace" || action === "open_conversation" || action === "new_chat") &&
-          data.editorReady === undefined);
-      if (needsReadyWait) {
-        const expect = expectedReadyFor(action, args, data);
-        const ready = await waitForReady(target, expect, 8000);
-        if (ready) {
-          data = {
-            ...data,
-            navigating: false,
-            ready: ready.ready === true,
-            editorReady: ready.ready === true || ready.editorReady === true,
-            url: ready.url || data.url,
-            sessionId: ready.sessionId || data.sessionId || null,
-            workspaceId: ready.workspaceId || data.workspaceId || null,
-          };
-        }
-      }
+    if (!data || typeof data !== "object") {
+      return { ok: false, error: "control_not_ready", url: null, sessionId: null, workspaceId: null };
     }
-    return data;
+    if (data.ok === false) return data;
+    if (!DOUBAO_NAV_ACTIONS.has(action)) return data;
+
+    let expect = expectedReadyFor(action, args, data);
+    const effectivelyReady =
+      data.ok !== false &&
+      (data.ready === true || data.editorReady === true) &&
+      data.ready !== false &&
+      data.editorReady !== false;
+    const needsReadyWait =
+      data.navigating === true ||
+      data.editorReady === false ||
+      data.ready === false ||
+      !effectivelyReady;
+    if (needsReadyWait) {
+      const ready = await waitForReady(target, expect, 8000);
+      const waitReadyOk =
+        ready &&
+        ready.ok !== false &&
+        ready.ready === true &&
+        ready.editorReady !== false;
+      if (!waitReadyOk) return controlNotReady(data, ready);
+      data = {
+        ...data,
+        navigating: false,
+        ready: true,
+        editorReady: true,
+        url: ready.url || data.url,
+        sessionId:
+          ready.sessionId !== undefined ? ready.sessionId : data.sessionId ?? null,
+        workspaceId:
+          ready.workspaceId !== undefined ? ready.workspaceId : data.workspaceId ?? null,
+      };
+      expect = expectedReadyFor(action, args, data);
+    }
+    if (!targetMatchesDoubaoExpect(data, expect)) {
+      return controlNotReady(data, null);
+    }
+    return { ...data, ok: true };
   }
 
   async function controlInternal(args = {}) {
@@ -976,6 +1145,55 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       route = wantNewChat ? "new_chat" : "stay";
     }
 
+    if (!args.dryRun) {
+      const preExpect = {};
+      if (route === "session" && sessionIdArg) {
+        preExpect.expectSessionId = sessionIdArg;
+      } else if (route === "workspace") {
+        if (!hasNonEmptyId(workspaceId)) {
+          const failure = {
+            worker: "doubao",
+            targetId: target.targetId,
+            ok: false,
+            reason: "target_not_ready",
+            error: "control_not_ready",
+            route,
+            url: null,
+            sessionId: null,
+            workspaceId: workspaceId ?? null,
+          };
+          if (controlLog.length) failure.control = controlLog;
+          return failure;
+        }
+        preExpect.expectWorkspaceId = String(workspaceId).trim();
+      } else if (route === "new_chat" && hasNonEmptyId(workspaceId)) {
+        preExpect.expectWorkspaceId = String(workspaceId).trim();
+      }
+      const preReady = await waitForReady(target, preExpect, 5000);
+      const preReadyOk =
+        preReady &&
+        preReady.ok !== false &&
+        preReady.ready === true &&
+        preReady.editorReady !== false;
+      if (!preReadyOk || !targetMatchesDoubaoExpect(preReady, preExpect)) {
+        const failure = {
+          worker: "doubao",
+          targetId: target.targetId,
+          ok: false,
+          reason: "target_not_ready",
+          error: "control_not_ready",
+          route,
+          url: preReady?.url ?? null,
+          sessionId: preReady?.sessionId ?? null,
+          workspaceId: preReady?.workspaceId ?? null,
+        };
+        if (preExpect.expectSessionId) failure.expectedSessionId = preExpect.expectSessionId;
+        if (preExpect.expectWorkspaceId) failure.expectedWorkspaceId = preExpect.expectWorkspaceId;
+        if (controlLog.length) failure.control = controlLog;
+        return failure;
+      }
+    }
+
     const options = {
       dryRun: Boolean(args.dryRun),
       clearExisting: args.clearExisting !== false,
@@ -1014,6 +1232,63 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     return await runOperationLock("doubao-ui", () => sendInternal(args));
   }
 
+  async function statusInternal(args = {}) {
+    const target = await resolveTarget(args);
+    const fnSrc = read(statusScriptPath);
+    const data = await evaluate(cdp, target.targetId, `(${fnSrc})()`, 10000);
+    const expectedSessionId = hasNonEmptyId(args.sessionId)
+      ? String(args.sessionId).trim()
+      : hasNonEmptyId(args.conversationId)
+      ? String(args.conversationId).trim()
+      : "";
+    const expectedWorkspaceId = hasNonEmptyId(args.workspaceId)
+      ? String(args.workspaceId).trim()
+      : hasNonEmptyId(args.projectId)
+      ? String(args.projectId).trim()
+      : "";
+    const actualSessionId =
+      data?.sessionId !== undefined &&
+      data?.sessionId !== null &&
+      String(data.sessionId).trim() !== ""
+        ? String(data.sessionId).trim()
+        : null;
+    const actualWorkspaceId =
+      data?.workspaceId !== undefined &&
+      data?.workspaceId !== null &&
+      String(data.workspaceId).trim() !== ""
+        ? String(data.workspaceId).trim()
+        : null;
+    if (expectedSessionId && actualSessionId !== expectedSessionId) {
+      return {
+        worker: "doubao",
+        targetId: target.targetId,
+        ok: false,
+        state: "foreign",
+        foreign: true,
+        reason: "foreign_session",
+        expectedSessionId,
+        url: data?.url ?? null,
+        sessionId: actualSessionId,
+        workspaceId: actualWorkspaceId,
+      };
+    }
+    if (expectedWorkspaceId && actualWorkspaceId !== expectedWorkspaceId) {
+      return {
+        worker: "doubao",
+        targetId: target.targetId,
+        ok: false,
+        state: "foreign",
+        foreign: true,
+        reason: "foreign_workspace",
+        expectedWorkspaceId,
+        url: data?.url ?? null,
+        sessionId: actualSessionId,
+        workspaceId: actualWorkspaceId,
+      };
+    }
+    return { worker: "doubao", targetId: target.targetId, ...data };
+  }
+
   return {
     name: "doubao",
     kind: "desktop-cdp",
@@ -1043,10 +1318,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     listTabs,
     control,
     async status(args = {}) {
-      const target = await resolveTarget(args);
-      const fnSrc = read(statusScriptPath);
-      const data = await evaluate(cdp, target.targetId, `(${fnSrc})()`, 10000);
-      return { worker: "doubao", targetId: target.targetId, ...data };
+      return await runOperationLock("doubao-ui", () => statusInternal(args));
     },
     send,
     close() {

@@ -585,3 +585,425 @@ test("resolveWorkerPolicy and applyDispatchPolicy order, empty-segment skipping,
   assert.equal(applyDispatchPolicy("plain", {}, "deepseek"), "plain");
   assert.equal(resolveWorkerPolicy({}, "doubao").enabled, true);
 });
+
+test("geminiWeb account switching fields: defaults, strict validation, save/load round-trip, lenient fallback", () => {
+  withTempConfig(({ file }) => {
+    const gw = DEFAULT_CONFIG.workers.geminiWeb;
+    assert.deepEqual(gw.accounts, []);
+    assert.deepEqual(gw.candidateAccounts, []);
+    assert.equal(gw.minQuotaPercent, 5);
+    assert.equal(gw.autoSwitchAccount, true);
+    assert.equal(Object.isFrozen(gw.accounts), true);
+    assert.equal(Object.isFrozen(gw.candidateAccounts), true);
+    assert.throws(() => {
+      gw.accounts.push(1);
+    }, TypeError);
+
+    const initial = loadConfig();
+    assert.deepEqual(initial.workers.geminiWeb.accounts, []);
+    assert.deepEqual(initial.workers.geminiWeb.candidateAccounts, []);
+    assert.equal(initial.workers.geminiWeb.minQuotaPercent, 5);
+    assert.equal(initial.workers.geminiWeb.autoSwitchAccount, true);
+
+    const accounts = [
+      2,
+      "https://gemini.google.com/u/1/app",
+      {
+        url: "https://gemini.google.com/u/3/app",
+        targetId: "TARGET-3",
+        tabId: "TAB-3",
+        accountIndex: 3,
+        index: 4,
+        id: "5",
+        label: "keep-extra-field",
+        meta: { nested: [1, 2, 3] },
+      },
+      { accountIndex: "6", index: 0 },
+      { id: "7", url: "" },
+    ];
+    const saved = saveConfig({
+      workers: {
+        geminiWeb: {
+          accounts,
+          candidateAccounts: [1, 2],
+          minQuotaPercent: 15,
+          autoSwitchAccount: false,
+        },
+      },
+    });
+    assert.deepEqual(saved.workers.geminiWeb.accounts, accounts);
+    assert.deepEqual(saved.workers.geminiWeb.candidateAccounts, [1, 2]);
+    assert.equal(saved.workers.geminiWeb.minQuotaPercent, 15);
+    assert.equal(saved.workers.geminiWeb.autoSwitchAccount, false);
+    assert.equal(saved.workers.geminiWeb.judgeBeforeContinue, true);
+
+    const disk = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(disk.workers.geminiWeb.accounts, accounts);
+    const reloaded = loadConfig();
+    assert.deepEqual(reloaded.workers.geminiWeb.accounts, accounts);
+    assert.deepEqual(reloaded.workers.geminiWeb.candidateAccounts, [1, 2]);
+    assert.equal(reloaded.workers.geminiWeb.minQuotaPercent, 15);
+    assert.equal(reloaded.workers.geminiWeb.autoSwitchAccount, false);
+
+    // Scalar forms are preserved as-is; omitted fields keep the current value.
+    const scalar = saveConfig({
+      workers: {
+        geminiWeb: {
+          accounts: 3,
+          candidateAccounts: "https://gemini.google.com/u/2/app",
+          minQuotaPercent: "22.5",
+          autoSwitchAccount: "false",
+        },
+      },
+    });
+    assert.equal(scalar.workers.geminiWeb.accounts, 3);
+    assert.equal(scalar.workers.geminiWeb.candidateAccounts, "https://gemini.google.com/u/2/app");
+    assert.equal(scalar.workers.geminiWeb.minQuotaPercent, 22.5);
+    assert.equal(scalar.workers.geminiWeb.autoSwitchAccount, false);
+
+    const objectScalar = saveConfig({
+      workers: { geminiWeb: { accounts: { tabId: "T-9", extra: { keep: 1 } } } },
+    });
+    assert.deepEqual(objectScalar.workers.geminiWeb.accounts, { tabId: "T-9", extra: { keep: 1 } });
+    assert.equal(objectScalar.workers.geminiWeb.candidateAccounts, "https://gemini.google.com/u/2/app");
+
+    const kept = saveConfig({ workers: { geminiWeb: { minQuotaPercent: 0 } } });
+    assert.deepEqual(kept.workers.geminiWeb.accounts, { tabId: "T-9", extra: { keep: 1 } });
+    assert.equal(kept.workers.geminiWeb.minQuotaPercent, 0);
+    assert.equal(kept.workers.geminiWeb.autoSwitchAccount, false);
+
+    const beforeInvalid = fs.readFileSync(file, "utf8");
+    for (const bad of [-0.1, 100.1, 101, -1, "abc", "", "   ", true, null, {}, []]) {
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { minQuotaPercent: bad } } }),
+        /Invalid config at workers\.geminiWeb\.minQuotaPercent: expected number between 0 and 100/
+      );
+    }
+    for (const bad of ["yes", "TRUE", 1, 0, null, {}, []]) {
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { autoSwitchAccount: bad } } }),
+        /Invalid config at workers\.geminiWeb\.autoSwitchAccount/
+      );
+    }
+    const badAccountValues = [
+      true,
+      null,
+      -1,
+      1.5,
+      "",
+      "   ",
+      [1, "ok", null],
+      [1, -2],
+      [1, 2.5],
+      [true],
+      [{ url: 123 }],
+      [{ targetId: 5 }],
+      [{ tabId: {} }],
+      [{ id: 7 }],
+      [{ accountIndex: -1 }],
+      [{ accountIndex: "abc" }],
+      [{ index: -0.5 }],
+      [{ index: true }],
+    ];
+    for (const bad of badAccountValues) {
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { accounts: bad } } }),
+        /Invalid config at workers\.geminiWeb\.accounts:/
+      );
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { candidateAccounts: bad } } }),
+        /Invalid config at workers\.geminiWeb\.candidateAccounts:/
+      );
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), beforeInvalid, "failed saves must not touch the file");
+    assert.equal(loadConfig().workers.geminiWeb.minQuotaPercent, 0);
+
+    // Lenient load: invalid fields fall back to defaults, valid siblings survive.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        api: { provider: "lenient-provider" },
+        workers: {
+          geminiWeb: {
+            maxToolLimitContinues: 6,
+            accounts: [{ url: 5 }],
+            candidateAccounts: true,
+            minQuotaPercent: 150,
+            autoSwitchAccount: "yes",
+          },
+        },
+      }),
+      "utf8"
+    );
+    const bumped = new Date(Date.now() + 2000);
+    fs.utimesSync(file, bumped, bumped);
+    const lenient = loadConfig();
+    assert.equal(lenient.api.provider, "lenient-provider");
+    assert.equal(lenient.workers.geminiWeb.maxToolLimitContinues, 6);
+    assert.deepEqual(lenient.workers.geminiWeb.accounts, []);
+    assert.deepEqual(lenient.workers.geminiWeb.candidateAccounts, []);
+    assert.equal(lenient.workers.geminiWeb.minQuotaPercent, 5);
+    assert.equal(lenient.workers.geminiWeb.autoSwitchAccount, true);
+  });
+});
+
+test("corrupt config JSON: explicit error, last-known-good, saveConfig backup + refusal, repair resumes", () => {
+  // No last-known-good: parse errors and non-object roots must throw, never default.
+  withTempConfig(({ dir, file }) => {
+    const secret = "sk-corrupt-file-secret-123456";
+    const broken = Buffer.from(`{"api":{"apiKey":"${secret}","provider":"x"`, "utf8");
+    fs.writeFileSync(file, broken);
+    assert.throws(
+      () => loadConfig(),
+      (err) =>
+        err.code === "CONFIG_PARSE_ERROR" &&
+        err.message.includes(file) &&
+        /invalid|parse/i.test(err.message) &&
+        !err.message.includes(secret)
+    );
+    fs.writeFileSync(file, "[1,2,3]");
+    assert.throws(
+      () => loadConfig(),
+      (err) =>
+        err.code === "CONFIG_PARSE_ERROR" &&
+        err.message.includes(file) &&
+        /object/i.test(err.message)
+    );
+    fs.writeFileSync(file, "null");
+    assert.throws(() => loadConfig(), (err) => err.code === "CONFIG_PARSE_ERROR");
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((name) => name.endsWith(".lock") || name.endsWith(".tmp")),
+      []
+    );
+  });
+
+  // Corrupt after a valid config was loaded: last-known-good, backup on save, repair.
+  withTempConfig(({ dir, file }) => {
+    const good = saveConfig({
+      api: { apiKey: "sk-last-good-888", provider: "good-provider" },
+      output: { tailLimit: 444 },
+    });
+    assert.equal(good.output.tailLimit, 444);
+    assert.equal(loadConfig().output.tailLimit, 444);
+    const validText = fs.readFileSync(file, "utf8");
+
+    const broken = Buffer.from('{"api":{"apiKey":"sk-broken-999","provider":"broken"', "utf8");
+    fs.writeFileSync(file, broken);
+    const lkg = loadConfig();
+    assert.equal(lkg.api.provider, "good-provider");
+    assert.equal(lkg.api.apiKey, "sk-last-good-888");
+    assert.equal(lkg.output.tailLimit, 444);
+
+    // A non-object top-level also falls back to last-known-good.
+    fs.writeFileSync(file, '["not","an","object"]', "utf8");
+    const lkg2 = loadConfig();
+    assert.equal(lkg2.api.provider, "good-provider");
+    assert.equal(lkg2.output.tailLimit, 444);
+
+    // saveConfig refuses the corrupt file, leaves bytes untouched, backs them up byte-for-byte, and leaves no lock/tmp.
+    fs.writeFileSync(file, broken);
+    assert.throws(
+      () => saveConfig({ output: { tailLimit: 999 } }),
+      (err) =>
+        err.code === "CONFIG_PARSE_ERROR" &&
+        err.message.includes(file) &&
+        !err.message.includes("sk-broken-999")
+    );
+    assert.deepEqual(fs.readFileSync(file), broken);
+    const backups = fs
+      .readdirSync(dir)
+      .filter((name) => name.startsWith("config.json.corrupt-") && name.endsWith(".bak"));
+    assert.equal(backups.length, 1);
+    assert.deepEqual(fs.readFileSync(path.join(dir, backups[0])), broken);
+    assert.deepEqual(
+      fs
+        .readdirSync(dir)
+        .filter(
+          (name) => name.endsWith(".lock") || name.endsWith(".tmp") || name.endsWith(".reclaim")
+        ),
+      []
+    );
+
+    // Repairing the file lets saveConfig proceed normally again.
+    fs.writeFileSync(file, validText, "utf8");
+    const repaired = saveConfig({ output: { tailLimit: 777 } });
+    assert.equal(repaired.output.tailLimit, 777);
+    assert.equal(loadConfig().output.tailLimit, 777);
+    assert.equal(loadConfig().api.provider, "good-provider");
+
+    // Corrupt fresh file with no last-known-good: loadConfig and saveConfig both throw; saveConfig still backs up.
+    const freshFile = path.join(dir, "fresh-corrupt.json");
+    const freshBroken = Buffer.from("{not-json", "utf8");
+    fs.writeFileSync(freshFile, freshBroken);
+    const prev = process.env.AGENT_COMMANDER_CONFIG;
+    process.env.AGENT_COMMANDER_CONFIG = freshFile;
+    try {
+      assert.throws(
+        () => loadConfig(),
+        (err) => err.code === "CONFIG_PARSE_ERROR" && err.message.includes(freshFile)
+      );
+      assert.throws(
+        () => saveConfig({ output: { tailLimit: 123 } }),
+        (err) => err.code === "CONFIG_PARSE_ERROR"
+      );
+      assert.deepEqual(fs.readFileSync(freshFile), freshBroken);
+      const freshBackups = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith("fresh-corrupt.json.corrupt-") && name.endsWith(".bak"));
+      assert.equal(freshBackups.length, 1);
+      assert.deepEqual(fs.readFileSync(path.join(dir, freshBackups[0])), freshBroken);
+
+      // A non-object top-level is also backed up and refused, never overwritten.
+      const nonObject = Buffer.from("[1,2,3]", "utf8");
+      fs.writeFileSync(freshFile, nonObject);
+      assert.throws(
+        () => saveConfig({ output: { tailLimit: 123 } }),
+        (err) => err.code === "CONFIG_PARSE_ERROR"
+      );
+      assert.deepEqual(fs.readFileSync(freshFile), nonObject);
+      const freshBackups2 = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith("fresh-corrupt.json.corrupt-") && name.endsWith(".bak"));
+      assert.equal(freshBackups2.length, 2);
+      assert.ok(
+        freshBackups2.some((name) => fs.readFileSync(path.join(dir, name)).equals(nonObject))
+      );
+      assert.deepEqual(
+        fs.readdirSync(dir).filter((name) => name.endsWith(".lock") || name.endsWith(".tmp")),
+        []
+      );
+    } finally {
+      process.env.AGENT_COMMANDER_CONFIG = prev;
+    }
+  });
+});
+
+test("writeConfigAtomic retries rename, never falls back to in-place write, and recovers after restore", () => {
+  withTempConfig(({ dir, file }) => {
+    saveConfig({ output: { tailLimit: 321 }, api: { provider: "stable" } });
+    const before = fs.readFileSync(file, "utf8");
+    const originalRename = fs.renameSync;
+    let attempts = 0;
+    try {
+      fs.renameSync = () => {
+        attempts += 1;
+        const err = new Error("EPERM: simulated rename failure");
+        err.code = "EPERM";
+        throw err;
+      };
+      assert.throws(
+        () => saveConfig({ output: { tailLimit: 999 } }),
+        (err) => err && err.code === "EPERM"
+      );
+    } finally {
+      fs.renameSync = originalRename;
+    }
+    assert.equal(attempts, 5);
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+    assert.deepEqual(
+      fs
+        .readdirSync(dir)
+        .filter(
+          (name) => name.endsWith(".tmp") || name.endsWith(".lock") || name.endsWith(".reclaim")
+        ),
+      []
+    );
+    assert.equal(loadConfig().output.tailLimit, 321);
+    assert.equal(loadConfig().api.provider, "stable");
+
+    const saved = saveConfig({ output: { tailLimit: 555 } });
+    assert.equal(saved.output.tailLimit, 555);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).output.tailLimit, 555);
+  });
+});
+
+test("strict mode rejects non-object config sections and leaves existing config untouched", () => {
+  withTempConfig(({ file }) => {
+    saveConfig({ output: { tailLimit: 432 }, api: { provider: "keep" } });
+    const beforeBytes = fs.readFileSync(file, "utf8");
+    const cases = [
+      [{ output: "bad" }, /Invalid config at output: expected an object/],
+      [{ api: [] }, /Invalid config at api: expected an object/],
+      [{ workers: null }, /Invalid config at workers: expected an object/],
+      [{ wake: 123 }, /Invalid config at wake: expected an object/],
+      [{ policy: "x" }, /Invalid config at policy: expected an object/],
+      [{ api: { roles: [] } }, /Invalid config at api\.roles: expected an object/],
+      [{ api: { roles: { scout: [] } } }, /Invalid config at api\.roles\.scout: expected an object/],
+      [{ api: { roles: { judge: "x" } } }, /Invalid config at api\.roles\.judge: expected an object/],
+      [{ api: { roles: { reviewer: null } } }, /Invalid config at api\.roles\.reviewer: expected an object/],
+      [{ workers: { deepseek: "bad" } }, /Invalid config at workers\.deepseek: expected an object/],
+      [{ workers: { doubao: [] } }, /Invalid config at workers\.doubao: expected an object/],
+      [{ workers: { geminiWeb: "bad" } }, /Invalid config at workers\.geminiWeb: expected an object/],
+      [{ policy: { workers: "bad" } }, /Invalid config at policy\.workers: expected an object/],
+      [{ policy: { workers: { deepseek: [] } } }, /Invalid config at policy\.workers\.deepseek: expected an object/],
+      [{ policy: { workers: { "gemini-web": "bad" } } }, /Invalid config at policy\.workers\.gemini-web: expected an object/],
+    ];
+    for (const [patch, pattern] of cases) {
+      assert.throws(() => saveConfig(patch), pattern);
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), beforeBytes);
+    assert.equal(loadConfig().output.tailLimit, 432);
+    assert.equal(loadConfig().api.provider, "keep");
+
+    // undefined fields count as not provided.
+    const ok = saveConfig({ output: undefined, api: { roles: undefined, provider: "keep2" } });
+    assert.equal(ok.api.provider, "keep2");
+    assert.equal(ok.output.tailLimit, 432);
+    assert.equal(ok.wake.enabled, true);
+
+    // Lenient load ignores invalid sections while keeping valid siblings.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        api: { provider: "lenient-api", roles: [] },
+        workers: { geminiWeb: "bad" },
+        policy: "bad",
+        output: 42,
+        wake: null,
+      }),
+      "utf8"
+    );
+    const bumped = new Date(Date.now() + 2000);
+    fs.utimesSync(file, bumped, bumped);
+    const lenient = loadConfig();
+    assert.equal(lenient.api.provider, "lenient-api");
+    assert.deepEqual(lenient.api.roles, JSON.parse(JSON.stringify(DEFAULT_CONFIG.api.roles)));
+    assert.deepEqual(
+      lenient.workers.geminiWeb,
+      JSON.parse(JSON.stringify(DEFAULT_CONFIG.workers.geminiWeb))
+    );
+    assert.deepEqual(lenient.policy, JSON.parse(JSON.stringify(DEFAULT_CONFIG.policy)));
+    assert.deepEqual(lenient.output, JSON.parse(JSON.stringify(DEFAULT_CONFIG.output)));
+    assert.deepEqual(lenient.wake, JSON.parse(JSON.stringify(DEFAULT_CONFIG.wake)));
+  });
+});
+
+test("config lock: keeps a live foreign lock on timeout and reclaims a stale lock", () => {
+  withTempConfig(({ dir, file }) => {
+    const lock = `${file}.lock`;
+    const foreign = JSON.stringify({ token: "foreign-live-token", pid: 424242, acquiredAt: Date.now() });
+    fs.writeFileSync(lock, foreign, "utf8");
+    const started = Date.now();
+    assert.throws(
+      () => saveConfig({ output: { tailLimit: 777 } }),
+      (err) => err && err.code === "OPERATION_LOCK_TIMEOUT"
+    );
+    assert.ok(Date.now() - started >= 2800, "expected lock wait before timing out");
+    assert.equal(fs.readFileSync(lock, "utf8"), foreign, "timeout must not delete a live lock");
+    assert.equal(fs.existsSync(file), false, "timed-out save must not write the config");
+
+    const old = new Date(Date.now() - 60000);
+    fs.utimesSync(lock, old, old);
+    const saved = saveConfig({ output: { tailLimit: 777 } });
+    assert.equal(saved.output.tailLimit, 777);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).output.tailLimit, 777);
+    assert.deepEqual(
+      fs
+        .readdirSync(dir)
+        .filter(
+          (name) => name.endsWith(".lock") || name.endsWith(".tmp") || name.endsWith(".reclaim")
+        ),
+      []
+    );
+  });
+});

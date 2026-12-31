@@ -42,13 +42,22 @@
   }
   const tail = lastNonEmpty.slice(-4000);
 
-  const bodyBusy = /继续处理任务中|正在思考|正在生成/.test((document.body?.innerText || "").slice(-500));
-  const progressText = lastNonEmpty || (document.body?.innerText || "").slice(-4000);
+  // Scan the live page body independently from the last non-empty
+  // receive_message node: Work often shows progress in a separate placeholder
+  // while the most recent text-bearing message is still an older response.
+  const bodyText = String((document.body && document.body.innerText) || "");
+  const bodyTail = bodyText.slice(-4000);
+  const bodyBusy = /继续处理任务中|正在思考|正在生成/.test(bodyTail);
   // Match seconds, minutes (分/分钟), and hours (小时) — e.g. "已处理 2 分 59 秒" —
   // so Doubao Work tasks running longer than 60s are not mistaken for idle.
+  const progressRe = /已处理\s*(?:\d+\s*(?:小时|分钟|分|秒)\s*)+/;
+  const bodyHasProgress = progressRe.test(bodyTail);
+  const bodyHasSharedTime = /共用时/.test(bodyTail);
+  const legacyProgress =
+    progressRe.test(tail) && !/共用时/.test(tail);
   const progressBusy =
-    /已处理\s*(?:\d+\s*(?:小时|分钟|分|秒)\s*)+/.test(progressText) &&
-    !/共用时/.test(progressText);
+    (bodyHasProgress && !bodyHasSharedTime) ||
+    (!bodyHasProgress && !bodyHasSharedTime && legacyProgress);
   const state = stopBtn || bodyBusy || progressBusy ? "running" : "idle";
 
   return {

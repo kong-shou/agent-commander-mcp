@@ -1,5 +1,8 @@
 async (prompt, options = {}) => {
   const { dryRun = false, clearExisting = true, waitMs = 1500 } = options;
+  const rawConfirmWait = Number(options.confirmWaitMs);
+  const confirmWaitMs =
+    Number.isFinite(rawConfirmWait) && rawConfirmWait >= 0 ? rawConfirmWait : 1500;
   const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
   const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -13,13 +16,27 @@ async (prompt, options = {}) => {
     return m ? m[1] : null;
   };
 
+  const text = typeof prompt === "string" ? prompt : "";
+  if (!text.trim()) {
+    return { ok: false, sent: false, reason: "empty_prompt" };
+  }
+
   const buttons = () => Array.from(document.querySelectorAll("button"));
-  const isRunning = () =>
+  const bodyText = () => String((document.body && document.body.innerText) || "");
+  const bodyTail = () => bodyText().slice(-4000);
+  const isStopRunning = () =>
     buttons().some(
       (b) =>
         !b.disabled &&
         /停止|中断|Stop|Cancel/i.test(attr(b, "aria-label") + attr(b, "data-testid") + txt(b))
     );
+  const isBodyRunning = () => /继续处理任务中|正在思考|正在生成/.test(bodyTail());
+  const isProgressRunning = () => {
+    const t = bodyTail();
+    return (
+      /已处理\s*(?:\d+\s*(?:小时|分钟|分|秒)\s*)+/.test(t) && !/共用时/.test(t)
+    );
+  };
   const findSendBtn = () =>
     buttons().find(
       (b) =>
@@ -27,7 +44,7 @@ async (prompt, options = {}) => {
         !/stop|停止/i.test(attr(b, "aria-label") + txt(b))
     );
 
-  if (isRunning()) {
+  if (isStopRunning() || isBodyRunning() || isProgressRunning()) {
     return { ok: false, reason: "running", message: "Doubao is currently generating a response." };
   }
 
@@ -37,6 +54,11 @@ async (prompt, options = {}) => {
   if (!editor) {
     return { ok: false, reason: "textbox_not_found" };
   }
+  const editorText = () => {
+    if (!editor) return "";
+    if (editor.value !== undefined) return String(editor.value).trim();
+    return String(editor.innerText || editor.textContent || "").trim();
+  };
 
   // Record the pre-send baseline on the page we are actually sending into
   // (same selectors/fallback as check_doubao_status.js so wake detection lines up).
@@ -86,7 +108,6 @@ async (prompt, options = {}) => {
     };
   }
 
-  const text = typeof prompt === "string" ? prompt : "";
   if (text.length > 0) {
     editor.focus();
     if (editor.tagName === "TEXTAREA") {
@@ -117,6 +138,45 @@ async (prompt, options = {}) => {
     sendBtn.click();
   } else {
     editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+  }
+
+  // A click or synthetic Enter is only a trigger: prove that the page actually
+  // accepted the prompt before reporting sent:true so wake isn't armed on a
+  // silently dropped message.
+  const confirmDeadline = Date.now() + confirmWaitMs;
+  let confirmedBy = null;
+  while (true) {
+    if (href() !== urlBefore) {
+      confirmedBy = "url_changed";
+      break;
+    }
+    if (editorText().length === 0) {
+      confirmedBy = "editor_cleared";
+      break;
+    }
+    if (getMessages().length > responseCountBefore) {
+      confirmedBy = "response_count";
+      break;
+    }
+    if (isStopRunning() || isBodyRunning() || isProgressRunning()) {
+      confirmedBy = "running";
+      break;
+    }
+    if (Date.now() >= confirmDeadline) break;
+    await sleep(60);
+  }
+  if (!confirmedBy) {
+    return {
+      ok: false,
+      sent: false,
+      reason: "send_not_confirmed",
+      sentLength: text.length,
+      ...meta,
+      sessionId: parseSessionId(href()) || sessionIdBefore || null,
+      workspaceId: options.workspaceId || parseWorkspaceId(href()) || workspaceIdBefore || null,
+      url: href(),
+      urlBefore,
+    };
   }
 
   // When sending from the blank new-chat page (/chat or /chat/) or from a
@@ -152,6 +212,7 @@ async (prompt, options = {}) => {
     ok: true,
     sent: true,
     sentLength: text.length,
+    confirmedBy,
     ...meta,
     sessionId: sessionId || null,
     workspaceId: workspaceId || null,

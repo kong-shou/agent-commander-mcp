@@ -11,7 +11,7 @@ import {
   evaluateAccountHealth,
   extractGeminiAccountIndex,
 } from "../adapters/gemini-web.mjs";
-import { listActiveLeases } from "../adapters/commander-leases.mjs";
+import { acquireLease, listActiveLeases } from "../adapters/commander-leases.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
@@ -51,6 +51,8 @@ function makeStatusEnv({
   textbox = true,
   buttons = [],
   responses = [],
+  conversations = [],
+  authContainers = [],
   title = "Gemini",
 } = {}) {
   const buttonObjs = buttons.map((spec) => {
@@ -95,6 +97,39 @@ function makeStatusEnv({
     innerText: String(value || ""),
     textContent: String(value || ""),
   }));
+  const conversationObjs = conversations.map((item) => {
+    const spec = typeof item === "string" ? { text: item } : item || {};
+    const text = String(spec.text !== undefined ? spec.text : spec.innerText || "");
+    return {
+      innerText: text,
+      textContent: text,
+      tagName: String(spec.tagName || ""),
+      className: String(spec.className || ""),
+      parentElement: null,
+    };
+  });
+  const authContainerObjs = authContainers.map((item) => {
+    const spec = typeof item === "string" ? { text: item } : item || {};
+    const text = String(spec.text !== undefined ? spec.text : "");
+    const visible = spec.visible !== false;
+    return {
+      innerText: text,
+      textContent: text,
+      hidden: !visible,
+      style: {},
+      parentElement: spec.parentConversationIndex !== undefined
+        ? conversationObjs[spec.parentConversationIndex] || null
+        : null,
+      getAttribute(name) {
+        if (name === "aria-hidden") return visible ? "" : "true";
+        if (name === "class") return String(spec.className || "");
+        return "";
+      },
+      getBoundingClientRect() {
+        return { width: visible ? 320 : 0, height: visible ? 40 : 0 };
+      },
+    };
+  });
   const document = {
     title,
     body: { innerText: bodyText, textContent: bodyText },
@@ -105,7 +140,11 @@ function makeStatusEnv({
     querySelectorAll(selector) {
       if (selector === "button") return buttonObjs;
       if (selector.includes("a, [role=")) return buttonObjs;
+      if (selector.includes("user-query") || selector.includes("conversation-container")) {
+        return [...responseObjs, ...conversationObjs];
+      }
       if (selector.includes("message-content")) return responseObjs;
+      if (selector.includes('role="alert"')) return authContainerObjs;
       if (selector === "*") return [];
       return [];
     },
@@ -404,9 +443,16 @@ test("evaluateAccountHealth rejects expired 90% account before trusting quota", 
     ),
     { usable: true, quotaOk: false, quotaPercent: 12, reason: "low_quota" }
   );
+  // A numeric quotaPercent is authoritative: the script's legacy lowQuota
+  // flag must not override the configured threshold.
   assert.deepEqual(
     evaluateAccountHealth({ usable: true, quotaPercent: 50, lowQuota: true }),
-    { usable: true, quotaOk: false, quotaPercent: 50, reason: "low_quota" }
+    { usable: true, quotaOk: true, quotaPercent: 50, reason: null }
+  );
+  // Without a numeric quotaPercent, lowQuota remains the fallback signal.
+  assert.deepEqual(
+    evaluateAccountHealth({ usable: true, lowQuota: true }),
+    { usable: true, quotaOk: false, quotaPercent: null, reason: "low_quota" }
   );
   // Legacy status payloads without usable/quota fields remain sendable.
   assert.deepEqual(
@@ -600,7 +646,8 @@ test("check_gemini_status preserves quota fields, account prefix and XSRF flow",
   assert.equal(res.usable, true);
   assert.equal(res.authReason, null);
   assert.equal(res.quotaPercent, 75);
-  assert.equal(res.lowQuota, false);
+  // Weekly remaining is 10% (used 90%): low under the legacy <=15 default.
+  assert.equal(res.lowQuota, true);
   assert.equal(res.weeklyPercent, 10);
   assert.equal(res.tier, "Google AI Pro");
   assert.equal(typeof res.quotaReset, "string");
@@ -1094,6 +1141,887 @@ test("gemini-web adapter: dryRun skips account preflight", async () => {
     assert.equal(res.dryRun, true);
     assert.equal(fake.calls.status.length, 0);
     assert.equal(fake.calls.create.length, 0);
+    adapter.close();
+  });
+});
+
+test("evaluateAccountHealth requires both five-hour and weekly pools to meet the threshold", () => {
+  assert.deepEqual(
+    evaluateAccountHealth(
+      { usable: true, quotaPercent: 80, weeklyPercent: 3, lowQuota: false },
+      { minQuotaPercent: 5 }
+    ),
+    {
+      usable: true,
+      quotaOk: false,
+      quotaPercent: 80,
+      weeklyPercent: 3,
+      effectiveQuotaPercent: 3,
+      reason: "low_quota",
+    }
+  );
+  assert.deepEqual(
+    evaluateAccountHealth(
+      { usable: true, quotaPercent: 12, lowQuota: true },
+      { minQuotaPercent: 5 }
+    ),
+    { usable: true, quotaOk: true, quotaPercent: 12, reason: null }
+  );
+  assert.deepEqual(
+    evaluateAccountHealth(
+      { usable: true, quotaPercent: 12, weeklyPercent: 80, lowQuota: true },
+      { minQuotaPercent: 5 }
+    ),
+    {
+      usable: true,
+      quotaOk: true,
+      quotaPercent: 12,
+      weeklyPercent: 80,
+      effectiveQuotaPercent: 12,
+      reason: null,
+    }
+  );
+  assert.deepEqual(
+    evaluateAccountHealth(
+      { usable: true, quotaPercent: 12, weeklyPercent: 80, lowQuota: false },
+      { minQuotaPercent: 15 }
+    ),
+    {
+      usable: true,
+      quotaOk: false,
+      quotaPercent: 12,
+      weeklyPercent: 80,
+      effectiveQuotaPercent: 12,
+      reason: "low_quota",
+    }
+  );
+});
+
+test("check_gemini_status ignores expiry/login phrases in prompts and history while the editor is usable", async () => {
+  const env = makeStatusEnv({
+    href: "https://gemini.google.com/u/2/app/chat_alive",
+    bodyText: "请先登录 会话已过期 session expired 无法登录 Account error",
+    textbox: true,
+    buttons: [{ label: "Sign in", aria: "Sign in" }],
+    conversations: [
+      {
+        text: "请先登录 会话已过期 session expired 无法登录 Account error",
+        tagName: "USER-QUERY",
+      },
+    ],
+    responses: ["session expired"],
+  });
+  const res = await runStatus({ includeQuota: false }, env);
+  assert.equal(res.usable, true);
+  assert.equal(res.authReason, null);
+});
+
+test("check_gemini_status empty-editor body fallback strips conversations but still reads visible auth alerts", async () => {
+  const history =
+    "请先登录 会话已过期 session expired Account error. This account is disabled.";
+  const fromHistory = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app",
+      textbox: false,
+      bodyText: `${history} Loading workspace`,
+      conversations: [{ text: history, tagName: "CONVERSATION-CONTAINER" }],
+    })
+  );
+  assert.equal(fromHistory.usable, false);
+  assert.equal(fromHistory.authReason, "editor_unavailable");
+
+  const fromAlert = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app",
+      textbox: false,
+      bodyText: "Loading workspace",
+      authContainers: [{ text: "Session expired. Please sign in again." }],
+    })
+  );
+  assert.equal(fromAlert.usable, false);
+  assert.equal(fromAlert.authReason, "session_expired");
+
+  const hiddenAlert = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app",
+      textbox: false,
+      bodyText: "Loading workspace",
+      authContainers: [{ text: "Session expired", visible: false }],
+    })
+  );
+  assert.equal(hiddenAlert.usable, false);
+  assert.equal(hiddenAlert.authReason, "editor_unavailable");
+});
+
+test("check_gemini_status uses options.minQuotaPercent for lowQuota and the legacy <=15 default otherwise", async () => {
+  const fetchWith = (fiveUsed, weeklyUsed) => async (url) => {
+    if (String(url).endsWith("/xsrfToken")) {
+      return { ok: true, text: async () => "token-123" };
+    }
+    return {
+      ok: true,
+      text: async () =>
+        ")]}'\n" +
+        JSON.stringify([
+          {
+            data: {
+              viewer: {
+                if_can_see_usage_limits: {
+                  rpcs: {
+                    getUsageInfo: {
+                      subscriptionTier: "Google AI Pro",
+                      pools: [
+                        { poolType: "GXU_FIVE_HOURLY", percentageUsed: fiveUsed },
+                        { poolType: "GXU_WEEKLY", percentageUsed: weeklyUsed },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ]),
+    };
+  };
+  const makeEnv = () =>
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app",
+      textbox: true,
+    });
+
+  const atFive = await runStatus(
+    { includeQuota: true, minQuotaPercent: 5 },
+    makeEnv(),
+    { fetchImpl: fetchWith(0.88, 0.2) }
+  );
+  assert.equal(atFive.quotaPercent, 12);
+  assert.equal(atFive.weeklyPercent, 80);
+  assert.equal(atFive.lowQuota, false);
+
+  const atFifteen = await runStatus(
+    { includeQuota: true, minQuotaPercent: 15 },
+    makeEnv(),
+    { fetchImpl: fetchWith(0.88, 0.2) }
+  );
+  assert.equal(atFifteen.quotaPercent, 12);
+  assert.equal(atFifteen.lowQuota, true);
+
+  const weeklyLow = await runStatus(
+    { includeQuota: true, minQuotaPercent: 5 },
+    makeEnv(),
+    { fetchImpl: fetchWith(0.2, 0.97) }
+  );
+  assert.equal(weeklyLow.quotaPercent, 80);
+  assert.equal(weeklyLow.weeklyPercent, 3);
+  assert.equal(weeklyLow.lowQuota, true);
+});
+
+test("gemini-web leases: job B newChat on the same conversation keeps job A tab and chat leases", async () => {
+  await withTempLeaseEnv("acm-lease-newchat-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "tA",
+          url: "https://gemini.google.com/u/0/app/chatA",
+          title: "Gemini A",
+        },
+      ],
+    });
+    const adapter = makeAccountAdapter(fake);
+    const a = await adapter.send({
+      prompt: "task A",
+      targetId: "tA",
+      conversationId: "conv-shared",
+      jobKey: "job-A",
+      autoAuthorizeBridge: false,
+    });
+    assert.equal(a.ok, true);
+    assert.equal(a.sent, true);
+    let leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:chat:chatA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+
+    const b = await adapter.send({
+      prompt: "task B",
+      newChat: true,
+      conversationId: "conv-shared",
+      jobKey: "job-B",
+      authWaitMs: 0,
+    });
+    assert.equal(b.ok, true);
+    assert.equal(b.sent, true);
+    assert.equal(b.sessionId, "gen_1");
+    leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tA" && lease.jobKey === "job-A"
+      ),
+      true,
+      "job A tab lease must survive job B's newChat switch"
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:chat:chatA" && lease.jobKey === "job-A"
+      ),
+      true,
+      "job A chat lease must survive job B's newChat switch"
+    );
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:new-1" && lease.jobKey === "job-B"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:chat:gen_1" && lease.jobKey === "job-B"
+      ),
+      true
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web leases: job B explicit sessionId keeps job A leases on other tabs and chats", async () => {
+  await withTempLeaseEnv("acm-lease-session-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "tA",
+          url: "https://gemini.google.com/u/0/app/chatA",
+          title: "Gemini A",
+        },
+        {
+          targetId: "tB",
+          url: "https://gemini.google.com/u/0/app/chatB",
+          title: "Gemini B",
+        },
+      ],
+    });
+    const adapter = makeAccountAdapter(fake);
+    const a = await adapter.send({
+      prompt: "task A",
+      targetId: "tA",
+      conversationId: "conv-shared",
+      jobKey: "job-A",
+      autoAuthorizeBridge: false,
+    });
+    assert.equal(a.ok, true);
+    const b = await adapter.send({
+      prompt: "task B",
+      sessionId: "chatB",
+      conversationId: "conv-shared",
+      jobKey: "job-B",
+      autoAuthorizeBridge: false,
+    });
+    assert.equal(b.ok, true);
+    assert.equal(b.targetId, "tB");
+    const leases = listActiveLeases();
+    for (const [resourceKey, jobKey] of [
+      ["gemini-web:tab:tA", "job-A"],
+      ["gemini-web:chat:chatA", "job-A"],
+      ["gemini-web:tab:tB", "job-B"],
+      ["gemini-web:chat:chatB", "job-B"],
+    ]) {
+      assert.equal(
+        leases.some(
+          (lease) => lease.resourceKey === resourceKey && lease.jobKey === jobKey
+        ),
+        true,
+        `${resourceKey} (${jobKey}) should remain leased`
+      );
+    }
+    adapter.close();
+  });
+});
+
+test("gemini-web leases: same jobKey old leases are precisely released on newChat switch", async () => {
+  await withTempLeaseEnv("acm-lease-samejob-", async () => {
+    acquireLease({
+      resourceKey: "gemini-web:tab:tOld",
+      worker: "gemini-web",
+      targetId: "tOld",
+      conversationId: "conv-same",
+      jobKey: "job-J",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:oldChat",
+      worker: "gemini-web",
+      targetId: "tOld",
+      sessionId: "oldChat",
+      conversationId: "conv-same",
+      jobKey: "job-J",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:tab:tOther",
+      worker: "gemini-web",
+      targetId: "tOther",
+      conversationId: "conv-other",
+      jobKey: "job-other",
+    });
+    const fake = createAccountFake({ tabs: [] });
+    const adapter = makeAccountAdapter(fake);
+    const res = await adapter.send({
+      prompt: "new chat for same job",
+      newChat: true,
+      conversationId: "conv-same",
+      jobKey: "job-J",
+      authWaitMs: 0,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.sent, true);
+    const leases = listActiveLeases();
+    assert.equal(
+      leases.some((lease) => lease.resourceKey === "gemini-web:tab:tOld"),
+      false
+    );
+    assert.equal(
+      leases.some((lease) => lease.resourceKey === "gemini-web:chat:oldChat"),
+      false
+    );
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:new-1" && lease.jobKey === "job-J"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:chat:gen_1" && lease.jobKey === "job-J"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tOther" && lease.jobKey === "job-other"
+      ),
+      true
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web leases: active lease owned by another jobKey makes target busy and blocks send", async () => {
+  await withTempLeaseEnv("acm-lease-busy-", async () => {
+    acquireLease({
+      resourceKey: "gemini-web:tab:tA",
+      worker: "gemini-web",
+      targetId: "tA",
+      conversationId: "conv-shared",
+      jobKey: "job-A",
+    });
+    acquireLease({
+      resourceKey: "gemini-web:chat:chatA",
+      worker: "gemini-web",
+      targetId: "tA",
+      sessionId: "chatA",
+      conversationId: "conv-shared",
+      jobKey: "job-A",
+    });
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "tA",
+          url: "https://gemini.google.com/u/0/app/chatA",
+          title: "Gemini A",
+        },
+      ],
+    });
+    const adapter = makeAccountAdapter(fake);
+    const res = await adapter.send({
+      prompt: "must not send",
+      targetId: "tA",
+      sessionId: "chatA",
+      conversationId: "conv-shared",
+      jobKey: "job-B",
+      autoAuthorizeBridge: false,
+      authWaitMs: 0,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_free_gemini_tab");
+    assert.equal(res.busy, true);
+    assert.equal(fake.calls.send.length, 0);
+    let leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:chat:chatA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some((lease) => lease.jobKey === "job-B"),
+      false
+    );
+
+    // No jobKey on the caller must not release the owner's active leases either.
+    const resNoKey = await adapter.send({
+      prompt: "still must not send",
+      targetId: "tA",
+      sessionId: "chatA",
+      conversationId: "conv-shared",
+      autoAuthorizeBridge: false,
+      authWaitMs: 0,
+    });
+    assert.equal(resNoKey.ok, false);
+    assert.equal(resNoKey.reason, "no_free_gemini_tab");
+    assert.equal(resNoKey.busy, true);
+    assert.equal(fake.calls.send.length, 0);
+    leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) => lease.resourceKey === "gemini-web:tab:tA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:chat:chatA" && lease.jobKey === "job-A"
+      ),
+      true
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: fresh candidate tab waits for editor readiness before probing status", async () => {
+  await withTempLeaseEnv("acm-accounts-editor-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+      ],
+      statusByAccount: {
+        0: { usable: true, authReason: null, quotaPercent: 2, lowQuota: true },
+        1: { usable: true, authReason: null, quotaPercent: 85, lowQuota: false },
+      },
+    });
+    const baseEval = fake.evalInTarget;
+    let editorPolls = 0;
+    let candidateEditorReady = false;
+    let statusProbedBeforeReady = false;
+    const evalInTarget = async (cdpArg, targetId, expression) => {
+      const text = String(expression);
+      if (text.includes("readyState")) {
+        editorPolls += 1;
+        if (editorPolls >= 3) candidateEditorReady = true;
+        if (!candidateEditorReady) {
+          return {
+            ready: false,
+            visible: false,
+            readyState: "interactive",
+            href: "https://gemini.google.com/u/1/app",
+            title: "Gemini",
+          };
+        }
+        return {
+          ready: true,
+          visible: true,
+          readyState: "complete",
+          href: "https://gemini.google.com/u/1/app",
+          title: "Gemini",
+        };
+      }
+      if (
+        text.includes("__STATUS__") &&
+        targetId === "new-1" &&
+        !candidateEditorReady
+      ) {
+        // Simulates the real status script seeing an unmounted editor while
+        // the fresh tab is still loading.
+        statusProbedBeforeReady = true;
+        return {
+          state: "idle",
+          title: "Gemini",
+          url: "https://gemini.google.com/u/1/app",
+          accountIndex: 1,
+          usable: false,
+          authReason: "editor_unavailable",
+          quotaPercent: null,
+          lowQuota: false,
+          textboxReady: false,
+          hasDraft: false,
+          responseCount: 0,
+          lastResponseTail: "",
+        };
+      }
+      return baseEval(cdpArg, targetId, expression);
+    };
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget,
+      readScript: fake.readScript,
+      loadConfig: () => ({ workers: { geminiWeb: { autoAuthorizeBridge: true } } }),
+      sleep: async () => {},
+    });
+    const sent = await adapter.send({
+      prompt: "wait for editor before probe",
+      targetId: "t0",
+      conversationId: "conv-editor",
+      jobKey: "job-editor",
+      candidateAccounts: [1],
+      authWaitMs: 0,
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.sent, true);
+    assert.equal(sent.targetId, "new-1");
+    assert.equal(sent.switchedAccount.to, 1);
+    assert.ok(editorPolls >= 3);
+    assert.equal(statusProbedBeforeReady, false);
+    assert.deepEqual(sent.skippedAccounts, []);
+    assert.equal(fake.calls.close.includes("new-1"), false);
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: transient editor_unavailable probe results are retried, not treated as auth failure", async () => {
+  await withTempLeaseEnv("acm-accounts-editor-retry-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+      ],
+      statusByAccount: {
+        0: { usable: true, authReason: null, quotaPercent: 2, lowQuota: true },
+        1: ({ count }) =>
+          count === 0
+            ? {
+                usable: false,
+                authReason: "editor_unavailable",
+                quotaPercent: null,
+                lowQuota: false,
+                textboxReady: false,
+              }
+            : {
+                usable: true,
+                authReason: null,
+                quotaPercent: 75,
+                lowQuota: false,
+              },
+      },
+    });
+    const adapter = makeAccountAdapter(fake);
+    const sent = await adapter.send({
+      prompt: "retry transient editor status",
+      targetId: "t0",
+      conversationId: "conv-editor-retry",
+      jobKey: "job-editor-retry",
+      candidateAccounts: [1],
+      authWaitMs: 0,
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.sent, true);
+    assert.equal(sent.switchedAccount.to, 1);
+    assert.deepEqual(sent.skippedAccounts, []);
+    assert.equal(
+      fake.calls.status.filter((item) => item.targetId === "new-1").length >= 2,
+      true
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: ranks healthy candidates by worst pool and recommends weekly-aware entries", async () => {
+  await withTempLeaseEnv("acm-accounts-rank-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+        {
+          targetId: "t1",
+          url: "https://gemini.google.com/u/1/app/chat1",
+          title: "Gemini 1",
+        },
+        {
+          targetId: "t2",
+          url: "https://gemini.google.com/u/2/app/chat2",
+          title: "Gemini 2",
+        },
+      ],
+      statusByAccount: {
+        0: {
+          usable: true,
+          authReason: null,
+          quotaPercent: 80,
+          weeklyPercent: 3,
+          lowQuota: false,
+        },
+        1: {
+          usable: true,
+          authReason: null,
+          quotaPercent: 90,
+          weeklyPercent: 10,
+          lowQuota: false,
+        },
+        2: {
+          usable: true,
+          authReason: null,
+          quotaPercent: 70,
+          weeklyPercent: 60,
+          lowQuota: false,
+        },
+      },
+    });
+    const adapter = makeAccountAdapter(fake);
+    const sent = await adapter.send({
+      prompt: "rank accounts by worst pool",
+      targetId: "t0",
+      conversationId: "conv-rank",
+      jobKey: "job-rank",
+      accounts: [0, 1, 2],
+      authWaitMs: 0,
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.sent, true);
+    assert.deepEqual(sent.switchedAccount, {
+      from: 0,
+      to: 2,
+      reason: "low_quota",
+      fromQuota: 80,
+      toQuota: 70,
+    });
+    assert.deepEqual(sent.recommendedAccounts, [
+      {
+        accountIndex: 2,
+        quotaPercent: 70,
+        usable: true,
+        reason: null,
+        weeklyPercent: 60,
+        effectiveQuotaPercent: 60,
+      },
+      {
+        accountIndex: 1,
+        quotaPercent: 90,
+        usable: true,
+        reason: null,
+        weeklyPercent: 10,
+        effectiveQuotaPercent: 10,
+      },
+    ]);
+    assert.deepEqual(
+      fake.calls.create.map((item) => item.url),
+      ["https://gemini.google.com/u/2/app"]
+    );
+    assert.equal(sent.targetId, "new-1");
+    assert.match(sent.url, /\/u\/2\/app\//);
+    assert.deepEqual(sent.skippedAccounts, []);
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: closes unselected healthy probe tabs after choosing the best candidate", async () => {
+  await withTempLeaseEnv("acm-accounts-temp-close-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+      ],
+      statusByAccount: {
+        0: { usable: true, authReason: null, quotaPercent: 1, lowQuota: true },
+        1: { usable: true, authReason: null, quotaPercent: 60, lowQuota: false },
+        2: { usable: true, authReason: null, quotaPercent: 80, lowQuota: false },
+      },
+    });
+    const adapter = makeAccountAdapter(fake);
+    const sent = await adapter.send({
+      prompt: "probe two healthy candidates",
+      targetId: "t0",
+      conversationId: "conv-two-temp",
+      jobKey: "job-two-temp",
+      candidateAccounts: [1, 2],
+      accounts: [0, 1, 2],
+      authWaitMs: 0,
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.sent, true);
+    assert.equal(sent.targetId, "new-2");
+    assert.match(sent.url, /\/u\/2\/app\//);
+    assert.deepEqual(sent.skippedAccounts, []);
+    assert.deepEqual(
+      fake.calls.create.map((item) => item.url),
+      [
+        "https://gemini.google.com/u/1/app",
+        "https://gemini.google.com/u/2/app",
+      ]
+    );
+    assert.deepEqual(fake.calls.close, ["new-1"]);
+    assert.equal(fake.calls.close.includes("new-2"), false);
+    assert.deepEqual(
+      fake.calls.auth.map((item) => item.targetId),
+      ["new-2"]
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: openTarget closes its new tab when the editor never becomes ready", async () => {
+  await withTempLeaseEnv("acm-open-fail-", async () => {
+    const fake = createAccountFake({ tabs: [] });
+    const baseEval = fake.evalInTarget;
+    const evalInTarget = async (cdpArg, targetId, expression) => {
+      const text = String(expression);
+      if (text.includes("readyState")) {
+        return {
+          ready: false,
+          visible: false,
+          readyState: "loading",
+          href: targetId === "new-1" ? "https://gemini.google.com/app" : "",
+          title: "Gemini",
+        };
+      }
+      return baseEval(cdpArg, targetId, expression);
+    };
+    const adapter = createGeminiWebAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget,
+      readScript: fake.readScript,
+      loadConfig: () => ({ workers: { geminiWeb: { autoAuthorizeBridge: true } } }),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
+      editorReadyTimeoutMs: 40,
+    });
+    const res = await adapter.send({
+      prompt: "never ready",
+      newChat: true,
+      conversationId: "conv-open-fail",
+      jobKey: "job-open-fail",
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "gemini_editor_not_ready");
+    assert.equal(res.targetId, "new-1");
+    assert.deepEqual(fake.calls.create.map((item) => item.url), [
+      "https://gemini.google.com/app",
+    ]);
+    assert.deepEqual(fake.calls.close, ["new-1"]);
+    assert.equal(fake.calls.send.length, 0);
+    assert.equal(
+      listActiveLeases().some((lease) => lease.conversationId === "conv-open-fail"),
+      false
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: newChat followed by no_available_account closes the fresh tab and releases leases", async () => {
+  await withTempLeaseEnv("acm-newchat-noaccount-", async () => {
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+      ],
+      statusByAccount: {
+        0: { usable: true, authReason: null, quotaPercent: 1, lowQuota: true },
+        1: { usable: true, authReason: null, quotaPercent: 2, lowQuota: true },
+      },
+    });
+    const adapter = makeAccountAdapter(fake);
+    const res = await adapter.send({
+      prompt: "no healthy account after new chat",
+      newChat: true,
+      conversationId: "conv-newchat-none",
+      jobKey: "job-newchat-none",
+      candidateAccounts: [1],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_available_account");
+    assert.equal(res.targetId, "new-1");
+    assert.equal(fake.calls.send.length, 0);
+    assert.equal(fake.calls.close.includes("new-1"), true);
+    assert.equal(fake.calls.close.includes("new-2"), true);
+    assert.equal(
+      listActiveLeases().some((lease) => lease.conversationId === "conv-newchat-none"),
+      false
+    );
+    adapter.close();
+  });
+});
+
+test("gemini-web adapter: closes the switched target when re-acquiring its lease fails as busy", async () => {
+  await withTempLeaseEnv("acm-switch-busy-", async () => {
+    acquireLease({
+      resourceKey: "gemini-web:tab:new-1",
+      worker: "gemini-web",
+      targetId: "new-1",
+      conversationId: "other-conv",
+      jobKey: "other-job",
+    });
+    const fake = createAccountFake({
+      tabs: [
+        {
+          targetId: "t0",
+          url: "https://gemini.google.com/u/0/app/chat0",
+          title: "Gemini 0",
+        },
+      ],
+      statusByAccount: {
+        0: { usable: true, authReason: null, quotaPercent: 1, lowQuota: true },
+        1: { usable: true, authReason: null, quotaPercent: 85, lowQuota: false },
+      },
+    });
+    const adapter = makeAccountAdapter(fake);
+    const res = await adapter.send({
+      prompt: "switch target is busy",
+      targetId: "t0",
+      conversationId: "conv-switch-busy",
+      jobKey: "job-switch-busy",
+      candidateAccounts: [1],
+      authWaitMs: 0,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_free_gemini_tab");
+    assert.equal(res.busy, true);
+    assert.equal(res.targetId, "new-1");
+    assert.equal(fake.calls.send.length, 0);
+    assert.deepEqual(fake.calls.close, ["new-1"]);
+    const leases = listActiveLeases();
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:tab:new-1" && lease.jobKey === "other-job"
+      ),
+      true
+    );
+    assert.equal(
+      leases.some((lease) => lease.conversationId === "conv-switch-busy"),
+      false
+    );
     adapter.close();
   });
 });

@@ -217,6 +217,7 @@ test("judge collects git diff --stat and parses compact JSON verdict; non-git de
     const execCalls = [];
     const execFileImpl = (cmd, args, opts) => {
       execCalls.push({ cmd, args, opts });
+      if (args[0] === "ls-files") return "";
       return " src/a.mjs | 3 +++\n 1 file changed, 3 insertions(+)\n";
     };
     const { fetchImpl, calls } = makeFetch(() =>
@@ -238,10 +239,16 @@ test("judge collects git diff --stat and parses compact JSON verdict; non-git de
       testOutput: "test failed 1",
       focus: "regressions",
     });
-    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls.length, 2);
     assert.equal(execCalls[0].cmd, "git");
-    assert.deepEqual(execCalls[0].args, ["diff", "--stat"]);
+    assert.deepEqual(execCalls[0].args, ["diff", "--stat", "HEAD"]);
     assert.equal(execCalls[0].opts.cwd, ws.dir);
+    assert.deepEqual(execCalls[1].args, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "http://mock.local/v1/chat/completions");
     assert.deepEqual(calls[0].body.response_format, { type: "json_object" });
@@ -250,6 +257,8 @@ test("judge collects git diff --stat and parses compact JSON verdict; non-git de
     assert.match(userMessage, /worker output text/);
     assert.match(userMessage, /test failed 1/);
     assert.match(userMessage, /src\/a\.mjs \| 3/);
+    assert.match(userMessage, /【未跟踪文件（git ls-files --others --exclude-standard）】/);
+    assert.match(userMessage, /无未跟踪文件/);
     assert.match(userMessage, /regressions/);
     assert.equal(result.ok, true);
     assert.equal(result.role, "judge");
@@ -311,6 +320,7 @@ test("reviewer collects capped git diff or safe files and returns red-team defec
       fetchImpl,
       execFileImpl: (cmd, args, opts) => {
         execCalls.push({ cmd, args, opts });
+        if (args[0] === "ls-files") return "";
         return `diff --git a/x.mjs b/x.mjs\n${"A".repeat(2000)}\nTAIL_DIFF_MARKER\n`;
       },
       env: {},
@@ -321,8 +331,14 @@ test("reviewer collects capped git diff or safe files and returns red-team defec
       query: "security review",
       focus: "auth",
     });
-    assert.equal(execCalls.length, 1);
-    assert.deepEqual(execCalls[0].args, ["diff"]);
+    assert.equal(execCalls.length, 2);
+    assert.deepEqual(execCalls[0].args, ["diff", "HEAD"]);
+    assert.deepEqual(execCalls[1].args, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0].body.response_format, { type: "json_object" });
     const diffMessage = calls[0].body.messages[1].content;
@@ -442,6 +458,7 @@ test("errors and responses never echo or log API keys (fetch throw, HTTP error, 
     loadConfig: () => makeConfig(),
     fetchImpl: throwFetch,
     env: {},
+    retryDelayMs: 1,
   });
   const thrown = await worker.run({ role: "ask", prompt: "hi" });
   assert.equal(thrown.ok, false);
@@ -475,6 +492,7 @@ test("errors and responses never echo or log API keys (fetch throw, HTTP error, 
     loadConfig: () => makeConfig(),
     fetchImpl: testFetch,
     env: {},
+    retryDelayMs: 1,
   });
   const testErr = await workerTest.testConnection({ apiKey: overrideSecret });
   assert.equal(testErr.ok, false);
@@ -764,6 +782,9 @@ test("HTTP 200 with empty content returns empty_content, finishReason, and compa
       reason: "empty_content",
       finishReason: "length",
       usage: { in: 120, out: 400, reasoning: 400 },
+      retryable: false,
+      attempts: 1,
+      status: 200,
     });
     const scout = await worker.run({
       role: "scout",
@@ -897,7 +918,7 @@ test("continue_check returns CONTINUE for incomplete tool_limit work, and role a
   assert.match(calls[0].body.messages[1].content, /实现 v1\.6\.3 并补充单测/);
 });
 
-test("continue_check parse failure, invalid verdict, and API failure fail open to ABORT (never CONTINUE)", async () => {
+test("continue_check parse failure/invalid verdict stay fail-closed ABORT; transport timeout is retryable without verdict", async () => {
   const ws = makeTempWorkspace();
   try {
     const badJsonFetch = makeFetch(() => openAiResponse("not-json-at-all")).fetchImpl;
@@ -940,6 +961,7 @@ test("continue_check parse failure, invalid verdict, and API failure fail open t
       loadConfig: () => makeConfig({ timeoutMs: 25 }),
       fetchImpl: () => new Promise(() => {}),
       env: {},
+      retryDelayMs: 1,
     });
     const timedOut = await timeoutWorker.run({
       role: "judge",
@@ -949,10 +971,467 @@ test("continue_check parse failure, invalid verdict, and API failure fail open t
       reason: "tool_limit",
     });
     assert.equal(timedOut.ok, false);
-    assert.equal(timedOut.verdict, "ABORT");
+    assert.equal(timedOut.retryable, true);
+    assert.equal("verdict" in timedOut, false);
+    assert.equal(timedOut.attempts, 3);
+    assert.equal(timedOut.status, 0);
     assert.match(timedOut.summary, /request_timeout/);
+    assert.match(timedOut.error, /request_timeout_after_25ms/);
     assert.equal(JSON.stringify(timedOut).includes(SECRET), false);
   } finally {
     ws.cleanup();
   }
+});
+
+test("timeout covers a hung response body read, aborts the request, and reports a retryable failure", async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    async text() {
+      return new Promise(() => {});
+    },
+  }));
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig({ timeoutMs: 25 }),
+    fetchImpl,
+    env: {},
+    maxAttempts: 2,
+    retryDelayMs: 1,
+  });
+  const startedAt = Date.now();
+  const result = await worker.run({ role: "ask", prompt: "hi" });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.ok, false);
+  assert.equal(result.retryable, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.status, 200);
+  assert.match(result.error, /request_timeout_after_25ms/);
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls.every((call) => call.init.signal.aborted === true),
+    "each timed-out attempt must abort its request signal"
+  );
+  assert.ok(elapsed < 1000, `timeout retries should finish promptly, took ${elapsed}ms`);
+});
+
+test("retries 429 and 503 responses, then returns ok:true when a later attempt succeeds", async () => {
+  let index = 0;
+  const { fetchImpl, calls } = makeFetch(() => {
+    const n = index;
+    index += 1;
+    if (n === 0) {
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: (name) => (name.toLowerCase() === "retry-after" ? "0" : null) },
+        async text() {
+          return JSON.stringify({ error: { message: "rate limited" } });
+        },
+      };
+    }
+    if (n === 1) {
+      return {
+        ok: false,
+        status: 503,
+        headers: { get: () => null },
+        async text() {
+          return "service unavailable";
+        },
+      };
+    }
+    return openAiResponse("pong");
+  });
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig(),
+    fetchImpl,
+    env: {},
+    maxAttempts: 3,
+    retryDelayMs: 1,
+  });
+  const result = await worker.run({ role: "ask", prompt: "hi" });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, "pong");
+  assert.equal(calls.length, 3);
+});
+
+test("retries transient response-body read failures before giving up", async () => {
+  let index = 0;
+  const { fetchImpl, calls } = makeFetch(() => {
+    const n = index;
+    index += 1;
+    if (n === 0) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        async text() {
+          throw new Error("socket reset while reading body");
+        },
+      };
+    }
+    return openAiResponse("recovered");
+  });
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig(),
+    fetchImpl,
+    env: {},
+    maxAttempts: 2,
+    retryDelayMs: 1,
+  });
+  const result = await worker.run({ role: "ask", prompt: "hi" });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, "recovered");
+  assert.equal(calls.length, 2);
+
+  const failing = makeFetch(() => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    async text() {
+      throw new Error("body always fails");
+    },
+  }));
+  const failingWorker = createApiWorker({
+    loadConfig: () => makeConfig(),
+    fetchImpl: failing.fetchImpl,
+    env: {},
+    maxAttempts: 2,
+    retryDelayMs: 1,
+  });
+  const failed = await failingWorker.run({ role: "ask", prompt: "hi" });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.retryable, true);
+  assert.equal(failed.attempts, 2);
+  assert.equal(failed.status, 200);
+  assert.match(failed.error, /response_read_failed/);
+  assert.equal(failing.calls.length, 2);
+});
+
+test("persistent 500 exhausts the bounded retry budget and reports retryable metadata", async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({
+    ok: false,
+    status: 500,
+    headers: { get: () => null },
+    async text() {
+      return JSON.stringify({ error: { message: "upstream boom" } });
+    },
+  }));
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig(),
+    fetchImpl,
+    env: {},
+    maxAttempts: 3,
+    retryDelayMs: 1,
+  });
+  const result = await worker.run({ role: "ask", prompt: "hi" });
+  assert.equal(result.ok, false);
+  assert.equal(result.retryable, true);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.status, 500);
+  assert.match(result.error, /HTTP 500/);
+  assert.match(result.error, /upstream boom/);
+  assert.equal(calls.length, 3, "default bounded retry budget must stop at 3 attempts");
+});
+
+test("non-retryable HTTP 4xx responses are attempted once and marked retryable:false", async () => {
+  for (const status of [400, 401, 403, 404, 422]) {
+    const { fetchImpl, calls } = makeFetch(() => ({
+      ok: false,
+      status,
+      headers: { get: () => null },
+      async text() {
+        return JSON.stringify({ error: { message: `status ${status} failure` } });
+      },
+    }));
+    const worker = createApiWorker({
+      loadConfig: () => makeConfig(),
+      fetchImpl,
+      env: {},
+      maxAttempts: 3,
+      retryDelayMs: 1,
+    });
+    const result = await worker.run({ role: "ask", prompt: "hi" });
+    assert.equal(result.ok, false);
+    assert.equal(result.retryable, false, `status ${status} must not be retryable`);
+    assert.equal(result.attempts, 1, `status ${status} must not be retried`);
+    assert.equal(result.status, status);
+    assert.match(result.error, new RegExp(`HTTP ${status}`));
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("judge diff --stat uses HEAD (staged changes included) and lists untracked files", async () => {
+  const ws = makeTempWorkspace();
+  try {
+    const execCalls = [];
+    const { fetchImpl, calls } = makeFetch(() =>
+      openAiResponse('{"verdict":"PASS","summary":"ok","issues":[]}')
+    );
+    const worker = createApiWorker({
+      loadConfig: () => makeConfig(),
+      fetchImpl,
+      env: {},
+      execFileImpl: (cmd, args, opts) => {
+        execCalls.push({ cmd, args, opts });
+        if (args[0] === "diff") {
+          assert.deepEqual(args, ["diff", "--stat", "HEAD"]);
+          return " src/staged.mjs | 2 ++\n 1 file changed, 2 insertions(+)\n";
+        }
+        if (args[0] === "ls-files") {
+          assert.deepEqual(args, ["ls-files", "--others", "--exclude-standard", "-z"]);
+          return "src/untracked-new.mjs\0docs/notes.md\0";
+        }
+        throw new Error(`unexpected git args: ${args.join(" ")}`);
+      },
+    });
+    const result = await worker.run({
+      role: "judge",
+      cwd: ws.dir,
+      goal: "review staged work",
+      workerOutput: "done",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(execCalls.length, 2);
+    const userMessage = calls[0].body.messages[1].content;
+    assert.match(userMessage, /src\/staged\.mjs \| 2/);
+    assert.match(userMessage, /【未跟踪文件（git ls-files --others --exclude-standard）】/);
+    assert.match(userMessage, /src\/untracked-new\.mjs/);
+    assert.match(userMessage, /docs\/notes\.md/);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test("reviewer diff uses HEAD and appends safe untracked file contents with truncation and path boundaries", async () => {
+  const ws = makeTempWorkspace();
+  try {
+    fs.writeFileSync(
+      path.join(ws.dir, "src", "untracked-new.mjs"),
+      'export const UNTRACKED_MARKER = "fresh";\n',
+      "utf8"
+    );
+    const execFileImpl = (cmd, args, opts) => {
+      if (args[0] === "diff") {
+        assert.deepEqual(args, ["diff", "HEAD"]);
+        return "diff --git a/src/app.mjs b/src/app.mjs\n@@ -1 +1 @@\n-old\n+tracked-change\n";
+      }
+      if (args[0] === "ls-files") {
+        assert.deepEqual(args, ["ls-files", "--others", "--exclude-standard", "-z"]);
+        return [
+          "src/untracked-new.mjs",
+          "../outside-secret.txt",
+          ws.outsideFile,
+        ].join("\0");
+      }
+      throw new Error(`unexpected git args: ${args.join(" ")}`);
+    };
+    const { fetchImpl, calls } = makeFetch(() =>
+      openAiResponse(JSON.stringify({ status: "clean", p0: [], p1: [], p2: [], summary: "ok" }))
+    );
+    const worker = createApiWorker({
+      loadConfig: () => makeConfig(),
+      fetchImpl,
+      env: {},
+      execFileImpl,
+    });
+    const result = await worker.run({ role: "reviewer", cwd: ws.dir, query: "review changes" });
+    assert.equal(result.ok, true);
+    assert.equal(calls.length, 1);
+    const message = calls[0].body.messages[1].content;
+    assert.match(message, /\+tracked-change/);
+    assert.match(message, /--- untracked: src\/untracked-new\.mjs ---/);
+    assert.match(message, /UNTRACKED_MARKER = "fresh"/);
+    assert.equal(message.includes("TOPSECRET_OUTSIDE_123"), false);
+    assert.equal(message.includes("outside-secret.txt"), false);
+
+    // Untracked content obeys maxDiffChars and is truncated with a marker.
+    fs.writeFileSync(
+      path.join(ws.dir, "src", "huge-untracked.mjs"),
+      `UNTRACKED_HEAD\n${"B".repeat(4000)}\nUNTRACKED_TAIL_MARKER\n`,
+      "utf8"
+    );
+    const roles = clone(DEFAULT_CONFIG.api.roles);
+    roles.reviewer = { enabled: true, model: "deepseek-v4.1-flash", maxDiffChars: 320 };
+    const { fetchImpl: fetch2, calls: calls2 } = makeFetch(() =>
+      openAiResponse(JSON.stringify({ status: "clean", p0: [], p1: [], p2: [], summary: "ok" }))
+    );
+    const worker2 = createApiWorker({
+      loadConfig: () => makeConfig({ roles }),
+      fetchImpl: fetch2,
+      env: {},
+      execFileImpl: (cmd, args) => {
+        if (args[0] === "diff") return "";
+        if (args[0] === "ls-files") return "src/huge-untracked.mjs\0";
+        throw new Error(`unexpected git args: ${args.join(" ")}`);
+      },
+    });
+    const truncated = await worker2.run({ role: "reviewer", cwd: ws.dir });
+    assert.equal(truncated.ok, true);
+    const message2 = calls2[0].body.messages[1].content;
+    assert.match(message2, /--- untracked: src\/huge-untracked\.mjs ---/);
+    assert.match(message2, /UNTRACKED_HEAD/);
+    assert.match(message2, /\[truncated\]/);
+    assert.equal(message2.includes("UNTRACKED_TAIL_MARKER"), false);
+    const diffSection = message2.split("【待审内容】\n")[1];
+    assert.ok(diffSection.length <= 320, `diff section should be capped at 320 chars, got ${diffSection.length}`);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test("untracked file listing failure degrades safely for judge and reviewer", async () => {
+  const ws = makeTempWorkspace();
+  try {
+    const { fetchImpl, calls } = makeFetch((url, init, body, idx) => {
+      if (idx === 0) {
+        return openAiResponse('{"verdict":"PASS","summary":"ok","issues":[]}');
+      }
+      return openAiResponse(
+        JSON.stringify({ status: "clean", p0: [], p1: [], p2: [], summary: "ok" })
+      );
+    });
+    const gitCalls = [];
+    const worker = createApiWorker({
+      loadConfig: () => makeConfig(),
+      fetchImpl,
+      env: {},
+      execFileImpl: (cmd, args) => {
+        gitCalls.push(args);
+        if (args[0] === "ls-files") throw new Error("ls-files unavailable");
+        if (args[0] === "diff" && args[1] === "--stat") return " src/a.mjs | 1 +\n";
+        if (args[0] === "diff") return "diff --git a/src/a.mjs b/src/a.mjs\n+change-marker\n";
+        throw new Error(`unexpected git args: ${args.join(" ")}`);
+      },
+    });
+    const judge = await worker.run({
+      role: "judge",
+      cwd: ws.dir,
+      goal: "check degraded git",
+      workerOutput: "done",
+    });
+    assert.equal(judge.ok, true);
+    const judgeMessage = calls[0].body.messages[1].content;
+    assert.match(judgeMessage, /src\/a\.mjs \| 1/);
+    assert.match(judgeMessage, /未跟踪文件枚举失败，已安全降级/);
+
+    const reviewer = await worker.run({ role: "reviewer", cwd: ws.dir });
+    assert.equal(reviewer.ok, true);
+    assert.equal(reviewer.status, "clean");
+    const reviewerMessage = calls[1].body.messages[1].content;
+    assert.match(reviewerMessage, /\+change-marker/);
+    assert.equal(gitCalls.filter((args) => args[0] === "ls-files").length, 2);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test("testConnection rejects unknown apiKeyEnv names without fetching or leaking secrets", async () => {
+  const env = {
+    OPENCODE_GO_API_KEY: "configured-env-secret",
+    OPENCODE_API_KEY: "fallback-env-secret",
+    AWS_SECRET_ACCESS_KEY: "aws-secret-value",
+    PATH: "/usr/bin",
+  };
+  const { fetchImpl, calls } = makeFetch(() => openAiResponse("pong"));
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig({ apiKey: "" }),
+    fetchImpl,
+    env,
+  });
+  for (const opts of [
+    { apiKeyEnv: "AWS_SECRET_ACCESS_KEY" },
+    { apiKeyEnv: "PATH" },
+    { apiKeyEnv: "AWS_SECRET_ACCESS_KEY", apiKey: "explicit-key-123" },
+    { apiKeyEnv: "OPENCODE_GO_API_KEY_EXTRA" },
+  ]) {
+    const result = await worker.testConnection(opts);
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "api_key_env_not_allowed");
+    assert.equal("apiKey" in result, false);
+    const json = JSON.stringify(result);
+    assert.equal(json.includes("configured-env-secret"), false);
+    assert.equal(json.includes("fallback-env-secret"), false);
+    assert.equal(json.includes("aws-secret-value"), false);
+    assert.equal(json.includes("explicit-key-123"), false);
+  }
+  assert.equal(calls.length, 0, "rejected apiKeyEnv must never trigger fetch");
+
+  const allowed = await worker.testConnection({ apiKeyEnv: "OPENCODE_GO_API_KEY" });
+  assert.equal(allowed.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer configured-env-secret");
+  const fallbackAllowed = await worker.testConnection({ apiKeyEnv: "OPENCODE_API_KEY" });
+  assert.equal(fallbackAllowed.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].init.headers.Authorization, "Bearer fallback-env-secret");
+
+  const customCfg = makeConfig({ apiKey: "", apiKeyEnv: "MY_CUSTOM_KEY" });
+  const customFetch = makeFetch(() => openAiResponse("pong"));
+  const customWorker = createApiWorker({
+    loadConfig: () => customCfg,
+    fetchImpl: customFetch.fetchImpl,
+    env: { MY_CUSTOM_KEY: "custom-env-secret", OPENCODE_GO_API_KEY: "default-env-secret" },
+  });
+  const customAllowed = await customWorker.testConnection({ apiKeyEnv: "MY_CUSTOM_KEY" });
+  assert.equal(customAllowed.ok, true);
+  assert.equal(customFetch.calls.length, 1);
+  assert.equal(customFetch.calls[0].init.headers.Authorization, "Bearer custom-env-secret");
+  const customRejected = await customWorker.testConnection({ apiKeyEnv: "OPENCODE_GO_API_KEY" });
+  assert.equal(customRejected.ok, false);
+  assert.equal(customRejected.error, "api_key_env_not_allowed");
+  assert.equal(customFetch.calls.length, 1);
+  assert.equal(JSON.stringify(customRejected).includes("default-env-secret"), false);
+});
+
+test("testConnection refuses arbitrary baseUrl overrides with saved/env keys unless an explicit apiKey is given", async () => {
+  const { fetchImpl, calls } = makeFetch(() => openAiResponse("pong"));
+  const worker = createApiWorker({
+    loadConfig: () => makeConfig(),
+    fetchImpl,
+    env: { OPENCODE_API_KEY: "env-secret-key-xyz" },
+  });
+  for (const opts of [
+    { baseUrl: "http://evil.local/v1" },
+    { baseUrl: "https://evil.local/v1/" },
+    { baseUrl: "http://mock.local/v1/alternate" },
+    { baseUrl: "http://evil.local/v1", apiKey: "   " },
+  ]) {
+    const result = await worker.testConnection(opts);
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "base_url_override_not_allowed");
+    const json = JSON.stringify(result);
+    assert.equal(json.includes(SECRET), false);
+    assert.equal(json.includes("env-secret-key-xyz"), false);
+  }
+  assert.equal(calls.length, 0, "saved/env keys must not be sent to an overridden baseUrl");
+
+  // Normalized-equal baseUrl is not an override and may still use the saved key.
+  const same = await worker.testConnection({ baseUrl: "http://mock.local/v1/" });
+  assert.equal(same.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://mock.local/v1/chat/completions");
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${SECRET}`);
+
+  // An explicit apiKey still allows a custom baseUrl (existing override contract).
+  const explicit = await worker.testConnection({
+    baseUrl: "http://custom.local/openai/v1",
+    apiKey: "sk-explicit-custom-123",
+  });
+  assert.equal(explicit.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "http://custom.local/openai/v1/chat/completions");
+  assert.equal(calls[1].init.headers.Authorization, "Bearer sk-explicit-custom-123");
+
+  // Same protection applies when the key is resolved from the environment.
+  const envWorker = createApiWorker({
+    loadConfig: () => makeConfig({ apiKey: "" }),
+    fetchImpl,
+    env: { OPENCODE_GO_API_KEY: "env-secret-key-xyz" },
+  });
+  const envRejected = await envWorker.testConnection({ baseUrl: "http://evil.local/v1" });
+  assert.equal(envRejected.ok, false);
+  assert.equal(envRejected.error, "base_url_override_not_allowed");
+  assert.equal(calls.length, 2, "env key override rejection must not trigger fetch");
+  assert.equal(JSON.stringify(envRejected).includes("env-secret-key-xyz"), false);
 });

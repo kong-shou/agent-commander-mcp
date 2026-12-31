@@ -85,6 +85,47 @@ async (options = {}) => {
     isElementVisible(textbox)
   );
 
+  const CONVERSATION_SELECTOR =
+    "message-content, model-response, .model-response-text, user-query, .user-query, query-container, .query-content, conversation-container, .conversation-container, .conversation, chat-history, .chat-history, [data-test-id*='conversation']";
+  const AUTH_CONTAINER_SELECTOR =
+    '[role="alert"], [role="dialog"], [aria-modal="true"], .mat-mdc-snack-bar-label, .mat-snack-bar-container, .error-container, .error-message, .auth-error, .auth-modal, .login-error, [class*="auth-error"], [class*="login-error"], [data-test-id*="error"]';
+  const normalizeSpace = (value) =>
+    String(value || "")
+      .replace(/\u00A0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const isConversationNode = (el) => {
+    if (!el) return false;
+    const tag = String(el.tagName || el.nodeName || "").toUpperCase();
+    if (
+      tag === "MESSAGE-CONTENT" ||
+      tag === "MODEL-RESPONSE" ||
+      tag === "USER-QUERY" ||
+      tag === "CONVERSATION-CONTAINER" ||
+      tag === "QUERY-CONTAINER" ||
+      tag === "CHAT-HISTORY"
+    ) {
+      return true;
+    }
+    const cls = typeof el.className === "string" ? el.className : attr(el, "class");
+    const testId = attr(el, "data-test-id");
+    const id = attr(el, "id");
+    return /(?:^|[\s_-])(?:conversation(?:-container)?|message-content|model-response|user-query|query-content|chat-history)(?:$|[\s_-])/i.test(
+      `${cls} ${id} ${testId}`
+    );
+  };
+  const isInConversationArea = (el) => {
+    let node = el;
+    let depth = 0;
+    while (node && depth < 64) {
+      if (isConversationNode(node)) return true;
+      node = node.parentElement || node.parentNode || null;
+      depth += 1;
+    }
+    return false;
+  };
+  const conversationNodes = queryAll(CONVERSATION_SELECTOR);
+
   const bodyText = (() => {
     try {
       if (!document.body) return "";
@@ -93,12 +134,36 @@ async (options = {}) => {
       return "";
     }
   })();
-  let authPageText = bodyText;
-  for (let i = 0; i < responses.length; i += 1) {
-    const responseText = txt(responses[i]);
-    if (responseText && authPageText.includes(responseText)) {
-      authPageText = authPageText.replace(responseText, " ");
+  // Text-based auth evidence is ONLY collected when the editor is unavailable.
+  // A usable editor short-circuits every text heuristic: prompts/history/answers
+  // frequently contain phrases like "请先登录" or "session expired".
+  let authEvidenceText = "";
+  if (!editorAvailable) {
+    let filteredBody = normalizeSpace(bodyText);
+    const excludedTexts = [];
+    for (let i = 0; i < conversationNodes.length; i += 1) {
+      const nodeText = normalizeSpace(txt(conversationNodes[i]));
+      if (nodeText) excludedTexts.push(nodeText);
     }
+    for (let i = 0; i < responses.length; i += 1) {
+      const nodeText = normalizeSpace(txt(responses[i]));
+      if (nodeText) excludedTexts.push(nodeText);
+    }
+    // Remove complete conversation/user/model blocks first (longest first so
+    // nested nodes do not leave fragments behind), then individual messages.
+    const uniqueExcluded = Array.from(new Set(excludedTexts)).sort(
+      (a, b) => b.length - a.length
+    );
+    for (let i = 0; i < uniqueExcluded.length; i += 1) {
+      filteredBody = filteredBody.split(uniqueExcluded[i]).join(" ");
+    }
+    const authContainers = queryAll(AUTH_CONTAINER_SELECTOR);
+    const containerText = authContainers
+      .filter((el) => isElementVisible(el) && !isInConversationArea(el))
+      .map((el) => normalizeSpace(txt(el)))
+      .filter(Boolean)
+      .join(" ");
+    authEvidenceText = normalizeSpace(`${containerText} ${filteredBody}`);
   }
   const controlNodes = new Set(buttons);
   try {
@@ -111,6 +176,7 @@ async (options = {}) => {
   const hasSignInButton = Array.from(controlNodes).some((el) => {
     if (!el || el.disabled === true || attr(el, "aria-disabled") === "true") return false;
     if (!isElementVisible(el)) return false;
+    if (isInConversationArea(el)) return false;
     const labels = [txt(el), attr(el, "aria-label"), attr(el, "value")]
       .map((value) => String(value || "").replace(/\s+/g, " ").trim())
       .filter(Boolean);
@@ -121,15 +187,15 @@ async (options = {}) => {
     /accounts\.google\.com|servicelogin|signin|rejected/i.test(href);
   const sessionExpiredText =
     /会话已过期|登录已过期|重新登录|session\s*(?:has\s*)?expired|re-?login|please\s+sign\s+in\s+again/i.test(
-      authPageText
+      authEvidenceText
     );
   const loginRequiredText =
     /无法登录|请(?:先)?登录|登录以继续|sign\s+in\s+to\s+continue|not\s+signed\s+in|signed\s+out/i.test(
-      authPageText
+      authEvidenceText
     );
   const accountErrorText =
     /账号错误|账号异常|账户错误|账户异常|账号不可用|账户不可用|无法访问(?:您的)?账号|无法访问此账号|account\s+(?:error|disabled|unavailable|suspended)|there\s+was\s+an?\s+error\s+(?:with|loading)\s+your\s+account/i.test(
-      authPageText
+      authEvidenceText
     );
 
   let usable = true;
@@ -137,13 +203,13 @@ async (options = {}) => {
   if (urlNeedsLogin) {
     usable = false;
     authReason = "login_required";
-  } else if (sessionExpiredText) {
+  } else if (!editorAvailable && sessionExpiredText) {
     usable = false;
     authReason = "session_expired";
-  } else if (loginRequiredText) {
+  } else if (!editorAvailable && loginRequiredText) {
     usable = false;
     authReason = "login_required";
-  } else if (accountErrorText) {
+  } else if (!editorAvailable && accountErrorText) {
     usable = false;
     authReason = "account_error";
   } else if (hasSignInButton && !editorAvailable) {
@@ -303,7 +369,19 @@ async (options = {}) => {
 
   const quotaInfo = includeQuota ? await fetchOfficialQuota() : null;
   const quotaPercent = quotaInfo?.fiveHour?.remainingPercent ?? null;
-  const lowQuota = quotaPercent !== null && quotaPercent <= 15;
+  const weeklyPercent = quotaInfo?.weekly?.remainingPercent ?? null;
+  const rawMinQuota = Number(options.minQuotaPercent);
+  const hasMinQuota =
+    options.minQuotaPercent !== undefined &&
+    options.minQuotaPercent !== null &&
+    Number.isFinite(rawMinQuota) &&
+    rawMinQuota >= 0;
+  const lowThreshold = hasMinQuota ? rawMinQuota : 15;
+  const lowQuota =
+    (quotaPercent !== null &&
+      (hasMinQuota ? quotaPercent < lowThreshold : quotaPercent <= lowThreshold)) ||
+    (weeklyPercent !== null &&
+      (hasMinQuota ? weeklyPercent < lowThreshold : weeklyPercent <= lowThreshold));
 
   const hasPendingPermission =
     /要允许\s*Gemini\s*使用/.test(document.body ? document.body.innerText : "") &&
@@ -331,7 +409,7 @@ async (options = {}) => {
     quotaPercent,
     lowQuota,
     quotaReset: quotaInfo?.fiveHour?.resetIn ?? null,
-    weeklyPercent: quotaInfo?.weekly?.remainingPercent ?? null,
+    weeklyPercent,
     weeklyReset: quotaInfo?.weekly?.resetIn ?? null,
     tier: quotaInfo?.tier ?? null,
     lastBridgeOp,

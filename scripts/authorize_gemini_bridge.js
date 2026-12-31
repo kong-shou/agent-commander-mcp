@@ -96,11 +96,15 @@ async (options = {}) => {
   const responseCountBefore = responseCount();
   const boxBefore = findTextbox();
   const draftBefore = boxBefore ? txt(boxBefore) : "";
-  void draftBefore;
-  btn.click();
   if (dryRun) {
     return { ok: true, dryRun: true, foundButton: true, alreadyActivated: false };
   }
+  // A matching ticket that already existed before the activate click is user
+  // content (or a stale draft), never a freshly injected bridge ticket.
+  if (TICKET_RE.test(draftBefore)) {
+    return { ok: false, reason: "existing_ticket_draft" };
+  }
+  btn.click();
 
   const ticketDeadline = Date.now() + ticketWaitMs;
   let ticket = "";
@@ -109,11 +113,13 @@ async (options = {}) => {
     const box = findTextbox();
     const draft = box ? txt(box) : "";
     const match = draft.match(TICKET_RE);
+    const isNewTicket =
+      !!match && draft !== draftBefore && !TICKET_RE.test(draftBefore);
     const currentBtn = findActivateButton() || btn;
     if (attr(currentBtn, "data-activated") === "true" && !match) {
       return { ok: true, activated: true, sent: false };
     }
-    if (match) {
+    if (isNewTicket) {
       ticket = match[0];
       const candidate = findSendButton(btn);
       if (candidate && !candidate.disabled) {
@@ -125,6 +131,19 @@ async (options = {}) => {
   }
   if (!ticket) {
     return { ok: false, reason: "ticket_timeout" };
+  }
+  // The ticket may arrive just before ticketWaitMs expires while Angular is
+  // still enabling the Send button. Give it an additional bounded wait.
+  if (!sendBtn) {
+    const sendDeadline = Date.now() + Math.max(ticketWaitMs, bindWaitMs);
+    while (Date.now() < sendDeadline) {
+      const candidate = findSendButton(btn);
+      if (candidate && !candidate.disabled) {
+        sendBtn = candidate;
+        break;
+      }
+      await sleep(Math.min(pollMs, Math.max(1, sendDeadline - Date.now())));
+    }
   }
   if (!sendBtn) {
     return { ok: false, reason: "send_button_not_ready" };

@@ -508,12 +508,27 @@ async (action, args = {}) => {
           warnings,
         };
       }
+      if (
+        !createdProject ||
+        createdProject.projectId === undefined ||
+        createdProject.projectId === null ||
+        String(createdProject.projectId).trim() === ""
+      ) {
+        return {
+          ok: false,
+          error: "create_unconfirmed",
+          workspace: dirPath,
+          workspaceId: null,
+          projectId: null,
+          warnings,
+        };
+      }
       return {
         ok: true,
         existed: false,
         workspace: dirPath,
-        workspaceId: createdProject ? createdProject.projectId : null,
-        projectId: createdProject ? createdProject.projectId : null,
+        workspaceId: createdProject.projectId,
+        projectId: createdProject.projectId,
         title: createdProject ? createdProject.name : title || baseName,
         name: createdProject ? createdProject.name : title || baseName,
         ...(warnings.length ? { warnings } : {}),
@@ -708,13 +723,12 @@ async (action, args = {}) => {
           url: location.href,
         };
       }
+      const beforeSession = parseSessionId(location.href);
       try {
         btn.click();
       } catch (err) {
         return { ok: false, error: "new_chat_click_failed", chatMode };
       }
-      await sleep(120);
-      const beforeSession = parseSessionId(location.href);
       const ready = await waitFor(
         () => {
           const editor = findEditor();
@@ -732,6 +746,7 @@ async (action, args = {}) => {
         mode: "new_chat",
         sessionId: parseSessionId(location.href),
         workspaceId: parseWorkspaceId(location.href),
+        previousSessionId: beforeSession,
         url: location.href,
         editorReady: Boolean(ready),
         clicked: selector,
@@ -753,6 +768,19 @@ async (action, args = {}) => {
           String(parseSessionId(location.href) || "") !== String(A.expectSessionId)
         ) {
           return false;
+        }
+        if (
+          A.rejectSessionId !== undefined &&
+          A.rejectSessionId !== null &&
+          String(A.rejectSessionId).trim() !== ""
+        ) {
+          const curSession = parseSessionId(location.href);
+          if (
+            !isPlainChatPath() &&
+            (!curSession || String(curSession) === String(A.rejectSessionId))
+          ) {
+            return false;
+          }
         }
         if (A.expectPlainChat && !isPlainChatPath()) return false;
         return true;

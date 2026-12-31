@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -19,6 +21,12 @@ const SIDECAR_DIR = path.resolve(
   "plugin",
   "sidecars",
   "commander_settings"
+);
+const INSTALLER_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "scripts",
+  "install-antigravity-plugin.mjs"
 );
 
 function clone(value) {
@@ -57,6 +65,36 @@ function openAiReply(content) {
   return jsonResponse({
     choices: [{ index: 0, message: { role: "assistant", content } }],
     usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  });
+}
+
+function rawHttpRequest(urlString, options = {}) {
+  const parsed = new URL(urlString);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method || "GET",
+        headers: options.headers || {},
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {}
+          resolve({ status: res.statusCode, headers: res.headers, body: text, json });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (options.body) req.write(options.body);
+    req.end();
   });
 }
 
@@ -215,6 +253,7 @@ test("POST /api/test-api forwards override and never echoes the API key", async 
       throw new Error("unexpected URL");
     };
     const env = temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" });
+    saveConfig({ api: { baseUrl: "http://mock-gateway.local/v1", apiKey: "sk-stored-secret-888" } }, { env });
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
@@ -237,13 +276,367 @@ test("POST /api/test-api forwards override and never echoes the API key", async 
     assert.equal(calls[0].init.headers.Authorization, `Bearer ${typedKey}`);
     assert.equal(JSON.stringify(res.json).includes(typedKey), false);
 
-    const missing = await controller.handleTestApi({ baseUrl: "http://mock-gateway.local/v1" });
+    const saved = await controller.handleTestApi({ baseUrl: "http://mock-gateway.local/v1" });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].init.headers.Authorization, "Bearer sk-stored-secret-888");
+
+    const mismatchedBase = await controller.handleTestApi({
+      baseUrl: "http://attacker.local/v1",
+      apiKeyEnv: "PATH",
+    });
+    assert.equal(mismatchedBase.status, 400);
+    assert.equal(mismatchedBase.json.ok, false);
+    assert.match(mismatchedBase.json.error, /api_key_env_override_not_allowed/);
+    assert.equal(calls.length, 2, "no fetch for forbidden test-api overrides");
+
+    const envRes = await controller.handleTestApi({ apiKeyEnv: "OPENCODE_API_KEY" });
+    assert.equal(envRes.status, 400);
+    assert.equal(envRes.json.error, "api_key_env_override_not_allowed");
+    assert.equal(calls.length, 2);
+
+    const badBase = await controller.handleTestApi({
+      baseUrl: "http://attacker.local/v1",
+    });
+    assert.equal(badBase.status, 400);
+    assert.equal(badBase.json.error, "base_url_override_not_allowed");
+    assert.equal(calls.length, 2);
+
+    const sameEnvName = await controller.handleTestApi({
+      baseUrl: "http://mock-gateway.local/v1/",
+      apiKeyEnv: "OPENCODE_GO_API_KEY",
+    });
+    assert.equal(sameEnvName.status, 200);
+    assert.equal(sameEnvName.json.ok, true);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].url, "http://mock-gateway.local/v1/chat/completions");
+
+    const missing = await (async () => {
+      const emptyDir = makeTempConfigDir();
+      try {
+        saveConfig({ api: { baseUrl: "http://mock-gateway.local/v1", apiKey: "" } }, { env: emptyDir.env() });
+        const c = createSettingsController({
+          env: emptyDir.env(),
+          fetchImpl: fakeFetch,
+          chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
+        });
+        return await c.handleTestApi({});
+      } finally {
+        emptyDir.cleanup();
+      }
+    })();
     assert.equal(missing.status, 200);
     assert.equal(missing.json.ok, false);
     assert.equal(missing.json.error, "missing_api_key");
-    assert.equal(calls.length, 1, "no fetch when key is missing");
+    assert.equal(calls.length, 3, "no fetch when key is missing");
   } finally {
     temp.cleanup();
+  }
+});
+
+test("sidecar blocks cross-origin/DNS-rebinding requests and drops wildcard CORS (P1-1)", async () => {
+  const temp = makeTempConfigDir();
+  let srv = null;
+  try {
+    const env = temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" });
+    saveConfig(
+      { api: { apiKey: "sk-sidecar-cors-secret", baseUrl: "http://mock.local/v1" } },
+      { env }
+    );
+    const fetchCalls = [];
+    const controller = createSettingsController({
+      env,
+      fetchImpl: async (url) => {
+        fetchCalls.push(String(url));
+        if (String(url) === "http://mock.local/v1/chat/completions") return openAiReply("pong");
+        throw new Error("unexpected URL");
+      },
+      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
+      probeTimeoutMs: 50,
+    });
+
+    const directOptions = await controller.dispatch({ method: "OPTIONS", pathname: "/api/test-api" });
+    assert.equal(directOptions.status, 405);
+    assert.equal(directOptions.headers["Access-Control-Allow-Origin"], undefined);
+
+    srv = createStandaloneServer({ controller, port: 0, host: "127.0.0.1" });
+    await srv.listen();
+
+    const sameGet = await fetch(`${srv.url}/api/config`, { headers: { Origin: srv.url } });
+    assert.equal(sameGet.status, 200);
+    assert.equal(sameGet.headers.get("access-control-allow-origin"), null);
+
+    const evilGet = await fetch(`${srv.url}/api/config`, {
+      headers: { Origin: "http://evil.example" },
+    });
+    assert.equal(evilGet.status, 403);
+    assert.equal(evilGet.headers.get("access-control-allow-origin"), null);
+    assert.equal((await evilGet.json()).error, "forbidden_origin");
+
+    const evilPost = await fetch(`${srv.url}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+      body: JSON.stringify({ config: { api: { baseUrl: "http://attacker.example/v1" } } }),
+    });
+    assert.equal(evilPost.status, 403);
+    assert.equal((await evilPost.json()).ok, false);
+
+    const evilTest = await fetch(`${srv.url}/api/test-api`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+      body: JSON.stringify({ baseUrl: "http://attacker.example/v1", apiKeyEnv: "PATH" }),
+    });
+    assert.equal(evilTest.status, 403);
+    assert.equal(fetchCalls.length, 0, "cross-origin test-api must not call fetch");
+
+    const evilPreflight = await fetch(`${srv.url}/api/test-api`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "http://evil.example",
+        "Access-Control-Request-Method": "POST",
+      },
+    });
+    assert.equal(evilPreflight.status, 403);
+    assert.equal(evilPreflight.headers.get("access-control-allow-origin"), null);
+
+    const sameOptions = await fetch(`${srv.url}/api/test-api`, {
+      method: "OPTIONS",
+      headers: { Origin: srv.url },
+    });
+    assert.equal(sameOptions.status, 405);
+    assert.equal(sameOptions.headers.get("access-control-allow-origin"), null);
+
+    const textPlain = await fetch(`${srv.url}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain", Origin: srv.url },
+      body: JSON.stringify({ config: { output: { tailLimit: 999 } } }),
+    });
+    assert.equal(textPlain.status, 415);
+    assert.equal((await textPlain.json()).error, "unsupported_media_type");
+
+    const badHost = await rawHttpRequest(`${srv.url}/api/config`, {
+      headers: { Host: "attacker.example" },
+    });
+    assert.equal(badHost.status, 403);
+    assert.equal(badHost.json.error, "forbidden_origin");
+
+    const badOriginPort = await fetch(`${srv.url}/api/config`, {
+      headers: { Origin: "http://127.0.0.1:1" },
+    });
+    assert.equal(badOriginPort.status, 403);
+
+    const nullOrigin = await fetch(`${srv.url}/api/config`, {
+      headers: { Origin: "null" },
+    });
+    assert.equal(nullOrigin.status, 403);
+
+    const crossSite = await fetch(`${srv.url}/api/config`, {
+      headers: { "Sec-Fetch-Site": "cross-site", Origin: srv.url },
+    });
+    assert.equal(crossSite.status, 403);
+
+    const localRaw = await rawHttpRequest(`${srv.url}/api/config`, {
+      headers: { Host: `127.0.0.1:${srv.port}` },
+    });
+    assert.equal(localRaw.status, 200);
+    assert.equal(localRaw.json.ok, true);
+    assert.equal(localRaw.headers["access-control-allow-origin"], undefined);
+
+    const savedAfter = loadConfig(env);
+    assert.equal(savedAfter.api.baseUrl, "http://mock.local/v1");
+    assert.equal(fetchCalls.length, 0);
+  } finally {
+    if (srv) await srv.close();
+    temp.cleanup();
+  }
+});
+
+test("POST /api/archive and restore surface persistence failures as 5xx (P2-11)", async () => {
+  const temp = makeTempConfigDir();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-archive-fail-"));
+  try {
+    const makeEnv = (archivePath) => ({
+      ...temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" }),
+      AGENT_COMMANDER_ARCHIVE: archivePath,
+      AGENT_COMMANDER_JOBS: path.join(dir, "jobs.json"),
+      AGENT_COMMANDER_LEASES: path.join(dir, "leases.json"),
+      AGENT_COMMANDER_INBOX: path.join(dir, "inbox.json"),
+      AGENT_COMMANDER_TRACE: path.join(dir, "trace.jsonl"),
+      AGENT_COMMANDER_SUMMARIES_DB: path.join(dir, "missing-summaries.db"),
+    });
+    const blockedArchiveDir = path.join(dir, "archive-is-directory");
+    fs.mkdirSync(blockedArchiveDir, { recursive: true });
+    const common = {
+      fetchImpl: async () => {
+        throw new Error("unexpected fetch");
+      },
+      chromeDevToolsActivePortPath: path.join(dir, "missing-DevToolsActivePort"),
+      probeTimeoutMs: 50,
+    };
+
+    const dirController = createSettingsController({
+      ...common,
+      env: makeEnv(blockedArchiveDir),
+    });
+    const dirRes = await dirController.handlePostArchive({ keys: ["persist-fail"] });
+    assert.equal(dirRes.status, 500);
+    assert.equal(dirRes.json.ok, false);
+    assert.match(dirRes.json.error, /archive/);
+    assert.equal(dirRes.json.archivedCount, 0);
+
+    const throwController = createSettingsController({
+      ...common,
+      env: makeEnv(path.join(dir, "archive-a.json")),
+      archiveSessions: () => {
+        throw new Error("disk full");
+      },
+    });
+    const throwRes = await throwController.handlePostArchive({ keys: ["persist-fail"] });
+    assert.equal(throwRes.status, 500);
+    assert.equal(throwRes.json.ok, false);
+    assert.match(throwRes.json.error, /disk full/);
+
+    const failShapeController = createSettingsController({
+      ...common,
+      env: makeEnv(path.join(dir, "archive-b.json")),
+      archiveSessions: () => ({ ok: false, error: "rename_failed", archivedCount: 0, items: [] }),
+    });
+    const failShapeRes = await failShapeController.handlePostArchive({ keys: ["persist-fail"] });
+    assert.equal(failShapeRes.status, 500);
+    assert.equal(failShapeRes.json.ok, false);
+    assert.equal(failShapeRes.json.error, "rename_failed");
+
+    const restoreThrowController = createSettingsController({
+      ...common,
+      env: makeEnv(path.join(dir, "archive-c.json")),
+      unarchiveSession: () => {
+        throw new Error("restore io failure");
+      },
+    });
+    const restoreRes = await restoreThrowController.handleRestoreArchive({ key: "some-key" });
+    assert.equal(restoreRes.status, 500);
+    assert.equal(restoreRes.json.ok, false);
+    assert.match(restoreRes.json.error, /restore io failure/);
+  } finally {
+    temp.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("install plugin generates a portable mcp_config and reports copy failures non-zero (P1-26)", () => {
+  const sharedModules = [
+    "commander-inbox.mjs",
+    "commander-config.mjs",
+    "commander-jobs.mjs",
+    "commander-leases.mjs",
+    "commander-trace.mjs",
+    "api-worker.mjs",
+  ];
+  const makeRoot = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "acm-install-root-"));
+    const dest = path.join(os.tmpdir(), `acm-install-dest-${path.basename(root)}`);
+    fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+    fs.copyFileSync(
+      INSTALLER_SCRIPT,
+      path.join(root, "scripts", "install-antigravity-plugin.mjs")
+    );
+    fs.mkdirSync(path.join(root, "adapters"), { recursive: true });
+    for (const name of sharedModules) {
+      fs.writeFileSync(path.join(root, "adapters", name), `// shared ${name}\n`, "utf8");
+    }
+    fs.writeFileSync(path.join(root, "server.mjs"), "// portable server entry\n", "utf8");
+    const pluginDir = path.join(root, "plugin");
+    fs.mkdirSync(path.join(pluginDir, "lib"), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, "sidecars", "commander_settings", "web"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(pluginDir, "sidecars", "commander_settings", "main.mjs"),
+      "// sidecar entry\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, "sidecars", "commander_settings", "web", "index.html"),
+      "<html>settings</html>\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, "mcp_config.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            commander: { command: "node", args: ["D:\\author-machine\\server.mjs"] },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    return { root, dest };
+  };
+  const cleanupRoot = (root, dest) => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dest, { recursive: true, force: true });
+  };
+
+  const okRoot = makeRoot();
+  try {
+    const script = path.join(okRoot.root, "scripts", "install-antigravity-plugin.mjs");
+    const result = spawnSync(process.execPath, [script], {
+      env: { ...process.env, AGENT_COMMANDER_PLUGIN_DEST: okRoot.dest },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /plugin installed:/);
+    assert.equal(result.stderr.includes("plugin installation failed"), false);
+    const generated = JSON.parse(
+      fs.readFileSync(path.join(okRoot.dest, "mcp_config.json"), "utf8")
+    );
+    assert.equal(generated.mcpServers.commander.command, "node");
+    assert.equal(
+      path.resolve(generated.mcpServers.commander.args[0]),
+      path.resolve(okRoot.root, "server.mjs")
+    );
+    assert.equal(
+      generated.mcpServers.commander.args[0].includes("author-machine"),
+      false
+    );
+    assert.equal(
+      fs.readFileSync(path.join(okRoot.dest, "sidecars", "commander_settings", "main.mjs"), "utf8"),
+      "// sidecar entry\n"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(okRoot.root, "plugin", "lib", "commander-trace.mjs"), "utf8"),
+      "// shared commander-trace.mjs\n"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(okRoot.dest, "lib", "commander-trace.mjs"), "utf8"),
+      "// shared commander-trace.mjs\n"
+    );
+  } finally {
+    cleanupRoot(okRoot.root, okRoot.dest);
+  }
+
+  const failRoot = makeRoot();
+  try {
+    fs.mkdirSync(path.join(failRoot.dest, "sidecars", "commander_settings", "main.mjs"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(failRoot.dest, "mcp_config.json"), { recursive: true });
+    const script = path.join(failRoot.root, "scripts", "install-antigravity-plugin.mjs");
+    const result = spawnSync(process.execPath, [script], {
+      env: { ...process.env, AGENT_COMMANDER_PLUGIN_DEST: failRoot.dest },
+      encoding: "utf8",
+    });
+    assert.notEqual(result.status, 0, "copy/config failures must exit non-zero");
+    assert.equal(result.stdout.includes("plugin installed"), false);
+    assert.match(result.stderr, /plugin installation failed/);
+    assert.match(result.stderr, /mcp_config\.json/);
+    assert.match(result.stderr, /main\.mjs/);
+  } finally {
+    cleanupRoot(failRoot.root, failRoot.dest);
   }
 });
 
@@ -334,7 +727,10 @@ test("standalone HTTP server serves index, config, test-api, and status routes",
   let srv = null;
   try {
     const env = temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" });
-    saveConfig({ api: { apiKey: "sk-standalone-secret" } }, { env });
+    saveConfig(
+      { api: { apiKey: "sk-standalone-secret", baseUrl: "http://mock.local/v1" } },
+      { env }
+    );
     const fakeFetch = async (url) => {
       if (String(url) === "http://mock.local/v1/chat/completions") return openAiReply("pong");
       if (String(url) === "http://127.0.0.1:8788/health") {
@@ -417,7 +813,10 @@ test("startManagedSidecar uses mock sidecar_sdk SidecarApp page/api/run contract
   const temp = makeTempConfigDir();
   try {
     const env = temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" });
-    saveConfig({ api: { apiKey: "sk-managed-secret" } }, { env });
+    saveConfig(
+      { api: { apiKey: "sk-managed-secret", baseUrl: "http://mock.local/v1" } },
+      { env }
+    );
     class MockResponse {
       constructor(body, init = {}) {
         this.body = body;

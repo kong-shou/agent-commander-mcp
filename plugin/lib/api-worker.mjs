@@ -40,6 +40,11 @@ const ROLE_DEFAULT_REASONING_EFFORT = {
   reviewer: "high",
 };
 const VALID_REASONING_EFFORTS = new Set(["low", "medium", "high"]);
+const RETRY_DEFAULT_MAX_ATTEMPTS = 3;
+const RETRY_MAX_ATTEMPTS_CAP = 10;
+const RETRY_DEFAULT_DELAY_MS = 250;
+const RETRY_MAX_DELAY_MS = 2000;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 409, 425, 429]);
 
 /** opencode-go requires the x-opencode-session routing header. */
 export function isOpencodeGateway({ provider, baseUrl } = {}) {
@@ -288,6 +293,79 @@ function sanitizeSecretText(text, secrets = []) {
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1***");
   out = out.replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, "sk-***");
   return out;
+}
+
+function isRetryableHttpStatus(status) {
+  return RETRYABLE_HTTP_STATUSES.has(status) || (status >= 500 && status <= 599);
+}
+
+function normalizeRetryDelayMs(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(RETRY_MAX_DELAY_MS, n);
+}
+
+function parseRetryAfterMs(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  let ms = null;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    ms = Math.round(Number(text) * 1000);
+  } else {
+    const at = Date.parse(text);
+    if (Number.isFinite(at)) ms = Math.max(0, at - Date.now());
+  }
+  if (ms === null || !Number.isFinite(ms) || ms < 0) return null;
+  return Math.min(RETRY_MAX_DELAY_MS, ms);
+}
+
+function retryAfterFromResponse(res) {
+  try {
+    const headers = res?.headers;
+    if (!headers) return null;
+    if (typeof headers.get === "function") return parseRetryAfterMs(headers.get("retry-after"));
+    if (typeof headers === "object") {
+      const key = Object.keys(headers).find((k) => k.toLowerCase() === "retry-after");
+      if (key) return parseRetryAfterMs(headers[key]);
+    }
+  } catch {}
+  return null;
+}
+
+function computeRetryDelayMs(attempt, baseDelayMs, retryAfterMs) {
+  const exponential = Math.min(
+    RETRY_MAX_DELAY_MS,
+    baseDelayMs * 2 ** Math.max(0, attempt - 1)
+  );
+  const honored =
+    retryAfterMs === null || retryAfterMs === undefined
+      ? exponential
+      : Math.max(exponential, retryAfterMs);
+  return Math.min(RETRY_MAX_DELAY_MS, honored);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeBaseUrlForCompare(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return raw.replace(/\/+$/, "");
+    }
+    parsed.hash = "";
+    const href = parsed.href;
+    const search = parsed.search;
+    const beforeQuery = href.slice(0, href.length - search.length);
+    return `${beforeQuery.replace(/\/+$/, "")}${search}`;
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
 }
 
 function isInsideDir(baseReal, target) {
@@ -548,7 +626,28 @@ async function runGit(execFileImpl, gitArgs, cwd, timeoutMs = 5000) {
   }
 }
 
-function collectReviewerFiles(cwd, files, maxChars) {
+function parseGitPathList(text) {
+  const out = [];
+  for (const chunk of String(text ?? "").split("\0")) {
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line) out.push(line);
+    }
+  }
+  return out;
+}
+
+async function listUntrackedFiles(execFileImpl, cwd, timeoutMs = 5000) {
+  const git = await runGit(
+    execFileImpl,
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    cwd,
+    timeoutMs
+  );
+  if (!git.ok) return { ok: false, files: [], error: git.error };
+  return { ok: true, files: parseGitPathList(git.text) };
+}
+
+function collectReviewerFiles(cwd, files, maxChars, labelPrefix = "") {
   let total = 0;
   const parts = [];
   let skipped = 0;
@@ -572,7 +671,7 @@ function collectReviewerFiles(cwd, files, maxChars) {
       text = text.slice(0, Math.max(0, remain - 20));
       truncated = true;
     }
-    const block = `--- ${resolved.rel} ---\n${text}${truncated ? "\n...[truncated]" : ""}`;
+    const block = `--- ${labelPrefix}${resolved.rel} ---\n${text}${truncated ? "\n...[truncated]" : ""}`;
     parts.push(block);
     total += block.length + 2;
   }
@@ -612,22 +711,32 @@ async function callChatCompletion({
   role,
   sessionId,
   processSessionId,
+  maxAttempts,
+  retryDelayMs,
 }) {
   const api = isPlainObject(cfg?.api) ? cfg.api : {};
   const rawBase = String(baseUrlOverride || api.baseUrl || "").trim();
-  if (!rawBase) return { ok: false, error: "missing_base_url" };
+  if (!rawBase) {
+    return { ok: false, error: "missing_base_url", retryable: false, attempts: 0, status: 0 };
+  }
   let normalizedBase;
   try {
     const parsed = new URL(rawBase);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("bad protocol");
     normalizedBase = rawBase.replace(/\/+$/, "");
   } catch {
-    return { ok: false, error: "invalid_base_url" };
+    return { ok: false, error: "invalid_base_url", retryable: false, attempts: 0, status: 0 };
   }
   const endpoint = /\/chat\/completions$/i.test(normalizedBase)
     ? normalizedBase
     : `${normalizedBase}/chat/completions`;
   const timeout = Math.max(1, Number(timeoutMs || api.timeoutMs) || 60000);
+  const attemptsLimit = clampPositiveInt(
+    maxAttempts,
+    RETRY_DEFAULT_MAX_ATTEMPTS,
+    RETRY_MAX_ATTEMPTS_CAP
+  );
+  const baseDelayMs = normalizeRetryDelayMs(retryDelayMs, RETRY_DEFAULT_DELAY_MS);
 
   const payload = { model, messages, stream: false };
   if (maxTokens) payload.max_tokens = maxTokens;
@@ -642,107 +751,180 @@ async function callChatCompletion({
     processSessionId,
   });
 
-  const controller = new AbortController();
-  let timer = null;
-  let res;
-  try {
+  // One attempt = fetch + full response-body read. The same timeout timer and
+  // AbortController cover both phases, so a stalled res.text() cannot hang forever.
+  const tryOnce = async () => {
+    const controller = new AbortController();
+    let timer = null;
+    let timedOut = false;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
+        timedOut = true;
         try {
           controller.abort();
         } catch {}
-        reject(new Error("request_timeout"));
+        const err = new Error(`request_timeout_after_${timeout}ms`);
+        err.code = "REQUEST_TIMEOUT";
+        reject(err);
       }, timeout);
     });
-    res = await Promise.race([
-      Promise.resolve().then(() =>
-        fetchImpl(endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        })
-      ),
-      timeoutPromise,
-    ]);
-  } catch (err) {
-    const rawMessage = err?.message === "request_timeout" ? `request_timeout_after_${timeout}ms` : err?.message || String(err || "fetch_failed");
-    return { ok: false, error: sanitizeSecretText(rawMessage, [apiKey]).slice(0, 500) };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-
-  let rawText = "";
-  let data = null;
-  try {
-    if (res && typeof res.text === "function") {
-      rawText = await res.text();
-    } else if (res && typeof res.json === "function") {
-      data = await res.json();
-      rawText = JSON.stringify(data);
-    } else if (res && typeof res.body === "string") {
-      rawText = res.body;
-    }
-  } catch (err) {
-    return { ok: false, error: sanitizeSecretText(err?.message || "response_read_failed", [apiKey]).slice(0, 500) };
-  }
-  if (!data && rawText) {
+    const isTimeoutError = (err) =>
+      timedOut ||
+      err?.code === "REQUEST_TIMEOUT" ||
+      /^request_timeout/.test(String(err?.message || ""));
     try {
-      data = JSON.parse(rawText);
-    } catch {
-      data = null;
+      const res = await Promise.race([
+        Promise.resolve().then(() =>
+          fetchImpl(endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          })
+        ),
+        timeoutPromise,
+      ]);
+
+      let rawText = "";
+      let data = null;
+      try {
+        if (res && typeof res.text === "function") {
+          rawText = await Promise.race([
+            Promise.resolve().then(() => res.text()),
+            timeoutPromise,
+          ]);
+        } else if (res && typeof res.json === "function") {
+          data = await Promise.race([
+            Promise.resolve().then(() => res.json()),
+            timeoutPromise,
+          ]);
+          rawText = JSON.stringify(data);
+        } else if (res && typeof res.body === "string") {
+          rawText = res.body;
+        }
+      } catch (err) {
+        const status = typeof res?.status === "number" ? res.status : 0;
+        const timeoutFailure = isTimeoutError(err);
+        const rawMessage = timeoutFailure
+          ? `request_timeout_after_${timeout}ms`
+          : err?.message || String(err || "response_read_failed");
+        return {
+          ok: false,
+          status,
+          error: sanitizeSecretText(
+            timeoutFailure ? rawMessage : `response_read_failed: ${rawMessage}`,
+            [apiKey]
+          ).slice(0, 500),
+          retryable: true,
+        };
+      }
+
+      if (!data && rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = null;
+        }
+      }
+      const status = typeof res?.status === "number" ? res.status : data ? 200 : 0;
+      const okStatus = res
+        ? res.ok === true || (res.ok === undefined && status >= 200 && status < 300)
+        : false;
+      if (!okStatus) {
+        let message = "";
+        if (data && data.error) {
+          message =
+            typeof data.error === "string"
+              ? data.error
+              : data.error.message || JSON.stringify(data.error);
+        } else if (data && data.message) {
+          message = String(data.message);
+        } else {
+          message = rawText || `HTTP ${status || "error"}`;
+        }
+        message = sanitizeSecretText(String(message).slice(0, 400), [apiKey]);
+        return {
+          ok: false,
+          status,
+          error: `HTTP ${status || "error"}: ${message}`,
+          retryable: !res || status === 0 ? true : isRetryableHttpStatus(status),
+          retryAfterMs: retryAfterFromResponse(res),
+        };
+      }
+      if (!data || !isPlainObject(data)) {
+        return { ok: false, status, error: "invalid_json_response", retryable: false };
+      }
+      if (data.error && !data.choices) {
+        const message =
+          typeof data.error === "string" ? data.error : data.error.message || "api_error";
+        return {
+          ok: false,
+          status,
+          error: `API error: ${sanitizeSecretText(message, [apiKey]).slice(0, 400)}`,
+          retryable: false,
+        };
+      }
+      const text = extractContent(data);
+      const usage = compactUsage(data.usage);
+      const finishReason = extractFinishReason(data);
+      if (!text) {
+        return {
+          ok: false,
+          status,
+          reason: "empty_content",
+          finishReason,
+          retryable: false,
+          ...(usage ? { usage } : {}),
+        };
+      }
+      return {
+        ok: true,
+        status,
+        text,
+        finishReason,
+        ...(usage ? { usage } : {}),
+        rawModel: data.model,
+      };
+    } catch (err) {
+      const rawMessage = isTimeoutError(err)
+        ? `request_timeout_after_${timeout}ms`
+        : err?.message || String(err || "fetch_failed");
+      return {
+        ok: false,
+        status: 0,
+        error: sanitizeSecretText(rawMessage, [apiKey]).slice(0, 500),
+        retryable: true,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-  }
-  const status = typeof res?.status === "number" ? res.status : data ? 200 : 0;
-  const okStatus = res
-    ? res.ok === true || (res.ok === undefined && status >= 200 && status < 300)
-    : false;
-  if (!okStatus) {
-    let message = "";
-    if (data && data.error) {
-      message =
-        typeof data.error === "string"
-          ? data.error
-          : data.error.message || JSON.stringify(data.error);
-    } else if (data && data.message) {
-      message = String(data.message);
-    } else {
-      message = rawText || `HTTP ${status || "error"}`;
+  };
+
+  let attempt = 0;
+  let lastResult = null;
+  while (attempt < attemptsLimit) {
+    attempt += 1;
+    const outcome = await tryOnce();
+    if (outcome.ok) {
+      const { retryAfterMs: _retryAfterMs, ...rest } = outcome;
+      return { ...rest, attempts: attempt };
     }
-    message = sanitizeSecretText(String(message).slice(0, 400), [apiKey]);
-    return { ok: false, status, error: `HTTP ${status || "error"}: ${message}` };
+    lastResult = outcome;
+    if (!outcome.retryable || attempt >= attemptsLimit) break;
+    const delay = computeRetryDelayMs(attempt, baseDelayMs, outcome.retryAfterMs ?? null);
+    if (delay > 0) await sleepMs(delay);
   }
-  if (!data || !isPlainObject(data)) {
-    return { ok: false, status, error: "invalid_json_response" };
-  }
-  if (data.error && !data.choices) {
-    const message =
-      typeof data.error === "string" ? data.error : data.error.message || "api_error";
-    return {
-      ok: false,
-      status,
-      error: `API error: ${sanitizeSecretText(message, [apiKey]).slice(0, 400)}`,
-    };
-  }
-  const text = extractContent(data);
-  const usage = compactUsage(data.usage);
-  const finishReason = extractFinishReason(data);
-  if (!text) {
-    return {
-      ok: false,
-      status,
-      reason: "empty_content",
-      finishReason,
-      ...(usage ? { usage } : {}),
-    };
-  }
+  const { retryAfterMs: _retryAfterMs, ...rest } = lastResult || {
+    ok: false,
+    status: 0,
+    error: "fetch_failed",
+    retryable: true,
+  };
   return {
-    ok: true,
-    status,
-    text,
-    finishReason,
-    ...(usage ? { usage } : {}),
-    rawModel: data.model,
+    ...rest,
+    retryable: rest.retryable === true,
+    attempts: attempt,
+    status: typeof rest.status === "number" ? rest.status : 0,
   };
 }
 
@@ -756,6 +938,12 @@ export function createApiWorker(deps = {}) {
     typeof deps.processSessionId === "string" && deps.processSessionId.trim()
       ? deps.processSessionId.trim()
       : PROCESS_SESSION_ID;
+  const maxAttempts = clampPositiveInt(
+    deps.maxAttempts,
+    RETRY_DEFAULT_MAX_ATTEMPTS,
+    RETRY_MAX_ATTEMPTS_CAP
+  );
+  const retryDelayMs = normalizeRetryDelayMs(deps.retryDelayMs, RETRY_DEFAULT_DELAY_MS);
 
   async function getConfig() {
     try {
@@ -830,6 +1018,10 @@ export function createApiWorker(deps = {}) {
         )
       : "";
     function failure(result) {
+      const meta = {};
+      if (typeof result?.retryable === "boolean") meta.retryable = result.retryable;
+      if (typeof result?.attempts === "number") meta.attempts = result.attempts;
+      if (typeof result?.status === "number") meta.status = result.status;
       if (result?.reason === "empty_content") {
         return {
           ok: false,
@@ -838,9 +1030,10 @@ export function createApiWorker(deps = {}) {
           reason: "empty_content",
           finishReason: result.finishReason || "",
           ...(result.usage ? { usage: result.usage } : {}),
+          ...meta,
         };
       }
-      return { ok: false, role, model, error: result?.error || "api_error" };
+      return { ok: false, role, model, error: result?.error || "api_error", ...meta };
     }
 
     if (role === "ask") {
@@ -867,6 +1060,8 @@ export function createApiWorker(deps = {}) {
         role,
         sessionId,
         processSessionId,
+        maxAttempts,
+        retryDelayMs,
       });
       if (!result.ok) return failure(result);
       return {
@@ -926,6 +1121,8 @@ export function createApiWorker(deps = {}) {
         role,
         sessionId,
         processSessionId,
+        maxAttempts,
+        retryDelayMs,
       });
       if (!result.ok) return failure(result);
       let text = stripCodeFences(result.text).trim();
@@ -969,12 +1166,18 @@ export function createApiWorker(deps = {}) {
           role,
           sessionId,
           processSessionId,
+          maxAttempts,
+          retryDelayMs,
         });
         if (!result.ok) {
-          const failReason = String(result.error || result.reason || "api_error").slice(0, 200);
+          const errorText = result.error || result.reason || "api_error";
+          const failReason = String(errorText).slice(0, 200);
           return {
             ok: false,
-            verdict: "ABORT",
+            retryable: result.retryable === true,
+            error: errorText,
+            ...(typeof result.attempts === "number" ? { attempts: result.attempts } : {}),
+            ...(typeof result.status === "number" ? { status: result.status } : {}),
             summary: `continue_check 调用失败（${failReason}），快速唤醒总指挥`,
             ...(result.reason ? { reason: result.reason } : {}),
             ...(result.finishReason ? { finishReason: result.finishReason } : {}),
@@ -1013,15 +1216,25 @@ export function createApiWorker(deps = {}) {
         };
       }
       const cwd = resolveCwd(args.cwd);
-      const git = await runGit(execFileImpl, ["diff", "--stat"], cwd, 5000);
+      const git = await runGit(execFileImpl, ["diff", "--stat", "HEAD"], cwd, 5000);
       const diffStat = git.ok ? git.text.trim() : "";
+      const untracked = await listUntrackedFiles(execFileImpl, cwd, 5000);
+      const untrackedText = untracked.ok
+        ? untracked.files.length
+          ? untracked.files.join("\n")
+          : "(无未跟踪文件)"
+        : "(未跟踪文件枚举失败，已安全降级)";
+      const diffStatContent = [
+        diffStat || (git.ok ? "(无未提交改动)" : "(非 git 目录或 git 不可用，已安全降级)"),
+        `【未跟踪文件（git ls-files --others --exclude-standard）】\n${untrackedText}`,
+      ].join("\n\n");
       const goal = String(args.goal || args.query || args.prompt || "").trim();
       const outputLimit = args.verbose === true ? 20000 : 8000;
       const workerOutput = clipText(args.workerOutput, outputLimit);
       const testOutput = clipText(args.testOutput, outputLimit);
       const userContent = [
         `【目标】${goal || "(未提供)"}`,
-        `【git diff --stat】\n${diffStat || (git.ok ? "(无未提交改动)" : "(非 git 目录或 git 不可用，已安全降级)")}`,
+        `【git diff --stat HEAD】\n${diffStatContent}`,
         workerOutput ? `【workerOutput】\n${workerOutput}` : "",
         testOutput ? `【testOutput】\n${testOutput}` : "",
         args.focus ? `【重点关注】\n${String(args.focus).trim()}` : "",
@@ -1045,6 +1258,8 @@ export function createApiWorker(deps = {}) {
         role,
         sessionId,
         processSessionId,
+        maxAttempts,
+        retryDelayMs,
       });
       if (!result.ok) return failure(result);
       const parsed = extractJsonObject(stripCodeFences(result.text));
@@ -1089,9 +1304,27 @@ export function createApiWorker(deps = {}) {
       }
       diffText = collected.content;
     } else {
-      const git = await runGit(execFileImpl, ["diff"], cwd, 8000);
+      const git = await runGit(execFileImpl, ["diff", "HEAD"], cwd, 8000);
       diffText = git.ok ? git.text.trim() : "";
+      sourceLabel = "git diff HEAD";
       if (!git.ok) sourceLabel = "git diff (unavailable, degraded)";
+      const untracked = await listUntrackedFiles(execFileImpl, cwd, 5000);
+      if (untracked.ok && untracked.files.length) {
+        const header = diffText ? "\n\n--- untracked files ---\n" : "--- untracked files ---\n";
+        const remaining = maxDiffChars - diffText.length - header.length;
+        if (remaining > 0) {
+          const collected = collectReviewerFiles(
+            cwd,
+            untracked.files,
+            remaining,
+            "untracked: "
+          );
+          if (collected.content) {
+            diffText = `${diffText}${header}${collected.content}`;
+            sourceLabel = `${sourceLabel} + untracked files`;
+          }
+        }
+      }
     }
     if (diffText.length > maxDiffChars) {
       const marker = "\n...[truncated]";
@@ -1123,6 +1356,8 @@ export function createApiWorker(deps = {}) {
       role,
       sessionId,
       processSessionId,
+      maxAttempts,
+      retryDelayMs,
     });
     if (!result.ok) return failure(result);
     const parsed = extractJsonObject(stripCodeFences(result.text));
@@ -1154,17 +1389,55 @@ export function createApiWorker(deps = {}) {
     const api = isPlainObject(cfg.api) ? cfg.api : {};
     const provider = String(opts.provider || api.provider || "opencode-go").trim();
     const model = String(opts.model || api.defaultModel || "deepseek-v4.1-flash").trim();
-    const baseUrl = String(opts.baseUrl || api.baseUrl || "").trim();
     const started = Date.now();
     const latencyMs = () => Math.max(0, Date.now() - started);
 
+    const configuredEnvName =
+      typeof api.apiKeyEnv === "string" && api.apiKeyEnv.trim()
+        ? api.apiKeyEnv.trim()
+        : "OPENCODE_GO_API_KEY";
+    const requestedEnvName =
+      typeof opts.apiKeyEnv === "string" ? opts.apiKeyEnv.trim() : "";
+    if (
+      requestedEnvName &&
+      requestedEnvName !== configuredEnvName &&
+      requestedEnvName !== "OPENCODE_API_KEY"
+    ) {
+      return {
+        ok: false,
+        latencyMs: latencyMs(),
+        provider,
+        model,
+        error: "api_key_env_not_allowed",
+      };
+    }
+
+    const explicitApiKey = typeof opts.apiKey === "string" ? opts.apiKey.trim() : "";
+    const configBaseUrl = String(api.baseUrl || "").trim();
+    const hasBaseUrlOverride =
+      typeof opts.baseUrl === "string" && opts.baseUrl.trim() !== "";
+    const baseUrl = hasBaseUrlOverride ? opts.baseUrl.trim() : configBaseUrl;
+    if (
+      hasBaseUrlOverride &&
+      normalizeBaseUrlForCompare(baseUrl) !== normalizeBaseUrlForCompare(configBaseUrl) &&
+      !explicitApiKey
+    ) {
+      return {
+        ok: false,
+        latencyMs: latencyMs(),
+        provider,
+        model,
+        error: "base_url_override_not_allowed",
+      };
+    }
+
     let apiKey = "";
-    if (typeof opts.apiKey === "string" && opts.apiKey.trim()) {
-      apiKey = opts.apiKey.trim();
-    } else if (typeof opts.apiKeyEnv === "string" && opts.apiKeyEnv.trim()) {
-      const envName = opts.apiKeyEnv.trim();
+    if (explicitApiKey) {
+      apiKey = explicitApiKey;
+    } else if (requestedEnvName) {
       apiKey =
-        String(env[envName] || "").trim() || String(env.OPENCODE_API_KEY || "").trim();
+        String(env[requestedEnvName] || "").trim() ||
+        String(env.OPENCODE_API_KEY || "").trim();
     } else {
       apiKey = resolveApiKey(cfg, env);
     }
@@ -1198,6 +1471,8 @@ export function createApiWorker(deps = {}) {
       role: "test",
       sessionId: pickSessionId(opts),
       processSessionId,
+      maxAttempts,
+      retryDelayMs,
     });
     if (!result.ok) {
       return {
@@ -1206,6 +1481,9 @@ export function createApiWorker(deps = {}) {
         provider,
         model,
         error: result.error || result.reason || "api_error",
+        ...(typeof result.retryable === "boolean" ? { retryable: result.retryable } : {}),
+        ...(typeof result.attempts === "number" ? { attempts: result.attempts } : {}),
+        ...(typeof result.status === "number" ? { status: result.status } : {}),
       };
     }
     const preview = String(result.text || "")

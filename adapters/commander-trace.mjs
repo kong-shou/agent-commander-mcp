@@ -41,6 +41,16 @@ const PENDING_SUBMIT_STATES = new Set([
 const HISTORICAL_JOB_STATES = new Set(["done", "observed", "expired"]);
 const CONVERSATION_META_CACHE_TTL_MS = 5000;
 const CONVERSATION_META_SQLITE_BATCH = 500;
+const RENAME_RETRY_CODES = new Set([
+  "EPERM",
+  "EACCES",
+  "EBUSY",
+  "EEXIST",
+  "ENOTEMPTY",
+  "UNKNOWN",
+]);
+const RENAME_MAX_ATTEMPTS = 5;
+const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100];
 
 let conversationMetaCache = { dbPath: "", expiresAt: 0, entries: new Map() };
 let sqliteDatabaseSync = null;
@@ -276,6 +286,19 @@ function truncate(value, max = 500) {
   return s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
 }
 
+function errorMessage(err, max = 300) {
+  let message = "";
+  if (err && typeof err === "object" && typeof err.message === "string") {
+    message = err.message;
+  } else if (err !== undefined && err !== null) {
+    message = String(err);
+  }
+  if (!message) {
+    message = err && typeof err === "object" && err.code ? String(err.code) : "unknown_error";
+  }
+  return truncate(redactText(message), max);
+}
+
 function sanitizeValue(value, depth = 0, seen = new WeakSet()) {
   if (value === null) return null;
   const kind = typeof value;
@@ -452,22 +475,66 @@ function readRawEvents(file) {
   return events;
 }
 
-function writeEventsAtomic(file, events) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const text = events.map((event) => JSON.stringify(event)).join("\n") + (events.length ? "\n" : "");
-  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmp, text, "utf8");
-  try {
-    fs.renameSync(tmp, file);
-  } catch {
+function annotateError(err, context) {
+  const original = err instanceof Error ? err : new Error(String(err));
+  if (context) {
     try {
-      fs.writeFileSync(file, text, "utf8");
-    } finally {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
+      original.message = `${original.message ? `${original.message} ` : ""}(${context})`;
+    } catch {}
+  }
+  return original;
+}
+
+function renameAtomicWithRetry(tmp, file) {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      const code = err && err.code;
+      if (!RENAME_RETRY_CODES.has(code) || attempt >= RENAME_MAX_ATTEMPTS) {
+        throw annotateError(
+          err,
+          `atomic rename failed after ${attempt} attempt(s): ${tmp} -> ${file}`
+        );
+      }
+      const delay =
+        RENAME_RETRY_DELAYS_MS[Math.min(attempt - 1, RENAME_RETRY_DELAYS_MS.length - 1)];
+      sleepSync(delay);
     }
   }
+}
+
+function writeAtomicBuffer(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const buffer = Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, "wx");
+    fs.writeFileSync(fd, buffer);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    renameAtomicWithRetry(tmp, file);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+function writeEventsAtomic(file, events) {
+  const text = events.map((event) => JSON.stringify(event)).join("\n") + (events.length ? "\n" : "");
+  writeAtomicBuffer(file, text);
 }
 
 function pruneEventList(events, nowMs = Date.now()) {
@@ -573,7 +640,7 @@ export function tracePrune(opts = {}) {
     });
     return { before, after };
   } catch (err) {
-    return { before, after, error: truncate(redactText(err?.message || err), 200) };
+    return { before, after, error: errorMessage(err, 300) };
   }
 }
 
@@ -662,21 +729,8 @@ function normalizeArchiveItems(source, options = {}) {
 }
 
 function writeArchiveAtomic(file, items) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = JSON.stringify({ version: ARCHIVE_VERSION, items }, null, 2) + "\n";
-  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmp, text, "utf8");
-  try {
-    fs.renameSync(tmp, file);
-  } catch {
-    try {
-      fs.writeFileSync(file, text, "utf8");
-    } finally {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
-    }
-  }
+  writeAtomicBuffer(file, text);
 }
 
 export function resolveArchivePath(env = process.env) {
@@ -685,25 +739,75 @@ export function resolveArchivePath(env = process.env) {
   return path.join(os.homedir(), ".gemini", "antigravity-commander", "archive.json");
 }
 
+function backupCorruptArchive(file, rawBuffer) {
+  const backupPath = `${file}.corrupt.bak`;
+  try {
+    let existing = null;
+    try {
+      existing = fs.readFileSync(backupPath);
+    } catch {}
+    if (Buffer.isBuffer(existing) && Buffer.isBuffer(rawBuffer) && existing.equals(rawBuffer)) {
+      return backupPath;
+    }
+    writeAtomicBuffer(backupPath, rawBuffer);
+    return backupPath;
+  } catch {
+    return "";
+  }
+}
+
+function corruptArchiveResult(file, rawBuffer) {
+  const result = {
+    version: ARCHIVE_VERSION,
+    items: [],
+    ok: false,
+    error: "archive_corrupt",
+  };
+  if (Buffer.isBuffer(rawBuffer)) {
+    const backupPath = backupCorruptArchive(file, rawBuffer);
+    if (backupPath) result.backupPath = backupPath;
+  }
+  return result;
+}
+
 export function readArchive(opts = process.env) {
+  let file;
   try {
     const env = archiveEnvFromOpts(opts);
-    const file = resolveArchivePath(env);
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (
-      !isPlainObject(data) ||
-      data.version !== ARCHIVE_VERSION ||
-      !Array.isArray(data.items)
-    ) {
+    file = resolveArchivePath(env);
+  } catch {
+    return { version: ARCHIVE_VERSION, items: [] };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(file);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
       return { version: ARCHIVE_VERSION, items: [] };
     }
+    return corruptArchiveResult(file, null);
+  }
+  let data;
+  try {
+    data = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return corruptArchiveResult(file, raw);
+  }
+  if (
+    !isPlainObject(data) ||
+    data.version !== ARCHIVE_VERSION ||
+    !Array.isArray(data.items)
+  ) {
+    return corruptArchiveResult(file, raw);
+  }
+  try {
     const items = normalizeArchiveItems(data.items, {
       existing: true,
       nowIso: new Date().toISOString(),
     });
     return { version: ARCHIVE_VERSION, items };
   } catch {
-    return { version: ARCHIVE_VERSION, items: [] };
+    return corruptArchiveResult(file, raw);
   }
 }
 
@@ -724,18 +828,22 @@ export function archiveSessions(entries, options = {}) {
       nowIso,
       existing: false,
     });
-    if (!incoming.length) {
-      return {
-        version: ARCHIVE_VERSION,
-        items: readArchive({ env }).items,
-        archivedCount: 0,
-      };
-    }
-    let finalItems = [];
-    let archivedCount = 0;
+    let result = null;
     withTraceLock(file, () => {
-      const items = readArchive({ env }).items;
+      const current = readArchive({ env });
+      if (current.ok === false) {
+        result = {
+          ok: false,
+          error: "archive_corrupt",
+          version: current.version || ARCHIVE_VERSION,
+          items: Array.isArray(current.items) ? current.items : [],
+          archivedCount: 0,
+        };
+        return;
+      }
+      const items = Array.isArray(current.items) ? current.items.slice() : [];
       const seen = new Set(items.map((item) => item.key));
+      let archivedCount = 0;
       let changed = false;
       for (const entry of incoming) {
         if (seen.has(entry.key)) continue;
@@ -745,15 +853,22 @@ export function archiveSessions(entries, options = {}) {
         changed = true;
       }
       if (changed) writeArchiveAtomic(file, items);
-      finalItems = items;
+      result = { ok: true, version: ARCHIVE_VERSION, items, archivedCount };
     });
-    return { version: ARCHIVE_VERSION, items: finalItems, archivedCount };
-  } catch {
+    return result;
+  } catch (err) {
     let items = [];
     try {
-      items = readArchive({ env }).items;
+      const current = readArchive({ env });
+      if (Array.isArray(current.items)) items = current.items;
     } catch {}
-    return { version: ARCHIVE_VERSION, items, archivedCount: 0 };
+    return {
+      ok: false,
+      error: errorMessage(err, 300),
+      version: ARCHIVE_VERSION,
+      items,
+      archivedCount: 0,
+    };
   }
 }
 
@@ -766,7 +881,9 @@ export function unarchiveSession(key, options = {}) {
     const file = resolveArchivePath(env);
     let removed = false;
     withTraceLock(file, () => {
-      const items = readArchive({ env }).items;
+      const current = readArchive({ env });
+      if (current.ok === false || !Array.isArray(current.items)) return;
+      const items = current.items;
       const next = items.filter((item) => item.key !== targetKey);
       if (next.length === items.length) return;
       writeArchiveAtomic(file, next);
@@ -942,6 +1059,26 @@ function isoOrNull(ms) {
 
 function emptyCounts() {
   return { running: 0, pendingSubmit: 0, delivered: 0, failed: 0 };
+}
+
+function parseGeminiConversationUrl(value) {
+  const raw = textOf(value);
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.hostname.toLowerCase() !== "gemini.google.com") return null;
+  const match = /^\/(?:u\/\d+\/)?app\/([^/]+)\/?$/.exec(url.pathname);
+  if (!match) return null;
+  let chatId = match[1];
+  try {
+    chatId = decodeURIComponent(chatId);
+  } catch {}
+  return chatId ? { chatId } : null;
 }
 
 function extractGeminiChatId(value) {
@@ -1400,23 +1537,22 @@ function buildFlowSnapshotUnsafe(opts) {
       if (canJudge) {
         for (const tab of liveGeminiTabs) {
           if (!isPlainObject(tab)) continue;
-          const tabChatIds = [];
-          let tabTargetId = "";
           try {
-            const directChatId = textOf(tab.chatId);
-            if (directChatId) tabChatIds.push(directChatId);
-            const urlChatId = extractGeminiChatId(tab.url);
-            if (urlChatId && !tabChatIds.includes(urlChatId)) tabChatIds.push(urlChatId);
-            tabTargetId = textOf(tab.targetId);
-          } catch {
-            continue;
-          }
-          if (
-            (flowTargetId && tabTargetId && tabTargetId === flowTargetId) ||
-            (flowChatId && tabChatIds.includes(flowChatId))
-          ) {
+            const tabConversation = parseGeminiConversationUrl(tab.url);
+            if (flowChatId) {
+              if (!tabConversation || tabConversation.chatId !== flowChatId) continue;
+              const directChatId = textOf(tab.chatId);
+              if (directChatId && directChatId !== tabConversation.chatId) continue;
+              pageOpen = true;
+              break;
+            }
+            const tabTargetId = textOf(tab.targetId);
+            if (!flowTargetId || !tabTargetId || tabTargetId !== flowTargetId) continue;
+            if (!tabConversation) continue;
             pageOpen = true;
             break;
+          } catch {
+            continue;
           }
         }
       }

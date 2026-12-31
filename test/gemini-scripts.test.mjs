@@ -34,6 +34,10 @@ function makeGeminiEnv({
   initialSendDisabled = false,
   failInsertText = false,
   onPaste = null,
+  clickAddsResponse = true,
+  clickShowsStop = false,
+  insertTextTruncateTo = null,
+  insertTextNoop = false,
 } = {}) {
   const events = [];
   const execCalls = [];
@@ -41,8 +45,11 @@ function makeGeminiEnv({
   const state = {
     sendDisabled: initialSendDisabled,
     clicked: false,
+    clickCount: 0,
     cursorAtEnd: false,
+    stopVisible: false,
   };
+  const responses = [{ innerText: "old answer" }];
   const makeDomNode = (tagName) => ({
     tagName: String(tagName).toUpperCase(),
     parentNode: null,
@@ -142,7 +149,20 @@ function makeGeminiEnv({
     },
     click() {
       state.clicked = true;
+      state.clickCount += 1;
+      if (clickAddsResponse) responses.push({ innerText: "new answer" });
+      if (clickShowsStop) state.stopVisible = true;
     },
+  };
+  const stopButton = {
+    disabled: false,
+    innerText: "Stop response",
+    textContent: "Stop response",
+    getAttribute(name) {
+      if (name === "aria-label") return "Stop response";
+      return "";
+    },
+    click() {},
   };
   const document = {
     createElement,
@@ -151,8 +171,8 @@ function makeGeminiEnv({
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === "button") return [sendButton];
-      if (sel.includes("message-content")) return [{ innerText: "old answer" }];
+      if (sel === "button") return state.stopVisible ? [sendButton, stopButton] : [sendButton];
+      if (sel.includes("message-content")) return responses;
       return [];
     },
     execCommand(cmd, ui, value) {
@@ -166,8 +186,14 @@ function makeGeminiEnv({
       if (cmd === "insertText") {
         if (failInsertText) return false;
         if (typeof value === "string") {
+          if (insertTextNoop) return true;
+          const previous = textbox.innerText;
+          const stored =
+            insertTextTruncateTo !== null && insertTextTruncateTo !== undefined
+              ? value.slice(0, insertTextTruncateTo)
+              : value;
           textbox.children = [];
-          textbox._text = value;
+          textbox._text = previous ? previous + stored : stored;
         }
         return true;
       }
@@ -192,7 +218,7 @@ function makeGeminiEnv({
       };
     },
   };
-  return { document, textbox, events, execCalls, innerHtmlSets, state };
+  return { document, textbox, events, execCalls, innerHtmlSets, state, responses };
 }
 
 async function runGeminiSend(prompt, options, env) {
@@ -253,6 +279,7 @@ test("send_gemini_prompt falls back to DataTransfer + ClipboardEvent paste when 
     initialSendDisabled: true,
     onPaste(evt, api) {
       pastedText = evt.clipboardData ? evt.clipboardData.getData("text/plain") : null;
+      api.textbox.textContent = pastedText || "";
       api.state.sendDisabled = false;
     },
   });
@@ -329,4 +356,118 @@ test("send_gemini_prompt is TrustedHTML-safe and never assigns innerHTML", async
     "utf8"
   );
   assert.equal(/innerHTML/.test(authSrc), false, "authorize script must not touch innerHTML");
+});
+
+test("send_gemini_prompt rejects empty or whitespace-only prompts without clicking the old draft", async () => {
+  for (const prompt of ["", "   ", "\r\n\t \n"]) {
+    const env = makeGeminiEnv({ initialDraft: "old unsent draft" });
+    const res = await runGeminiSend(prompt, { waitMs: 20, confirmWaitMs: 10 }, env);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "empty_prompt");
+    assert.equal(res.draftLength, "old unsent draft".length);
+    assert.equal(env.state.clicked, false);
+    assert.equal(env.state.clickCount, 0);
+    assert.equal(env.textbox.innerText, "old unsent draft");
+    assert.equal(env.execCalls.length, 0);
+  }
+});
+
+test("send_gemini_prompt clearExisting:false keeps the existing draft and appends multiline paragraphs", async () => {
+  const env = makeGeminiEnv({ initialDraft: "keep my draft" });
+  const res = await runGeminiSend(
+    "line1\r\nline2",
+    { waitMs: 20, clearExisting: false },
+    env
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(
+    env.textbox.innerHTML,
+    "<p>keep my draft</p><p>line1</p><p>line2</p>"
+  );
+  assert.equal(res.draftLength, "keep my draft\nline1\nline2".length);
+  assert.equal(env.state.clicked, true);
+  assert.equal(env.execCalls.filter((call) => call.cmd === "delete").length, 0);
+  assert.equal(env.execCalls.filter((call) => call.cmd === "selectAll").length, 0);
+});
+
+test("send_gemini_prompt clearExisting:false single-line appends after the existing draft", async () => {
+  const env = makeGeminiEnv({ initialDraft: "keep " });
+  const res = await runGeminiSend(
+    "more text",
+    { waitMs: 20, clearExisting: false },
+    env
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(env.textbox.innerText, "keep more text");
+  assert.equal(res.draftLength, "keep more text".length);
+  assert.equal(env.state.clicked, true);
+});
+
+test("send_gemini_prompt rejects truncated writes instead of reporting sent", async () => {
+  const env = makeGeminiEnv({ insertTextTruncateTo: 3 });
+  const res = await runGeminiSend(
+    "abcdefghij",
+    { waitMs: 20, confirmWaitMs: 10 },
+    env
+  );
+  assert.equal(res.ok, false);
+  assert.notEqual(res.sent, true);
+  assert.equal(res.reason, "draft_mismatch");
+  assert.equal(res.draftLength, 3);
+  assert.equal(env.textbox.innerText, "abc");
+  assert.equal(env.state.clicked, false);
+  assert.equal(env.state.clickCount, 0);
+});
+
+test("send_gemini_prompt rejects dropped writes and never clicks Send with the old draft", async () => {
+  const env = makeGeminiEnv({
+    initialDraft: "stale draft",
+    insertTextNoop: true,
+  });
+  const res = await runGeminiSend(
+    "new prompt",
+    { waitMs: 20, confirmWaitMs: 10, clearExisting: false },
+    env
+  );
+  assert.equal(res.ok, false);
+  assert.notEqual(res.sent, true);
+  assert.equal(res.reason, "draft_mismatch");
+  assert.equal(res.draftLength, "stale draft".length);
+  assert.equal(env.textbox.innerText, "stale draft");
+  assert.equal(env.state.clicked, false);
+});
+
+test("send_gemini_prompt normalizes NBSP and CRLF before comparing the written draft", async () => {
+  const env = makeGeminiEnv();
+  const res = await runGeminiSend("first\u00A0part\r\nsecond", { waitMs: 20 }, env);
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(env.textbox.innerHTML, "<p>first\u00A0part</p><p>second</p>");
+  assert.equal(res.draftLength, "first\u00A0part\nsecond".length);
+});
+
+test("send_gemini_prompt returns send_not_confirmed when neither response growth nor stop state appears", async () => {
+  const env = makeGeminiEnv({ clickAddsResponse: false });
+  const res = await runGeminiSend("no response yet", { waitMs: 20, confirmWaitMs: 25 }, env);
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(res.responseCountBefore, 1);
+  assert.equal(res.responseCountAfter, 1);
+  assert.equal(env.state.clicked, true);
+  assert.equal(env.state.clickCount, 1);
+});
+
+test("send_gemini_prompt confirms the send when the stop button appears even without response growth", async () => {
+  const env = makeGeminiEnv({
+    clickAddsResponse: false,
+    clickShowsStop: true,
+  });
+  const res = await runGeminiSend("stop state appears", { waitMs: 20, confirmWaitMs: 30 }, env);
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(res.responseCountAfter, 1);
+  assert.equal(env.state.clicked, true);
 });

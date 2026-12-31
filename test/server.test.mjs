@@ -10,11 +10,21 @@ import {
   SERVER_INFO,
   TOOLS,
   formatToolResultText,
+  handleApiAgent,
+  handleMessage,
   handleToolCall,
   handleWorkerList,
   handleWorkerSend,
+  releaseObservedWebLeases,
+  resolveOwnerConversationBinding,
+  restorePendingJobs,
+  validateToolArguments,
+  waitForWorker,
 } from "../server.mjs";
 import { saveConfig } from "../adapters/commander-config.mjs";
+import { jobsClaim, jobsGet, jobsPending, jobsUpsert } from "../adapters/commander-jobs.mjs";
+import { inboxList } from "../adapters/commander-inbox.mjs";
+import { listActiveLeases } from "../adapters/commander-leases.mjs";
 
 test("server v1.7.0 instructions and tool schemas expose compact/doubao/workspace/lease controls", () => {
   assert.equal(SERVER_INFO.version, "1.7.1");

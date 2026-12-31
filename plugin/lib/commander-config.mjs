@@ -74,6 +74,10 @@ const RAW_DEFAULT_CONFIG = {
       maxToolLimitContinues: 3,
       judgeBeforeContinue: true,
       autoAuthorizeBridge: true,
+      accounts: [],
+      candidateAccounts: [],
+      minQuotaPercent: 5,
+      autoSwitchAccount: true,
     },
   },
   policy: {
@@ -193,6 +197,80 @@ function readUrl(src, key, fallback, field, strict) {
 }
 
 /**
+ * Reads an optional nested object section. Missing/undefined fields are
+ * treated as "not provided". In strict mode a non-object value throws;
+ * in lenient mode it is ignored (the base/default value survives).
+ */
+function readObjectField(src, key, field, strict) {
+  if (!(key in src) || src[key] === undefined) return null;
+  const value = src[key];
+  if (!isPlainObject(value)) {
+    if (strict) throw configError(field, "expected an object");
+    return null;
+  }
+  return value;
+}
+
+function hasOwnField(src, key) {
+  return Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined;
+}
+
+function isValidGeminiAccountNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0;
+  }
+  return false;
+}
+
+function isValidGeminiAccountEntry(item) {
+  if (typeof item === "string") return item.trim() !== "";
+  if (typeof item === "number") return Number.isSafeInteger(item) && item >= 0;
+  if (!isPlainObject(item)) return false;
+  if (hasOwnField(item, "accountIndex") && !isValidGeminiAccountNumber(item.accountIndex)) return false;
+  if (hasOwnField(item, "index") && !isValidGeminiAccountNumber(item.index)) return false;
+  for (const key of ["url", "targetId", "tabId", "id"]) {
+    if (hasOwnField(item, key) && typeof item[key] !== "string") return false;
+  }
+  return true;
+}
+
+function readGeminiAccounts(src, key, fallback, field, strict) {
+  if (!(key in src) || src[key] === undefined) return fallback;
+  const value = src[key];
+  const valid = Array.isArray(value)
+    ? value.every((item) => isValidGeminiAccountEntry(item))
+    : isValidGeminiAccountEntry(value);
+  if (!valid) {
+    if (strict) {
+      throw configError(
+        field,
+        "expected a non-empty string, non-negative integer, object, or array of those"
+      );
+    }
+    return fallback;
+  }
+  return deepClone(value);
+}
+
+function readNumberBetween(src, key, fallback, field, min, max, strict) {
+  if (!(key in src) || src[key] === undefined) return fallback;
+  let value = src[key];
+  if (typeof value === "string" && value.trim() !== "") value = Number(value);
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max
+  ) {
+    if (strict) throw configError(field, `expected number between ${min} and ${max}`);
+    return fallback;
+  }
+  return value;
+}
+
+/**
  * Deep-merges a patch onto `base` (defaults or current config) and validates
  * every known field. Unknown keys are ignored. In strict mode invalid values
  * throw; in lenient mode (used by loadConfig) they fall back to `base`.
@@ -207,8 +285,8 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
     return out;
   }
 
-  if (isPlainObject(input.api)) {
-    const api = input.api;
+  const api = readObjectField(input, "api", "api", strict);
+  if (api) {
     out.api.enabled = readBool(api, "enabled", out.api.enabled, "api.enabled", strict);
     out.api.provider = readString(api, "provider", out.api.provider, "api.provider", {}, strict);
     out.api.baseUrl = readUrl(api, "baseUrl", out.api.baseUrl, "api.baseUrl", strict);
@@ -217,10 +295,11 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
     out.api.defaultModel = readString(api, "defaultModel", out.api.defaultModel, "api.defaultModel", {}, strict);
     out.api.timeoutMs = readInt(api, "timeoutMs", out.api.timeoutMs, "api.timeoutMs", { min: 1, max: 3600000 }, strict);
 
-    if (isPlainObject(api.roles)) {
-      const roles = api.roles;
-      if (isPlainObject(roles.scout)) {
-        const src = roles.scout;
+    const roles = readObjectField(api, "roles", "api.roles", strict);
+    if (roles) {
+      const scout = readObjectField(roles, "scout", "api.roles.scout", strict);
+      if (scout) {
+        const src = scout;
         const dst = out.api.roles.scout;
         dst.enabled = readBool(src, "enabled", dst.enabled, "api.roles.scout.enabled", strict);
         dst.model = readString(src, "model", dst.model, "api.roles.scout.model", {}, strict);
@@ -259,8 +338,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
           dst.reasoningEffort = effort;
         }
       }
-      if (isPlainObject(roles.judge)) {
-        const src = roles.judge;
+      const judge = readObjectField(roles, "judge", "api.roles.judge", strict);
+      if (judge) {
+        const src = judge;
         const dst = out.api.roles.judge;
         dst.enabled = readBool(src, "enabled", dst.enabled, "api.roles.judge.enabled", strict);
         dst.model = readString(src, "model", dst.model, "api.roles.judge.model", {}, strict);
@@ -300,8 +380,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
           dst.reasoningEffort = effort;
         }
       }
-      if (isPlainObject(roles.reviewer)) {
-        const src = roles.reviewer;
+      const reviewer = readObjectField(roles, "reviewer", "api.roles.reviewer", strict);
+      if (reviewer) {
+        const src = reviewer;
         const dst = out.api.roles.reviewer;
         dst.enabled = readBool(src, "enabled", dst.enabled, "api.roles.reviewer.enabled", strict);
         dst.model = readString(src, "model", dst.model, "api.roles.reviewer.model", {}, strict);
@@ -343,10 +424,11 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
     }
   }
 
-  if (isPlainObject(input.workers)) {
-    const workers = input.workers;
-    if (isPlainObject(workers.deepseek)) {
-      const src = workers.deepseek;
+  const workers = readObjectField(input, "workers", "workers", strict);
+  if (workers) {
+    const deepseek = readObjectField(workers, "deepseek", "workers.deepseek", strict);
+    if (deepseek) {
+      const src = deepseek;
       const dst = out.workers.deepseek;
       dst.defaultPermission = readString(
         src,
@@ -365,8 +447,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         strict
       );
     }
-    if (isPlainObject(workers.doubao)) {
-      const src = workers.doubao;
+    const doubao = readObjectField(workers, "doubao", "workers.doubao", strict);
+    if (doubao) {
+      const src = doubao;
       const dst = out.workers.doubao;
       dst.defaultNewChat = readBool(src, "defaultNewChat", dst.defaultNewChat, "workers.doubao.defaultNewChat", strict);
       const mode = readString(src, "defaultChatMode", dst.defaultChatMode, "workers.doubao.defaultChatMode", {}, strict);
@@ -385,8 +468,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         strict
       );
     }
-    if (isPlainObject(workers.geminiWeb)) {
-      const src = workers.geminiWeb;
+    const geminiWeb = readObjectField(workers, "geminiWeb", "workers.geminiWeb", strict);
+    if (geminiWeb) {
+      const src = geminiWeb;
       const dst = out.workers.geminiWeb;
       dst.filterPermissionWake = readBool(
         src,
@@ -431,13 +515,44 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         "workers.geminiWeb.autoAuthorizeBridge",
         strict
       );
+      dst.accounts = readGeminiAccounts(
+        src,
+        "accounts",
+        dst.accounts,
+        "workers.geminiWeb.accounts",
+        strict
+      );
+      dst.candidateAccounts = readGeminiAccounts(
+        src,
+        "candidateAccounts",
+        dst.candidateAccounts,
+        "workers.geminiWeb.candidateAccounts",
+        strict
+      );
+      dst.minQuotaPercent = readNumberBetween(
+        src,
+        "minQuotaPercent",
+        dst.minQuotaPercent,
+        "workers.geminiWeb.minQuotaPercent",
+        0,
+        100,
+        strict
+      );
+      dst.autoSwitchAccount = readBool(
+        src,
+        "autoSwitchAccount",
+        dst.autoSwitchAccount,
+        "workers.geminiWeb.autoSwitchAccount",
+        strict
+      );
     }
   }
 
   if (!isPlainObject(out.policy)) out.policy = deepClone(RAW_DEFAULT_CONFIG.policy);
   if (!isPlainObject(out.policy.workers)) out.policy.workers = deepClone(RAW_DEFAULT_CONFIG.policy.workers);
-  if (isPlainObject(input.policy)) {
-    const src = input.policy;
+  const policySrc = readObjectField(input, "policy", "policy", strict);
+  if (policySrc) {
+    const src = policySrc;
     const dst = out.policy;
     dst.globalPrefix = readString(
       src,
@@ -455,10 +570,11 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
       { allowEmpty: true, maxLength: MAX_POLICY_PROMPT_CHARS },
       strict
     );
-    if (isPlainObject(src.workers)) {
+    const policyWorkers = readObjectField(src, "workers", "policy.workers", strict);
+    if (policyWorkers) {
       for (const name of POLICY_WORKER_NAMES) {
-        if (!isPlainObject(src.workers[name])) continue;
-        const wsrc = src.workers[name];
+        const wsrc = readObjectField(policyWorkers, name, `policy.workers.${name}`, strict);
+        if (!wsrc) continue;
         const wdst = dst.workers[name];
         wdst.enabled = readBool(wsrc, "enabled", wdst.enabled, `policy.workers.${name}.enabled`, strict);
         wdst.role = readString(
@@ -489,8 +605,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
     }
   }
 
-  if (isPlainObject(input.output)) {
-    const src = input.output;
+  const output = readObjectField(input, "output", "output", strict);
+  if (output) {
+    const src = output;
     const dst = out.output;
     dst.compactDefault = readBool(src, "compactDefault", dst.compactDefault, "output.compactDefault", strict);
     dst.tailLimit = readInt(src, "tailLimit", dst.tailLimit, "output.tailLimit", { min: 1, max: 1000000 }, strict);
@@ -504,8 +621,9 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
     );
   }
 
-  if (isPlainObject(input.wake)) {
-    const src = input.wake;
+  const wake = readObjectField(input, "wake", "wake", strict);
+  if (wake) {
+    const src = wake;
     const dst = out.wake;
     dst.enabled = readBool(src, "enabled", dst.enabled, "wake.enabled", strict);
     dst.wakeDelayMs = readInt(src, "wakeDelayMs", dst.wakeDelayMs, "wake.wakeDelayMs", { min: 0, max: 3600000 }, strict);
@@ -524,14 +642,61 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
 
 let cache = { file: null, stamp: null, config: null };
 
-function readCurrentConfig(file) {
+function configParseError(file, detail) {
+  const err = new Error(`Invalid config file ${file}: ${detail}`);
+  err.code = "CONFIG_PARSE_ERROR";
+  return err;
+}
+
+function parseConfigJson(text, file) {
+  let parsed;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (isPlainObject(parsed)) {
-      return normalizeConfig(parsed, RAW_DEFAULT_CONFIG, { strict: false });
+    parsed = JSON.parse(text);
+  } catch {
+    throw configParseError(file, "invalid JSON (parse error)");
+  }
+  if (!isPlainObject(parsed)) {
+    throw configParseError(file, "invalid config: expected top-level JSON object");
+  }
+  return parsed;
+}
+
+function corruptConfigBackupPath(file) {
+  return `${file}.corrupt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bak`;
+}
+
+function readCurrentConfig(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return deepClone(RAW_DEFAULT_CONFIG);
+    throw err;
+  }
+  let parsed;
+  let problem = null;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+    if (!isPlainObject(parsed)) {
+      problem = "invalid config: expected top-level JSON object";
     }
-  } catch {}
-  return deepClone(RAW_DEFAULT_CONFIG);
+  } catch {
+    problem = "invalid JSON (parse error)";
+  }
+  if (problem) {
+    const backup = corruptConfigBackupPath(file);
+    try {
+      fs.copyFileSync(file, backup);
+    } catch (backupErr) {
+      const err = configParseError(file, `${problem}; failed to back up corrupt file`);
+      err.cause = backupErr;
+      throw err;
+    }
+    const err = configParseError(file, problem);
+    err.backupPath = backup;
+    throw err;
+  }
+  return normalizeConfig(parsed, RAW_DEFAULT_CONFIG, { strict: false });
 }
 
 function sleepSync(ms) {
@@ -544,43 +709,187 @@ function sleepSync(ms) {
   }
 }
 
+const CONFIG_LOCK_STALE_MS = 5000;
+const CONFIG_LOCK_TIMEOUT_MS = 3000;
+const CONFIG_LOCK_POLL_MS = 25;
+const CONFIG_RENAME_ATTEMPTS = 5;
+const CONFIG_RENAME_BACKOFF_MS = [10, 20, 40, 80];
+
+function newLockToken() {
+  return `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function writeAllSync(fd, text) {
+  const buffer = Buffer.from(text, "utf8");
+  let offset = 0;
+  while (offset < buffer.length) {
+    const written = fs.writeSync(fd, buffer, offset, buffer.length - offset);
+    if (!written) throw new Error("short write");
+    offset += written;
+  }
+}
+
+function readLockToken(lock) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lock, "utf8"));
+    if (isPlainObject(parsed) && typeof parsed.token === "string" && parsed.token) {
+      return parsed.token;
+    }
+  } catch {}
+  return null;
+}
+
+function unlinkLockIfOwned(lock, token) {
+  if (!token) return false;
+  try {
+    if (readLockToken(lock) !== token) return false;
+    fs.unlinkSync(lock);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryCreateLock(lock, token, payload) {
+  let fd = null;
+  let created = false;
+  try {
+    fd = fs.openSync(lock, "wx");
+    created = true;
+    writeAllSync(fd, payload);
+    try {
+      fs.fsyncSync(fd);
+    } catch {}
+    fs.closeSync(fd);
+    fd = null;
+    return true;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    if (created) {
+      // We created this lock file ourselves (open "wx"); remove our partial
+      // write even if the token was not fully flushed.
+      try {
+        fs.unlinkSync(lock);
+      } catch {}
+      throw err;
+    }
+    if (err && err.code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+function reclaimStaleConfigLock(lock, staleMs) {
+  const reclaim = `${lock}.reclaim`;
+  const reclaimToken = newLockToken();
+  let fd = null;
+  try {
+    fd = fs.openSync(reclaim, "wx");
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      try {
+        const stat = fs.statSync(reclaim);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          // Reclaim mutex left behind by a crashed reclaimer.
+          try {
+            fs.unlinkSync(reclaim);
+          } catch {}
+        }
+      } catch {}
+      return;
+    }
+    throw err;
+  }
+  try {
+    writeAllSync(
+      fd,
+      JSON.stringify({ token: reclaimToken, pid: process.pid, acquiredAt: Date.now() })
+    );
+    try {
+      fs.fsyncSync(fd);
+    } catch {}
+    fs.closeSync(fd);
+    fd = null;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    // We created the reclaim mutex ourselves (open "wx").
+    try {
+      fs.unlinkSync(reclaim);
+    } catch {}
+    throw err;
+  }
+  try {
+    let stat;
+    try {
+      stat = fs.statSync(lock);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return;
+      throw err;
+    }
+    if (Date.now() - stat.mtimeMs <= staleMs) return;
+    // Holding the reclaim mutex, re-check identity and only remove the exact
+    // stale lock we observed (never a fresh lock created after the check).
+    let before;
+    try {
+      before = fs.statSync(lock);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return;
+      throw err;
+    }
+    if (Date.now() - before.mtimeMs <= staleMs) return;
+    if (before.mtimeMs !== stat.mtimeMs || before.ino !== stat.ino) return;
+    const staleToken = readLockToken(lock);
+    if (readLockToken(lock) !== staleToken) return;
+    try {
+      fs.unlinkSync(lock);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+  } finally {
+    unlinkLockIfOwned(reclaim, reclaimToken);
+  }
+}
+
 function withConfigLock(file, fn) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
+  const token = newLockToken();
+  const payload = JSON.stringify({ token, pid: process.pid, acquiredAt: Date.now() });
   const started = Date.now();
-  let fd = null;
-  while (fd === null) {
+  let acquired = false;
+  while (!acquired) {
+    acquired = tryCreateLock(lock, token, payload);
+    if (acquired) break;
     try {
-      fd = fs.openSync(lock, "wx");
-    } catch (err) {
-      if (!err || err.code !== "EEXIST") throw err;
-      try {
-        const stat = fs.statSync(lock);
-        if (Date.now() - stat.mtimeMs > 5000) {
-          fs.unlinkSync(lock);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() - started > 3000) {
+      const stat = fs.statSync(lock);
+      if (Date.now() - stat.mtimeMs > CONFIG_LOCK_STALE_MS) {
         try {
-          fs.unlinkSync(lock);
+          reclaimStaleConfigLock(lock, CONFIG_LOCK_STALE_MS);
         } catch {}
-        continue;
+        if (!fs.existsSync(lock)) continue;
       }
-      sleepSync(25);
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
     }
+    if (Date.now() - started >= CONFIG_LOCK_TIMEOUT_MS) {
+      const timeoutErr = new Error(`config lock timeout: ${file}`);
+      timeoutErr.code = "OPERATION_LOCK_TIMEOUT";
+      throw timeoutErr;
+    }
+    sleepSync(CONFIG_LOCK_POLL_MS);
   }
   try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {}
-    try {
-      fs.unlinkSync(lock);
-    } catch {}
+    // Only release the lock if it still carries our token.
+    unlinkLockIfOwned(lock, token);
   }
 }
 
@@ -588,20 +897,40 @@ function writeConfigAtomic(file, config) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = `${JSON.stringify(config, null, 2)}\n`;
   const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fd = null;
+  let tmpCreated = false;
   try {
-    fs.writeFileSync(tmp, text, "utf8");
-    try {
-      fs.renameSync(tmp, file);
-    } catch {
-      fs.writeFileSync(file, text, "utf8");
+    fd = fs.openSync(tmp, "wx");
+    tmpCreated = true;
+    writeAllSync(fd, text);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < CONFIG_RENAME_ATTEMPTS; attempt += 1) {
+      try {
+        fs.renameSync(tmp, file);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < CONFIG_RENAME_ATTEMPTS - 1) {
+          sleepSync(CONFIG_RENAME_BACKOFF_MS[attempt] ?? 40);
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    if (tmpCreated) {
       try {
         fs.unlinkSync(tmp);
       } catch {}
     }
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {}
     throw err;
   }
   cache = { file: null, stamp: null, config: null };
@@ -612,20 +941,30 @@ export function loadConfig(env = process.env) {
   let stat;
   try {
     stat = fs.statSync(file);
-  } catch {
-    return deepClone(RAW_DEFAULT_CONFIG);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return deepClone(RAW_DEFAULT_CONFIG);
+    throw err;
   }
   const stamp = `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.ino ?? ""}`;
   if (cache.file === file && cache.stamp === stamp && cache.config) {
     return deepClone(cache.config);
   }
-  let parsed = null;
+  let text;
   try {
-    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    parsed = null;
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return deepClone(RAW_DEFAULT_CONFIG);
+    throw err;
   }
-  const config = normalizeConfig(isPlainObject(parsed) ? parsed : {}, RAW_DEFAULT_CONFIG, { strict: false });
+  let parsed;
+  try {
+    parsed = parseConfigJson(text, file);
+  } catch (err) {
+    // Last-known-good for this same path beats both defaults and crashing.
+    if (cache.file === file && cache.config) return deepClone(cache.config);
+    throw err;
+  }
+  const config = normalizeConfig(parsed, RAW_DEFAULT_CONFIG, { strict: false });
   cache = { file, stamp, config };
   return deepClone(config);
 }

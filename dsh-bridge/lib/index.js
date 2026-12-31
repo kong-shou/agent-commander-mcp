@@ -45,6 +45,10 @@ const state = {
   lastReply: new Map(),
   lastTurnStart: new Map(),
   lastTurnEnd: new Map(),
+  turnEndReason: new Map(),
+  lastRequestId: new Map(),
+  turnRequestId: new Map(),
+  turnId: new Map(),
   errors: new Map(),
   permissionPresets: null,
 }
@@ -264,8 +268,17 @@ async function setPermissionForSession(ctx, sessionId, permissionValueRaw) {
   return { current: parsed.current || preset }
 }
 
+function isAbortMarked(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      (value.interrupted === true || value.aborted === true || value.cancelled === true || value.canceled === true)
+  )
+}
+
 /** Extract final assistant text / reasoning from an assistant/message payload (same shape dsh-webchat uses). */
 function extractReply(data) {
+  if (isAbortMarked(data) || isAbortMarked(data?.message)) return null
   const msg = data?.message
   if (!msg || typeof msg !== 'object') return null
   if (msg.role && String(msg.role) !== 'assistant') return null
@@ -281,6 +294,54 @@ function extractReply(data) {
   return { text, tooling }
 }
 
+function eventData(event) {
+  return event && event.data && typeof event.data === 'object' ? event.data : {}
+}
+
+function pickRequestId(event) {
+  const d = eventData(event)
+  const v = d.requestId ?? d.request?.id ?? d.turn?.requestId ?? event?.requestId ?? null
+  return v === null || v === undefined || String(v).trim() === '' ? null : String(v)
+}
+
+function pickTurnId(event) {
+  const d = eventData(event)
+  const turn = d.turn
+  const v =
+    d.turnId ??
+    (turn && typeof turn === 'object' ? turn.id ?? turn.turnId : typeof turn === 'string' ? turn : null) ??
+    event?.turnId ??
+    null
+  return v === null || v === undefined || String(v).trim() === '' ? null : String(v)
+}
+
+function pickTurnReason(event) {
+  const d = eventData(event)
+  return d.reason ?? (d.turn && typeof d.turn === 'object' ? d.turn.reason : null) ?? d.turnEnd?.reason ?? event?.reason ?? null
+}
+
+function recordTurnMeta(sid, event) {
+  const requestId = pickRequestId(event)
+  const turnId = pickTurnId(event)
+  if (requestId) {
+    state.lastRequestId.set(sid, requestId)
+    state.turnRequestId.set(sid, requestId)
+  }
+  if (turnId) state.turnId.set(sid, turnId)
+}
+
+function normalizeTurnEndReason(raw) {
+  let value = raw
+  if (value && typeof value === 'object') {
+    value = value.reason ?? value.kind ?? value.type ?? value.status ?? value.message ?? null
+  }
+  const key = String(value ?? '').trim().toLowerCase()
+  if (!key) return null
+  if (key === 'aborted' || key === 'cancelled' || key === 'canceled' || key === 'interrupted') return 'cancelled'
+  if (key === 'blocked' || key === 'error' || key === 'failed') return 'error'
+  return key
+}
+
 function handleEvent(session, event) {
   const sid = String(session?.id ?? session?.header?.id ?? '')
   if (!sid || !event) return
@@ -288,16 +349,103 @@ function handleEvent(session, event) {
   const now = Date.now()
   if (et === 'turn/start') {
     state.lastTurnStart.set(sid, now)
+    state.lastReply.delete(sid)
     state.errors.delete(sid)
+    state.turnEndReason.delete(sid)
+    recordTurnMeta(sid, event)
   } else if (et === 'turn/end') {
     state.lastTurnEnd.set(sid, now)
+    const reason = normalizeTurnEndReason(pickTurnReason(event))
+    if (reason) state.turnEndReason.set(sid, reason)
+    else state.turnEndReason.delete(sid)
+    recordTurnMeta(sid, event)
+    if (reason === 'error') {
+      const d = eventData(event)
+      const message =
+        d.error?.message ||
+        (typeof d.error === 'string' ? d.error : null) ||
+        d.message ||
+        (d.reason && typeof d.reason === 'object' ? d.reason.message : null) ||
+        'turn ended with error'
+      state.errors.set(sid, String(message))
+    }
   } else if (et === 'assistant/message') {
+    if (isAbortMarked(event)) return
     const got = extractReply(event.data)
     if (got && !got.toolOnly && got.text) state.lastReply.set(sid, { text: got.text, at: now })
   } else if (et === 'agent/error') {
     const d = event.data || {}
     state.errors.set(sid, String(d.error?.message || d.error || d.message || 'agent error'))
   }
+}
+
+function parseModelRef(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'string') {
+    let s = value.trim()
+    if (!s) return null
+    let effort = null
+    const pm = s.match(/^(.*?)\s*\(([^()]*)\)\s*$/)
+    if (pm && pm[1].trim()) {
+      s = pm[1].trim()
+      effort = pm[2].trim() || null
+    }
+    const slash = s.indexOf('/')
+    if (slash > 0) {
+      const provider = s.slice(0, slash).trim()
+      const model = s.slice(slash + 1).trim()
+      if (provider && model) {
+        return { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+      }
+    }
+    return { provider: null, model: s, ...(effort ? { reasoningEffort: effort } : {}) }
+  }
+  if (typeof value !== 'object') return null
+  if (
+    value.selected !== undefined &&
+    value.provider === undefined &&
+    value.providerId === undefined &&
+    value.model === undefined &&
+    value.modelId === undefined
+  ) {
+    return parseModelRef(value.selected)
+  }
+  const provider = value.provider ?? value.providerId ?? value.providerID ?? null
+  const model = value.model ?? value.modelId ?? value.modelID ?? value.id ?? null
+  if (provider === null && model === null) return null
+  const effort = value.reasoningEffort ?? value.reasoning_effort ?? value.effort ?? null
+  return {
+    provider: provider !== null && provider !== undefined ? String(provider).trim() : null,
+    model: model !== null && model !== undefined ? String(model).trim() : null,
+    ...(effort !== null && effort !== undefined && String(effort).trim() !== ''
+      ? { reasoningEffort: String(effort).trim() }
+      : {}),
+  }
+}
+
+function sameModelSelection(actual, want) {
+  if (!actual || !actual.provider || !actual.model) return false
+  if (actual.provider !== want.provider || actual.model !== want.model) return false
+  if (want.reasoningEffort && String(actual.reasoningEffort || '') !== String(want.reasoningEffort)) return false
+  return true
+}
+
+function formatModelRefText(ref) {
+  if (!ref) return '(none)'
+  const base = ref.provider && ref.model ? `${ref.provider}/${ref.model}` : ref.model || ref.provider || '(none)'
+  return ref.reasoningEffort ? `${base} (${ref.reasoningEffort})` : base
+}
+
+function resolveActualModel(ctx, sessionId, rawSelected) {
+  const actual = parseModelRef(rawSelected)
+  const fallback = parseModelRef(modelOf(ctx, sessionId))
+  if (!actual) return fallback
+  if (fallback) {
+    if (!actual.provider) actual.provider = fallback.provider
+    if (!actual.model) actual.model = fallback.model
+    if (!actual.reasoningEffort && fallback.reasoningEffort) actual.reasoningEffort = fallback.reasoningEffort
+  }
+  return actual
 }
 
 function modelOf(ctx, sid) {
@@ -498,6 +646,10 @@ async function handle(req, res) {
       lastReply: state.lastReply.get(sessionId) || null,
       lastTurnStartAt: state.lastTurnStart.get(sessionId) || null,
       lastTurnEndAt: state.lastTurnEnd.get(sessionId) || null,
+      turnEndReason: state.turnEndReason.get(sessionId) || null,
+      requestId: state.lastRequestId.get(sessionId) || null,
+      turnRequestId: state.turnRequestId.get(sessionId) || null,
+      turnId: state.turnId.get(sessionId) || null,
       error: state.errors.get(sessionId) || null,
       model: modelOf(ctx, sessionId),
     })
@@ -519,13 +671,32 @@ async function handle(req, res) {
     const provider = String(body.provider || '').trim()
     const model = String(body.model || '').trim()
     if (!sessionId || !provider || !model) return sendJson(res, 400, { ok: false, error: 'missing sessionId/provider/model' })
+    const want = { provider, model }
+    if (body.reasoningEffort) want.reasoningEffort = String(body.reasoningEffort)
     try {
-      const want = { sessionId, provider, model }
-      if (body.reasoningEffort) want.reasoningEffort = String(body.reasoningEffort)
-      const out = await selectModel(ctx, want)
-      return sendJson(res, 200, { ok: true, selected: (out && out.selected) || modelOf(ctx, sessionId) || { provider, model } })
+      const out = await selectModel(ctx, { sessionId, ...want })
+      const rawSelected =
+        (out && out.selected !== undefined && out.selected !== null ? out.selected : null) ||
+        (out && out.provider && out.model ? out : null) ||
+        modelOf(ctx, sessionId) ||
+        null
+      const actual = resolveActualModel(ctx, sessionId, rawSelected)
+      if (!sameModelSelection(actual, want)) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: `model_selection_mismatch: requested ${formatModelRefText(want)}, got ${formatModelRefText(actual)}`,
+          selected: actual || rawSelected || null,
+          requested: want,
+        })
+      }
+      return sendJson(res, 200, { ok: true, selected: actual })
     } catch (e) {
-      return sendJson(res, 500, { ok: false, error: errText(e) })
+      return sendJson(res, 500, {
+        ok: false,
+        error: errText(e),
+        selected: parseModelRef(modelOf(ctx, sessionId)) || null,
+        requested: want,
+      })
     }
   }
 
@@ -568,11 +739,30 @@ async function handle(req, res) {
       }
       const warnings = []
       let selected = null
-      if (body.provider && body.model) {
+      let modelError = null
+      const requestedProvider = String(body.provider || '').trim()
+      const requestedModel = String(body.model || '').trim()
+      if (requestedProvider && requestedModel) {
+        const wantModel = { provider: requestedProvider, model: requestedModel }
+        if (body.reasoningEffort) wantModel.reasoningEffort = String(body.reasoningEffort)
         try {
-          const m = await selectModel(ctx, { sessionId, provider: String(body.provider), model: String(body.model), ...(body.reasoningEffort ? { reasoningEffort: String(body.reasoningEffort) } : {}) })
-          selected = (m && m.selected) || null
-        } catch (e) { warnings.push('model: ' + errText(e)) }
+          const m = await selectModel(ctx, { sessionId, ...wantModel })
+          const rawSelected =
+            (m && m.selected !== undefined && m.selected !== null ? m.selected : null) ||
+            (m && m.provider && m.model ? m : null) ||
+            modelOf(ctx, sessionId) ||
+            null
+          const actual = resolveActualModel(ctx, sessionId, rawSelected)
+          selected = actual || rawSelected || null
+          if (!sameModelSelection(actual, wantModel)) {
+            modelError = `model_selection_mismatch: requested ${formatModelRefText(wantModel)}, got ${formatModelRefText(actual)}`
+            warnings.push('model: ' + modelError)
+          }
+        } catch (e) {
+          modelError = errText(e)
+          warnings.push('model: ' + modelError)
+          selected = parseModelRef(modelOf(ctx, sessionId)) || null
+        }
       }
       let title = null
       if (body.title) {
@@ -595,7 +785,18 @@ async function handle(req, res) {
       } else if (requestedPermission === 'default') {
         permission = 'default'
       }
-      return sendJson(res, 200, { ok: true, sessionId, agentPreset: created?.agentPreset || null, cwd, workspaceId: want.workspaceId || null, title, permission, model: selected || modelOf(ctx, sessionId), warnings })
+      return sendJson(res, 200, {
+        ok: !modelError,
+        sessionId,
+        agentPreset: created?.agentPreset || null,
+        cwd,
+        workspaceId: want.workspaceId || null,
+        title,
+        permission,
+        model: selected || modelOf(ctx, sessionId),
+        warnings,
+        ...(modelError ? { modelError, error: modelError } : {}),
+      })
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: errText(e) })
     }
@@ -686,11 +887,16 @@ async function handle(req, res) {
       }
     }
     const mode = body.mode === 'steer' ? 'steer' : 'queue'
+    const requestId = String(body.requestId || '').trim() || crypto.randomUUID()
+    const turnId = String(body.turnId || '').trim() || crypto.randomUUID()
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(), 60000)
     try {
-      const r = await sc.prompt({ requestId: crypto.randomUUID(), sessionId, mode, content: [{ type: 'text', text }], clientTimeZone: timeZone() }, ac.signal)
-      return sendJson(res, 200, { ok: true, sessionId, accepted: r?.accepted !== false, mode })
+      state.lastRequestId.set(sessionId, requestId)
+      state.turnRequestId.set(sessionId, requestId)
+      state.turnId.set(sessionId, turnId)
+      const r = await sc.prompt({ requestId, sessionId, mode, content: [{ type: 'text', text }], clientTimeZone: timeZone() }, ac.signal)
+      return sendJson(res, 200, { ok: true, sessionId, accepted: r?.accepted !== false, mode, requestId, turnId })
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: errText(e) })
     } finally {

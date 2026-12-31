@@ -21,12 +21,16 @@ import { createDeepSeekAdapter } from "./adapters/deepseek.mjs";
 import { createCodexAdapter } from "./adapters/codex.mjs";
 import {
   createWakeManager,
-  detectRunningConversationId,
   isForeignSessionSnapshot,
+  isPermissionPromptText,
   isTransientWebState,
   resolvePostSendBaseline,
   resolveWakeTransport,
 } from "./adapters/antigravity-wake.mjs";
+// Namespace import so this module can still load while the wake agent is
+// adding the newer exports (detectRunningConversation / getBaseline) in
+// parallel; the functions are resolved lazily at call time below.
+import * as antigravityWakeModule from "./adapters/antigravity-wake.mjs";
 import { workerProfile, ROUTING_TABLE } from "./adapters/worker-roles.mjs";
 import { createApiWorker } from "./adapters/api-worker.mjs";
 import {
@@ -35,6 +39,8 @@ import {
   resolveWorkerPolicy,
 } from "./adapters/commander-config.mjs";
 import { jobsMark, jobsPending } from "./adapters/commander-jobs.mjs";
+import * as commanderJobsModule from "./adapters/commander-jobs.mjs";
+import { inboxAppendEvent } from "./adapters/commander-inbox.mjs";
 import {
   acquireLease,
   listActiveLeases,
@@ -164,8 +170,6 @@ export const TOOLS = [
         model: { type: "string", description: "Optional model override (or test model)." },
         json: { type: "boolean", description: "Ask: request JSON-object response format." },
         verbose: { type: "boolean", description: "Keep more output detail where supported." },
-        baseUrl: { type: "string", description: "Test role: override base URL." },
-        apiKeyEnv: { type: "string", description: "Test role: override API key env var name." },
         sessionId: { type: "string", description: "Optional x-opencode-session routing id for opencode.ai / opencode* gateways." },
       },
       required: ["role"],
@@ -497,10 +501,20 @@ export async function handleApiAgent(args = {}) {
     return { ok: true, ...desc };
   }
   if (role === "test") {
+    const hasOverride = ["baseUrl", "apiKeyEnv", "apiKey"].some(
+      (key) => typeof args[key] === "string" && args[key].trim().length > 0
+    );
+    if (hasOverride) {
+      return {
+        ok: false,
+        error: "test_override_not_allowed",
+        message:
+          "api_agent test only uses saved configuration; baseUrl/apiKeyEnv/apiKey overrides are not allowed.",
+      };
+    }
     const override = {};
-    if (typeof args.baseUrl === "string" && args.baseUrl.trim()) override.baseUrl = args.baseUrl.trim();
     if (typeof args.model === "string" && args.model.trim()) override.model = args.model.trim();
-    if (typeof args.apiKeyEnv === "string" && args.apiKeyEnv.trim()) override.apiKeyEnv = args.apiKeyEnv.trim();
+    if (typeof args.sessionId === "string" && args.sessionId.trim()) override.sessionId = args.sessionId.trim();
     return await apiWorker.testConnection(override);
   }
   const startedAt = Date.now();
@@ -605,7 +619,11 @@ export async function handleApiAgent(args = {}) {
   return result;
 }
 
-export async function handleToolCall(name, args = {}) {
+export async function handleToolCall(name, args = {}, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const resolveWorker = typeof opts.getWorker === "function" ? opts.getWorker : getWorker;
+  const wm =
+    opts.wakeManager && typeof opts.wakeManager === "object" ? opts.wakeManager : wakeManager;
   if (name === "worker_list") {
     return await handleWorkerList(args);
   }
@@ -619,7 +637,8 @@ export async function handleToolCall(name, args = {}) {
     return await workers.get("doubao").control(args);
   }
   if (name === "worker_status") {
-    const worker = getWorker(args.worker);
+    const worker = resolveWorker(args.worker);
+    const workerName = worker.name || args.worker;
     const web = isWebWorker(worker);
     let callArgs = args;
     if (web && !args.conversationId) {
@@ -634,26 +653,31 @@ export async function handleToolCall(name, args = {}) {
     const foreignSnapshot =
       web && isForeignSessionSnapshot(callArgs.sessionId, snapshot);
     if (snapshot && snapshot.ok !== false && !stillActive && !missingCliJob && !foreignSnapshot) {
-      wakeManager.observe(
-        worker.name || args.worker,
-        snapshot.jobId || snapshot.sessionId || callArgs.jobId || callArgs.sessionId,
-        {
-          sessionId: snapshot.sessionId || callArgs.sessionId,
-          targetId: snapshot.targetId || callArgs.targetId,
-          conversationId: callArgs.conversationId || "",
+      try {
+        if (typeof wm.observe === "function") {
+          wm.observe(
+            workerName,
+            snapshot.jobId || snapshot.sessionId || callArgs.jobId || callArgs.sessionId,
+            {
+              sessionId: snapshot.sessionId || callArgs.sessionId,
+              targetId: snapshot.targetId || callArgs.targetId,
+              conversationId: callArgs.conversationId || "",
+            }
+          );
         }
-      );
+      } catch {}
+      releaseObservedWebLeases(workerName, snapshot, callArgs.conversationId || "");
     }
-    return compactWorkerStatus(worker.name || args.worker, snapshot, args.verbose === true);
+    return compactWorkerStatus(workerName, snapshot, args.verbose === true);
   }
   if (name === "worker_send") {
-    return await handleWorkerSend(args);
+    return await handleWorkerSend(args, opts);
   }
   if (name === "worker_wait") {
-    return compactWorkerStatus(args.worker, await waitForWorker(args), args.verbose === true);
+    return compactWorkerStatus(args.worker, await waitForWorker(args, opts), args.verbose === true);
   }
   if (name === "gemini_list_tabs") {
-    return { tabs: await getWorker("gemini-web").listTabs() };
+    return { tabs: await resolveWorker("gemini-web").listTabs() };
   }
   if (name === "gemini_status") {
     let callArgs = args;
@@ -663,33 +687,14 @@ export async function handleToolCall(name, args = {}) {
     }
     return compactWorkerStatus(
       "gemini-web",
-      await getWorker("gemini-web").status(callArgs),
+      await resolveWorker("gemini-web").status(callArgs),
       args.verbose === true
     );
   }
   if (name === "gemini_send") {
-    let callArgs = args;
-    if (!args.conversationId) {
-      const ownerId = await resolveOwnerConversationId(args);
-      if (ownerId) callArgs = { ...args, conversationId: ownerId };
-    }
-    if (!callArgs.jobKey) {
-      callArgs = {
-        ...callArgs,
-        jobKey: `gemini-web:alias:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
-      };
-    }
-    const res = await getWorker("gemini-web").send(callArgs);
-    if (res && typeof res === "object" && !res.wake) {
-      try {
-        releaseByJobKey(callArgs.jobKey);
-      } catch {}
-    }
-    return compactWorkerStatus(
-      "gemini-web",
-      stripInternalResult(res),
-      args.verbose === true
-    );
+    // Compatibility alias: delegate to the main dispatch path so policy
+    // rewriting, wake monitoring and runtime leases all apply.
+    return await handleWorkerSend({ ...args, worker: "gemini-web" }, opts);
   }
   throw new Error(`Unknown tool: ${name}`);
 }
@@ -705,16 +710,140 @@ function firstNonEmpty(...values) {
   return "";
 }
 
-async function resolveOwnerConversationId(args = {}, transport = null) {
-  const explicit = firstNonEmpty(args.conversationId, process.env.ANTIGRAVITY_CONVERSATION_ID);
-  if (explicit) return explicit;
-  const tr = transport || resolveWakeTransport();
-  if (!tr || !tr.ok) return "";
-  try {
-    return (await detectRunningConversationId(tr)) || "";
-  } catch {
-    return "";
+let dispatchSeq = 0;
+
+async function detectRunningConversationCompat(transport) {
+  if (typeof antigravityWakeModule.detectRunningConversation === "function") {
+    return await antigravityWakeModule.detectRunningConversation(transport);
   }
+  // The wake module has not (yet) shipped the ambiguity-aware detector.
+  // Fail closed: never guess by picking the most recently updated RUNNING
+  // conversation; callers may still bind explicitly via arg/env.
+  return {
+    ok: false,
+    conversationId: "",
+    reason: "conversation_not_detected",
+    runningCount: 0,
+    runningIds: [],
+  };
+}
+
+/**
+ * Resolves which supervisor conversation owns a dispatch / status call.
+ * Explicit arg or env always wins. Otherwise only a UNIQUE RUNNING
+ * conversation is auto-bound; 0 or >1 RUNNING never guesses.
+ */
+export async function resolveOwnerConversationBinding(args = {}, options = {}) {
+  const a = args && typeof args === "object" ? args : {};
+  const o = options && typeof options === "object" ? options : {};
+  const explicit = firstNonEmpty(
+    typeof a.conversationId === "string" ? a.conversationId : "",
+    process.env.ANTIGRAVITY_CONVERSATION_ID
+  );
+  if (explicit) {
+    return { conversationId: explicit, source: "explicit", ambiguous: false };
+  }
+  let transport;
+  if (Object.prototype.hasOwnProperty.call(o, "transport") && o.transport !== undefined) {
+    transport = o.transport;
+  } else {
+    try {
+      transport = resolveWakeTransport();
+    } catch {
+      transport = null;
+    }
+  }
+  if (!transport || !transport.ok) {
+    return { conversationId: "", source: "none", ambiguous: false, transportOk: false };
+  }
+  let detected;
+  try {
+    const detect =
+      typeof o.detect === "function"
+        ? o.detect
+        : (tr) => detectRunningConversationCompat(tr);
+    detected = await detect(transport);
+  } catch {
+    return { conversationId: "", source: "auto", ambiguous: false, error: "detect_failed" };
+  }
+  if (typeof detected === "string") {
+    const id = detected.trim();
+    if (id) return { conversationId: id, source: "auto", ambiguous: false, runningCount: 1 };
+    return {
+      conversationId: "",
+      source: "auto",
+      ambiguous: false,
+      reason: "conversation_not_detected",
+      runningCount: 0,
+    };
+  }
+  if (!detected || typeof detected !== "object") {
+    return {
+      conversationId: "",
+      source: "auto",
+      ambiguous: false,
+      reason: "conversation_not_detected",
+      runningCount: 0,
+    };
+  }
+  const rawCount = Number(detected.runningCount);
+  const runningCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+  if (runningCount > 1) {
+    return {
+      conversationId: "",
+      source: "auto",
+      ambiguous: true,
+      reason: "conversation_not_detected",
+      runningCount,
+    };
+  }
+  if (
+    typeof detected.conversationId === "string" &&
+    detected.conversationId.trim() &&
+    (detected.ok === true || runningCount === 1) &&
+    detected.reason !== "conversation_not_detected"
+  ) {
+    return {
+      conversationId: detected.conversationId.trim(),
+      source: "auto",
+      ambiguous: false,
+      runningCount: 1,
+    };
+  }
+  if (detected.reason === "antigravity_wake_unavailable" && !detected.conversationId) {
+    return {
+      conversationId: "",
+      source: "none",
+      ambiguous: false,
+      transportOk: false,
+      reason: "antigravity_wake_unavailable",
+    };
+  }
+  if (runningCount === 0) {
+    return {
+      conversationId: "",
+      source: "auto",
+      ambiguous: false,
+      reason: "conversation_not_detected",
+      runningCount: 0,
+    };
+  }
+  // Running count is 1 but no usable conversationId: do not guess.
+  return {
+    conversationId: "",
+    source: "auto",
+    ambiguous: false,
+    reason: detected.reason ? String(detected.reason) : "conversation_not_detected",
+    runningCount,
+  };
+}
+
+async function resolveOwnerConversationId(args = {}, transport = null, detect = null) {
+  const options = {};
+  if (transport !== null && transport !== undefined) options.transport = transport;
+  if (typeof detect === "function") options.detect = detect;
+  const binding = await resolveOwnerConversationBinding(args, options);
+  return binding.conversationId || "";
 }
 
 function webLeaseResourceKeys(workerName, targetId, sessionId) {
@@ -768,6 +897,58 @@ function releaseWebLeasesForSwitch({
       releaseLease(lease.resourceKey, { conversationId });
     }
   } catch {}
+}
+
+/**
+ * Releases runtime leases that belong to a finished web/desktop task.
+ * Only called once a snapshot is known to be valid, non-active and bound to
+ * the lease (matching sessionId or targetId), so a noWake dispatch or a task
+ * without a wake monitor still frees its tab/chat at observe/terminal time.
+ */
+export function releaseObservedWebLeases(workerName, snapshot, conversationId = "") {
+  try {
+    const name = String(workerName || snapshot?.worker || "").toLowerCase();
+    if (!WEB_LEASE_WORKERS.has(name)) return 0;
+    if (!snapshot || typeof snapshot !== "object" || snapshot.ok === false) return 0;
+    if (snapshot.state === "running" || isTransientWebState(snapshot)) return 0;
+    const snapSession =
+      typeof snapshot.sessionId === "string" ? snapshot.sessionId.trim() : "";
+    const snapTarget =
+      typeof snapshot.targetId === "string" ? snapshot.targetId.trim() : "";
+    if (!snapSession && !snapTarget) return 0;
+    const cid = typeof conversationId === "string" ? conversationId.trim() : "";
+    let released = 0;
+    for (const lease of listActiveLeases()) {
+      if (!lease || lease.worker !== name) continue;
+      const leaseCid =
+        lease.conversationId !== undefined && lease.conversationId !== null
+          ? String(lease.conversationId).trim()
+          : "";
+      if (cid && leaseCid && leaseCid !== cid) continue;
+      const leaseSession =
+        lease.sessionId !== undefined && lease.sessionId !== null
+          ? String(lease.sessionId).trim()
+          : "";
+      const leaseTarget =
+        lease.targetId !== undefined && lease.targetId !== null
+          ? String(lease.targetId).trim()
+          : "";
+      const matches =
+        (snapSession && leaseSession && snapSession === leaseSession) ||
+        (snapTarget && leaseTarget && snapTarget === leaseTarget);
+      if (!matches) continue;
+      try {
+        releaseLease(lease.resourceKey, {
+          conversationId: lease.conversationId,
+          jobKey: lease.jobKey,
+        });
+        released += 1;
+      } catch {}
+    }
+    return released;
+  } catch {
+    return 0;
+  }
 }
 
 function stripInternalResult(result) {
@@ -855,10 +1036,59 @@ async function resumeWorkerForAutoGate(ctx = {}) {
   };
 }
 
+function jobsModuleInstanceId() {
+  try {
+    if (typeof commanderJobsModule.getJobsInstanceId === "function") {
+      const id = commanderJobsModule.getJobsInstanceId();
+      if (id) return String(id);
+    }
+  } catch {}
+  return process.env.AGENT_COMMANDER_INSTANCE_ID || `instance-${process.pid}`;
+}
+
+function jobsModuleClaim(key, ownerInstanceId, opts = {}) {
+  if (typeof commanderJobsModule.jobsClaim === "function") {
+    return commanderJobsModule.jobsClaim(key, ownerInstanceId, opts);
+  }
+  // Older jobs module without claim support: preserve previous behaviour.
+  return { claimed: true, job: null };
+}
+
+function jobsModuleTouch(key, ownerInstanceId, opts = {}) {
+  if (typeof commanderJobsModule.jobsTouch === "function") {
+    return commanderJobsModule.jobsTouch(key, ownerInstanceId, opts);
+  }
+  return { key };
+}
+
+function deriveRestoredAdapterJobId(job, workerName) {
+  if (typeof job.adapterJobId === "string" && job.adapterJobId.trim()) {
+    return job.adapterJobId.trim();
+  }
+  const jid = job.jobId ? String(job.jobId).trim() : "";
+  const sid = job.sessionId ? String(job.sessionId).trim() : "";
+  if (
+    jid &&
+    sid &&
+    jid !== sid &&
+    jid.startsWith(`${sid}#`) &&
+    /^#\d+$/.test(jid.slice(sid.length))
+  ) {
+    // Newer dispatch keys are "<adapterJobId>#<seq>"; recover the raw id.
+    return sid;
+  }
+  return jid || sid || null;
+}
+
 /**
  * Re-attaches pending wake monitors from jobs.json after an MCP restart.
  * deepseek (bridge sessionId) and web workers (gemini-web/doubao CDP target)
  * can be safely re-polled; unrecoverable records are marked expired.
+ *
+ * Multi-instance safety: each pending job is claimed atomically first, web
+ * leases are re-acquired before arming (and retained on failure), and arming
+ * is retried with backoff. If arming still fails the record is marked failed
+ * and the original supervisor conversation receives an inbox notification.
  */
 export async function restorePendingJobs(options = {}) {
   const listPending = typeof options.jobsPending === "function" ? options.jobsPending : jobsPending;
@@ -867,7 +1097,33 @@ export async function restorePendingJobs(options = {}) {
   const resolveWorker = typeof options.getWorker === "function" ? options.getWorker : getWorker;
   const resolveTransportFn =
     typeof options.resolveTransport === "function" ? options.resolveTransport : resolveWakeTransport;
-  const summary = { total: 0, restored: 0, expired: 0, failed: 0, keys: [] };
+  const instanceId =
+    typeof options.instanceId === "string" && options.instanceId.trim()
+      ? options.instanceId.trim()
+      : jobsModuleInstanceId();
+  const claimJob = typeof options.jobsClaim === "function" ? options.jobsClaim : jobsModuleClaim;
+  const touchJob = typeof options.jobsTouch === "function" ? options.jobsTouch : jobsModuleTouch;
+  const appendInbox =
+    typeof options.inboxAppend === "function" ? options.inboxAppend : inboxAppendEvent;
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs)
+    ? options.retryDelaysMs
+    : [500, 1500, 3000];
+  const waitSleep = typeof options.sleep === "function" ? options.sleep : sleep;
+  const claimOpts =
+    options.claimTtlMs !== undefined && options.claimTtlMs !== null
+      ? { claimTtlMs: options.claimTtlMs }
+      : {};
+  const summary = {
+    total: 0,
+    restored: 0,
+    expired: 0,
+    failed: 0,
+    skipped: 0,
+    claimedByOther: 0,
+    retried: 0,
+    notified: 0,
+    keys: [],
+  };
   let pending = [];
   try {
     pending = listPending() || [];
@@ -882,6 +1138,19 @@ export async function restorePendingJobs(options = {}) {
     if (typeof wm.get === "function") {
       const existing = wm.get(job.key);
       if (existing && existing.done === false) continue;
+    }
+    // Atomic cross-process claim: if another live instance owns the record,
+    // do not arm, do not touch its leases and do not change its state.
+    let claim = null;
+    try {
+      claim = claimJob(job.key, instanceId, claimOpts);
+    } catch {
+      claim = null;
+    }
+    if (!claim || claim.claimed !== true) {
+      summary.skipped += 1;
+      summary.claimedByOther += 1;
+      continue;
     }
     const workerName = String(job.worker || "").toLowerCase();
     const kind = job.kind === "web" ? "web" : "cli";
@@ -910,66 +1179,147 @@ export async function restorePendingJobs(options = {}) {
       expire("unknown_worker");
       continue;
     }
+    const adapterJobId = deriveRestoredAdapterJobId(job, workerName);
     const poll = web
-      ? () =>
-          worker.status({
-            ...(job.targetId ? { targetId: job.targetId } : {}),
-            ...(job.urlContains ? { urlContains: job.urlContains } : {}),
-            ...(job.sessionId ? { sessionId: job.sessionId } : {}),
-            ...(job.conversationId ? { conversationId: job.conversationId } : {}),
+      ? (ctx) => {
+          const c = ctx && typeof ctx === "object" ? ctx : null;
+          const targetId = c ? c.targetId : job.targetId;
+          const urlContains = c ? c.urlContains : job.urlContains;
+          const sessionId = c ? c.sessionId : job.sessionId;
+          const conversationId = c ? c.conversationId : job.conversationId;
+          return worker.status({
+            ...(targetId ? { targetId: String(targetId) } : {}),
+            ...(urlContains ? { urlContains: String(urlContains) } : {}),
+            ...(sessionId ? { sessionId: String(sessionId) } : {}),
+            ...(conversationId ? { conversationId: String(conversationId) } : {}),
             includeQuota: false,
-          })
-      : () =>
-          worker.status({
-            worker: workerName,
-            jobId: job.jobId || job.sessionId,
-            ...(job.sessionId ? { sessionId: job.sessionId } : {}),
           });
-    let transport;
-    try {
-      transport = await resolveTransportFn();
-    } catch {
-      transport = { ok: false, reason: "antigravity_wake_unavailable" };
+        }
+      : (ctx) => {
+          const c = ctx && typeof ctx === "object" ? ctx : null;
+          const jobIdNow =
+            (c && (c.adapterJobId || c.jobId)) || adapterJobId || job.jobId || job.sessionId;
+          const sid = (c && c.sessionId) || job.sessionId;
+          return worker.status({
+            worker: workerName,
+            ...(jobIdNow ? { jobId: String(jobIdNow) } : {}),
+            ...(sid ? { sessionId: String(sid) } : {}),
+          });
+        };
+    const profile = workerProfile(workerName);
+    // Re-establish runtime leases BEFORE arming and keep them even if every
+    // arming attempt fails: the worker may still be running in the browser.
+    if (web && job.conversationId && WEB_LEASE_WORKERS.has(workerName)) {
+      acquireWebLeases({
+        workerName,
+        key: job.key,
+        conversationId: job.conversationId,
+        targetId: job.targetId || null,
+        sessionId: job.sessionId || null,
+      });
     }
-    const wake = wm.arm({
-      key: job.key,
-      worker: workerName,
-      profile: workerProfile(workerName),
-      jobId: job.jobId || null,
-      kind,
-      poll,
-      baseline: job.baseline || null,
-      conversationId: job.conversationId || "",
-      transport,
-      title: job.title || undefined,
-      sessionId: job.sessionId || null,
-      targetId: job.targetId || null,
-      urlContains: job.urlContains || null,
-      goal: job.goal || "",
-      cwd: job.cwd || "",
-      autoRetryCount: Number(job.autoRetryCount) || 0,
-      toolLimitContinues: Number(job.toolLimitContinues) || 0,
-      lastToolLimitTail:
-        typeof job.lastToolLimitTail === "string" ? job.lastToolLimitTail : "",
-      createdAt: job.createdAt || nowIso(),
-    });
-    if (wake && wake.armed) {
-      if (WEB_LEASE_WORKERS.has(workerName) && job.conversationId) {
-        acquireWebLeases({
-          workerName,
-          key: job.key,
-          conversationId: job.conversationId,
-          targetId: job.targetId || null,
-          sessionId: job.sessionId || null,
-        });
+    const maxAttempts = 1 + retryDelaysMs.length;
+    let wake = null;
+    let restored = false;
+    let claimLost = false;
+    const touch = () => {
+      try {
+        const res = touchJob(job.key, instanceId);
+        return res !== null && res !== false;
+      } catch {
+        return true;
       }
+    };
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (!touch()) {
+        claimLost = true;
+        break;
+      }
+      let transport;
+      try {
+        transport = await resolveTransportFn();
+      } catch {
+        transport = { ok: false, reason: "antigravity_wake_unavailable" };
+      }
+      try {
+        wake = wm.arm({
+          key: job.key,
+          worker: workerName,
+          profile,
+          jobId: job.jobId || null,
+          adapterJobId: adapterJobId || null,
+          kind,
+          poll,
+          baseline: job.baseline || null,
+          conversationId: job.conversationId || "",
+          transport,
+          title: job.title || undefined,
+          sessionId: job.sessionId || null,
+          targetId: job.targetId || null,
+          urlContains: job.urlContains || null,
+          goal: job.goal || "",
+          cwd: job.cwd || "",
+          autoRetryCount: Number(job.autoRetryCount) || 0,
+          toolLimitContinues: Number(job.toolLimitContinues) || 0,
+          lastToolLimitTail:
+            typeof job.lastToolLimitTail === "string" ? job.lastToolLimitTail : "",
+          createdAt: job.createdAt || nowIso(),
+        });
+      } catch {
+        wake = { armed: false, reason: "arm_failed" };
+      }
+      touch();
+      if (wake && wake.armed === true) {
+        restored = true;
+        break;
+      }
+      if (attempt < maxAttempts - 1) {
+        summary.retried += 1;
+        const rawDelay = Number(retryDelaysMs[attempt]);
+        const delay = Number.isFinite(rawDelay) && rawDelay > 0 ? rawDelay : 0;
+        await waitSleep(delay);
+        // Re-check the claim right after sleeping before the next attempt.
+        if (!touch()) {
+          claimLost = true;
+          break;
+        }
+      }
+    }
+    if (claimLost) {
+      summary.skipped += 1;
+      summary.claimedByOther += 1;
+      continue;
+    }
+    if (restored) {
       summary.restored += 1;
       summary.keys.push(job.key);
-    } else {
+      continue;
+    }
+    summary.failed += 1;
+    const armReason = (wake && wake.reason) || "unknown";
+    try {
+      markJob(job.key, {
+        state: "failed",
+        finishedAt: nowIso(),
+        reason: `wake_arm_failed:${armReason}`,
+      });
+    } catch {}
+    if (job.conversationId) {
       try {
-        releaseByJobKey(job.key);
+        appendInbox({
+          conversationId: job.conversationId,
+          worker: workerName,
+          workerLabel: profile.label,
+          role: profile.role,
+          jobId: job.jobId || job.adapterJobId || job.sessionId || null,
+          jobKey: job.key,
+          sessionId: job.sessionId || null,
+          status: "error",
+          exitCode: null,
+          preview: `[wake] 无法挂载完工监控（reason=${armReason}）：任务可能仍在后台运行，请用 worker_status 检查任务状态后再决定重试或手动验收。`,
+        });
+        summary.notified += 1;
       } catch {}
-      summary.failed += 1;
     }
   }
   return summary;
@@ -981,16 +1331,25 @@ export async function restorePendingJobs(options = {}) {
  * conversation; when the worker finishes the server calls agentapi
  * send-message to start a turn in that conversation with the result hint.
  */
-export async function handleWorkerSend(args = {}) {
-  const worker = getWorker(args.worker);
+export async function handleWorkerSend(args = {}, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const resolveWorker =
+    typeof opts.getWorker === "function" ? opts.getWorker : getWorker;
+  const wm =
+    opts.wakeManager && typeof opts.wakeManager === "object" ? opts.wakeManager : wakeManager;
+  const worker = resolveWorker(args.worker);
   const web = isWebWorker(worker);
   const verbose = args.verbose === true;
   const workerName = worker.name || String(args.worker);
   let cfg = {};
-  try {
-    cfg = loadConfig();
-  } catch {
-    cfg = {};
+  if (opts.config && typeof opts.config === "object") {
+    cfg = opts.config;
+  } else {
+    try {
+      cfg = loadConfig();
+    } catch {
+      cfg = {};
+    }
   }
   const policy = resolveWorkerPolicy(cfg, workerName);
   if (policy.enabled === false) {
@@ -1001,17 +1360,29 @@ export async function handleWorkerSend(args = {}) {
       message: `Worker "${workerName}" is disabled by policy (policy.workers.${workerName}.enabled=false).`,
     };
   }
-  const transport = resolveWakeTransport();
-  let conversationId = firstNonEmpty(
-    typeof args.conversationId === "string" ? args.conversationId : "",
-    process.env.ANTIGRAVITY_CONVERSATION_ID
-  );
-  if (!conversationId && transport && transport.ok) {
-    try {
-      conversationId = (await detectRunningConversationId(transport)) || "";
-    } catch {
-      conversationId = "";
-    }
+  let transport;
+  try {
+    transport =
+      typeof opts.resolveTransport === "function"
+        ? await opts.resolveTransport()
+        : resolveWakeTransport();
+  } catch {
+    transport = { ok: false, reason: "antigravity_wake_unavailable" };
+  }
+  const binding = await resolveOwnerConversationBinding(args, {
+    transport,
+    ...(typeof opts.detect === "function" ? { detect: opts.detect } : {}),
+  });
+  const conversationId = binding.conversationId || "";
+  if (binding.ambiguous && args.dryRun !== true) {
+    // Never guess between multiple RUNNING supervisor conversations, and do
+    // not send / lease / arm anything before refusing.
+    return {
+      worker: workerName,
+      ok: false,
+      reason: "conversation_not_detected",
+      message: `无法唯一识别当前主管会话：检测到 ${Number(binding.runningCount) || 0} 个 RUNNING 会话，请显式传 conversationId 或设置 ANTIGRAVITY_CONVERSATION_ID。`,
+    };
   }
   const originalPrompt = typeof args.prompt === "string" ? args.prompt : "";
   const isDshSlashCommand =
@@ -1074,15 +1445,17 @@ export async function handleWorkerSend(args = {}) {
     : typeof args.sessionId === "string" && args.sessionId.trim()
     ? args.sessionId.trim()
     : null;
-  const dispatchJobKey = web
-    ? webJobKey
-    : result.jobId
-    ? `${workerName}:${result.jobId}`
-    : result.sessionId
-    ? `${workerName}:${result.sessionId}`
-    : sendArgs.jobKey
-    ? String(sendArgs.jobKey)
-    : null;
+  const adapterJobId = result.jobId || result.sessionId || null;
+  let uniqueJobId = null;
+  let key = web ? webJobKey : null;
+  if (!web) {
+    const seq = ++dispatchSeq;
+    uniqueJobId = adapterJobId
+      ? `${adapterJobId}#${seq}`
+      : `${workerName}:job#${seq}`;
+    key = `${workerName}:${uniqueJobId}`;
+  }
+  const dispatchJobKey = key;
   const promptPreview =
     typeof args.prompt === "string"
       ? args.prompt.replace(/\s+/g, " ").trim().slice(0, 120)
@@ -1141,25 +1514,6 @@ export async function handleWorkerSend(args = {}) {
     baseline = resolvePostSendBaseline(result);
   }
   const cleanResult = stripInternalResult(result);
-  if (args.noWake === true) {
-    if (webJobKey) {
-      try {
-        releaseByJobKey(webJobKey);
-      } catch {}
-    }
-    return compactWorkerStatus(
-      workerName,
-      {
-        ...cleanResult,
-        policyApplied: reportedPolicyApplied,
-        wake: { armed: false, reason: "disabled" },
-      },
-      verbose
-    );
-  }
-  const key = web ? webJobKey : `${workerName}:${result.jobId}`;
-  const profile = workerProfile(workerName);
-  const wakeJobId = web ? null : result.jobId || result.sessionId;
   const rawGoal =
     typeof args.goal === "string" && args.goal.trim()
       ? args.goal.trim()
@@ -1167,11 +1521,7 @@ export async function handleWorkerSend(args = {}) {
       ? args.prompt.trim()
       : "";
   const goal = rawGoal.slice(0, 4000);
-  const sessionId = result.sessionId
-    ? String(result.sessionId)
-    : typeof args.sessionId === "string" && args.sessionId.trim()
-    ? args.sessionId.trim()
-    : null;
+  const sessionId = dispatchSessionId;
   const targetId = result.targetId
     ? String(result.targetId)
     : args.targetId
@@ -1184,29 +1534,73 @@ export async function handleWorkerSend(args = {}) {
   const cwd =
     result.cwd ||
     (typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : "");
+
+  // Runtime leases are acquired for EVERY successful web dispatch (noWake,
+  // wake disabled/unavailable, or armed) as soon as the owner conversation is
+  // known, and BEFORE wakeManager.arm: arming may supersede an older monitor
+  // for the same conversation and release the older jobKey's leases.
+  if (web && webJobKey && conversationId && WEB_LEASE_WORKERS.has(workerName)) {
+    acquireWebLeases({
+      workerName,
+      key: webJobKey,
+      conversationId,
+      targetId,
+      sessionId,
+    });
+  }
+  if (args.noWake === true) {
+    return compactWorkerStatus(
+      workerName,
+      {
+        ...cleanResult,
+        policyApplied: reportedPolicyApplied,
+        wake: { armed: false, reason: "disabled" },
+      },
+      verbose
+    );
+  }
+  const profile = workerProfile(workerName);
+  const wakeJobId = web ? null : uniqueJobId || adapterJobId;
+  const titleJobId = web ? null : adapterJobId;
   const wakeTitle = `子助手完工通知：${profile.short || workerName}${
-    wakeJobId ? " " + wakeJobId : ""
+    titleJobId ? " " + titleJobId : ""
   }`;
-  const pollWebArgs = {
-    ...(targetId ? { targetId } : !urlContains ? {} : { urlContains }),
-    ...(sessionId ? { sessionId } : {}),
-    ...(conversationId ? { conversationId } : {}),
-    includeQuota: false,
+  const pollWeb = (ctx) => {
+    const c = ctx && typeof ctx === "object" ? ctx : null;
+    const pollTarget = c ? c.targetId : targetId;
+    const pollSession = c ? c.sessionId : sessionId;
+    const pollUrl = c ? c.urlContains : urlContains;
+    const pollConversation = firstNonEmpty(c && c.conversationId, conversationId);
+    return worker.status({
+      ...(pollTarget
+        ? { targetId: String(pollTarget) }
+        : pollUrl
+        ? { urlContains: String(pollUrl) }
+        : {}),
+      ...(pollSession ? { sessionId: String(pollSession) } : {}),
+      ...(pollConversation ? { conversationId: pollConversation } : {}),
+      includeQuota: false,
+    });
   };
-  const wake = wakeManager.arm({
+  const pollCli = (ctx) => {
+    const c = ctx && typeof ctx === "object" ? ctx : null;
+    const pollJobId =
+      (c && (c.adapterJobId || c.jobId)) || adapterJobId || result.jobId || result.sessionId;
+    const pollSession = (c && c.sessionId) || sessionId;
+    return worker.status({
+      worker: workerName,
+      ...(pollJobId ? { jobId: String(pollJobId) } : {}),
+      ...(pollSession ? { sessionId: String(pollSession) } : {}),
+    });
+  };
+  const wake = wm.arm({
     key,
     worker: workerName,
     profile,
     jobId: wakeJobId,
+    adapterJobId: adapterJobId ? String(adapterJobId) : null,
     kind: web ? "web" : "cli",
-    poll: () =>
-      web
-        ? worker.status(pollWebArgs)
-        : worker.status({
-            worker: workerName,
-            jobId: result.jobId || result.sessionId,
-            ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-          }),
+    poll: web ? pollWeb : pollCli,
     baseline,
     conversationId,
     transport,
@@ -1221,26 +1615,22 @@ export async function handleWorkerSend(args = {}) {
     lastToolLimitTail: "",
     createdAt: new Date().toISOString(),
   });
-  if (webJobKey && WEB_LEASE_WORKERS.has(workerName)) {
-    if (wake && wake.armed) {
-      releaseWebLeasesForSwitch({
-        workerName,
-        conversationId,
-        keepResourceKeys: webLeaseResourceKeys(workerName, targetId, sessionId),
-        args,
-      });
-      acquireWebLeases({
-        workerName,
-        key,
-        conversationId,
-        targetId,
-        sessionId,
-      });
-    } else {
-      try {
-        releaseByJobKey(webJobKey);
-      } catch {}
-    }
+  if (
+    web &&
+    webJobKey &&
+    conversationId &&
+    WEB_LEASE_WORKERS.has(workerName) &&
+    wake &&
+    wake.armed
+  ) {
+    // Keep the existing explicit-switch cleanup semantics; the freshly
+    // acquired lease above is protected by keepResourceKeys.
+    releaseWebLeasesForSwitch({
+      workerName,
+      conversationId,
+      keepResourceKeys: webLeaseResourceKeys(workerName, targetId, sessionId),
+      args,
+    });
   }
   return compactWorkerStatus(
     workerName,
@@ -1251,87 +1641,332 @@ export async function handleWorkerSend(args = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function cliJobMatchesRequested(requested, snapshot) {
+  if (!requested) return true;
+  const req = String(requested).trim();
+  if (!req) return true;
+  for (const field of [snapshot?.jobId, snapshot?.sessionId]) {
+    if (field === undefined || field === null) continue;
+    const value = String(field).trim();
+    if (!value) continue;
+    if (value === req) return true;
+    // Tolerate decorated dispatch ids ("<adapterJobId>#<seq>").
+    if (value.startsWith(`${req}#`)) return true;
+  }
+  return false;
+}
+
 /**
  * Worker-agnostic wait built on each adapter's existing status().
- * CLI workers: state leaves "running" once the background job exits.
- * Web/desktop workers: state leaves "running" when generation stops;
- * a short grace window guards against reading a pre-send idle snapshot.
+ * CLI workers: state leaves "running" once the background job exits; the
+ * snapshot must carry a matching jobId/sessionId.
+ * Web/desktop workers: only settles on a valid, non-foreign snapshot after
+ * the task was observed running, or after the response baseline grew/changed.
+ * A pre-send idle snapshot is never treated as completion (no wall-clock
+ * grace fallback), and status errors keep waiting until timeout.
  */
-export async function waitForWorker(args = {}) {
-  const worker = getWorker(args.worker);
+export async function waitForWorker(args = {}, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const resolveWorker = typeof opts.getWorker === "function" ? opts.getWorker : getWorker;
+  const wm =
+    opts.wakeManager && typeof opts.wakeManager === "object" ? opts.wakeManager : wakeManager;
+  const now = typeof opts.now === "function" ? opts.now : Date.now;
+  const waitSleep = typeof opts.sleep === "function" ? opts.sleep : sleep;
+  const worker = resolveWorker(args.worker);
+  const workerName = worker.name || String(args.worker);
   const timeoutMs = Math.min(150000, Math.max(1000, Number(args.timeoutMs) || 60000));
-  const isWeb = worker.kind === "browser-cdp" || worker.kind === "desktop-cdp";
+  const isWeb = isWebWorker(worker);
   const pollMs = Math.min(10000, Math.max(250, Number(args.pollMs) || (isWeb ? 3000 : 1500)));
-  const started = Date.now();
+  const started = now();
+  const elapsed = () => Math.max(0, now() - started);
   const pollArgs = { ...args };
   delete pollArgs.timeoutMs;
   delete pollArgs.pollMs;
   if (isWeb) {
     pollArgs.includeQuota = false;
     if (!pollArgs.conversationId) {
-      const ownerId = await resolveOwnerConversationId(pollArgs);
+      const ownerId = await resolveOwnerConversationId(
+        pollArgs,
+        opts.transport !== undefined ? opts.transport : null,
+        typeof opts.detect === "function" ? opts.detect : null
+      );
       if (ownerId) pollArgs.conversationId = ownerId;
     }
   }
 
-  let snapshot = null;
-  let sawRunning = false;
-  while (true) {
-    snapshot = await worker.status(pollArgs);
-    if (isWeb && pollArgs.newChat === true) {
-      // Only the first status call opens a fresh /app tab; later polls pin to
-      // the concrete tab/chatId that was created.
-      if (snapshot && snapshot.targetId) {
-        pollArgs.targetId = snapshot.targetId;
-        if (snapshot.sessionId) pollArgs.sessionId = snapshot.sessionId;
-        delete pollArgs.newChat;
+  let baseline = null;
+  if (isWeb) {
+    try {
+      if (typeof wm.getBaseline === "function") {
+        baseline =
+          wm.getBaseline(workerName, {
+            jobId: args.jobId,
+            sessionId: pollArgs.sessionId,
+            targetId: pollArgs.targetId,
+            conversationId: pollArgs.conversationId,
+          }) || null;
       }
+    } catch {
+      baseline = null;
     }
-    const boundSessionId = isWeb ? pollArgs.sessionId : "";
-    if (isWeb && isForeignSessionSnapshot(boundSessionId, snapshot)) {
-      if (Date.now() - started >= timeoutMs) {
-        return {
-          ...snapshot,
-          done: false,
-          timedOut: true,
-          foreignSession: true,
-          waitedMs: Date.now() - started,
-        };
-      }
-      await sleep(Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - started))));
+  }
+
+  let snapshot = null;
+  let lastError = null;
+  let sawRunning = false;
+  const timeoutResult = (extra = {}) => ({
+    ...(snapshot && typeof snapshot === "object" ? snapshot : {}),
+    ...(lastError && !(snapshot && snapshot.error) ? { error: lastError } : {}),
+    ...extra,
+    done: false,
+    timedOut: true,
+    waitedMs: elapsed(),
+  });
+  const waitNext = async () => {
+    await waitSleep(Math.min(pollMs, Math.max(0, timeoutMs - elapsed())));
+  };
+
+  while (true) {
+    let current;
+    try {
+      current = await worker.status(pollArgs);
+      lastError = null;
+    } catch (err) {
+      // A failed status poll is never convergence.
+      lastError = String(err?.message || err);
+      if (elapsed() >= timeoutMs) return timeoutResult();
+      await waitNext();
       continue;
     }
-    const active = snapshot?.state === "running" || (isWeb && isTransientWebState(snapshot));
-    if (active) sawRunning = true;
-    const settled = !active && (!isWeb || sawRunning || Date.now() - started >= 1500);
-    if (settled) {
-      if (snapshot && snapshot.ok !== false) {
-        wakeManager.observe(
-          worker.name || args.worker,
-          snapshot.jobId || snapshot.sessionId || args.jobId || args.sessionId,
-          {
-            sessionId: snapshot.sessionId || pollArgs.sessionId,
-            targetId: snapshot.targetId || pollArgs.targetId,
-            conversationId: pollArgs.conversationId || "",
+    if (!current || typeof current !== "object") {
+      lastError = "status_unavailable";
+      if (elapsed() >= timeoutMs) return timeoutResult();
+      await waitNext();
+      continue;
+    }
+    snapshot = current;
+    if (isWeb && pollArgs.newChat === true && current.targetId) {
+      // Only the status call carrying newChat may open a fresh /app tab; every
+      // later poll (and the final quota refresh) pins to that concrete tab and
+      // must not reopen /app again.
+      pollArgs.targetId = String(current.targetId);
+      if (current.sessionId) pollArgs.sessionId = String(current.sessionId);
+      delete pollArgs.newChat;
+    }
+
+    let settled = false;
+    if (isWeb) {
+      const boundSessionId = pollArgs.sessionId || args.sessionId || "";
+      const pinnedTargetId =
+        typeof pollArgs.targetId === "string" && pollArgs.targetId.trim()
+          ? pollArgs.targetId.trim()
+          : "";
+      const foreign = isForeignSessionSnapshot(boundSessionId, current);
+      const targetMismatch = Boolean(
+        current.ok !== false &&
+          pinnedTargetId &&
+          current.targetId &&
+          String(current.targetId).trim() !== pinnedTargetId
+      );
+      if (current.ok !== false && !foreign && !targetMismatch) {
+        const active =
+          current.state === "running" || isTransientWebState(current);
+        if (active) sawRunning = true;
+        if (!active) {
+          if (!baseline) {
+            // No send-time baseline was recorded: the first valid non-active
+            // snapshot becomes the baseline; only later growth settles.
+            baseline = {
+              responseCount:
+                typeof current.responseCount === "number"
+                  ? current.responseCount
+                  : undefined,
+              lastResponseTail:
+                typeof current.lastResponseTail === "string"
+                  ? current.lastResponseTail
+                  : "",
+            };
           }
-        );
+          const grew =
+            Boolean(baseline) &&
+            typeof current.responseCount === "number" &&
+            typeof baseline.responseCount === "number" &&
+            current.responseCount > baseline.responseCount;
+          const currentTail =
+            typeof current.lastResponseTail === "string"
+              ? current.lastResponseTail.trim()
+              : "";
+          const baselineTail =
+            baseline && typeof baseline.lastResponseTail === "string"
+              ? baseline.lastResponseTail
+              : "";
+          const tailChanged =
+            Boolean(baseline) &&
+            currentTail.length > 0 &&
+            !isPermissionPromptText(currentTail) &&
+            currentTail !== baselineTail;
+          settled = sawRunning || grew || tailChanged;
+          if (settled) {
+            try {
+              if (typeof wm.observe === "function") {
+                wm.observe(
+                  workerName,
+                  current.jobId || current.sessionId || args.jobId || args.sessionId,
+                  {
+                    sessionId: current.sessionId || pollArgs.sessionId,
+                    targetId: current.targetId || pollArgs.targetId,
+                    conversationId: pollArgs.conversationId || "",
+                  }
+                );
+              }
+            } catch {}
+            releaseObservedWebLeases(workerName, current, pollArgs.conversationId || "");
+          }
+        }
       }
-      break;
+    } else {
+      const requested = args.jobId || args.sessionId;
+      const hasJobInfo = Boolean(current.jobId || current.sessionId);
+      const matches =
+        current.ok !== false &&
+        hasJobInfo &&
+        cliJobMatchesRequested(requested, current);
+      if (matches) {
+        const active = current.state === "running";
+        if (active) sawRunning = true;
+        if (!active) {
+          settled = true;
+          try {
+            if (typeof wm.observe === "function") {
+              wm.observe(
+                workerName,
+                current.jobId || current.sessionId || args.jobId || args.sessionId,
+                {
+                  sessionId: current.sessionId || pollArgs.sessionId,
+                  targetId: current.targetId || pollArgs.targetId,
+                  conversationId: pollArgs.conversationId || "",
+                }
+              );
+            }
+          } catch {}
+        }
+      }
     }
-    if (Date.now() - started >= timeoutMs) {
-      return { ...snapshot, done: false, timedOut: true, waitedMs: Date.now() - started };
-    }
-    await sleep(Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - started))));
+    if (settled) break;
+    if (elapsed() >= timeoutMs) return timeoutResult();
+    await waitNext();
   }
 
   if (isWeb && args.includeQuota) {
+    const quotaArgs = { ...pollArgs, includeQuota: true };
+    delete quotaArgs.newChat;
     try {
-      snapshot = await worker.status({ ...args, includeQuota: true });
+      snapshot = await worker.status(quotaArgs);
     } catch {
       // Keep the last polled snapshot if the optional quota refresh fails.
     }
   }
-  return { ...snapshot, done: true, timedOut: false, waitedMs: Date.now() - started };
+  return { ...snapshot, done: true, timedOut: false, waitedMs: elapsed() };
+}
+
+function isPlainArgsObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function invalidToolArguments(name, detail) {
+  const err = new Error(`Invalid arguments for tool "${name}": ${detail}`);
+  err.code = "INVALID_TOOL_ARGUMENTS";
+  return err;
+}
+
+function schemaTypeMatches(type, value) {
+  switch (type) {
+    case "string":
+      return typeof value === "string";
+    case "boolean":
+      return typeof value === "boolean";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "object":
+      return isPlainArgsObject(value);
+    case "array":
+      return Array.isArray(value);
+    case "null":
+      return value === null;
+    default:
+      return true;
+  }
+}
+
+function validateSchemaValue(toolName, schema, value, pathStr) {
+  if (!schema || typeof schema !== "object") return;
+  const where = pathStr ? `property "${pathStr}"` : "arguments";
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.some((type) => schemaTypeMatches(type, value))) {
+      throw invalidToolArguments(
+        toolName,
+        `${where} must be of type ${types.join(" or ")}`
+      );
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.some((allowed) => allowed === value)) {
+    throw invalidToolArguments(
+      toolName,
+      `${where} must be one of: ${schema.enum.map((allowed) => JSON.stringify(allowed)).join(", ")}`
+    );
+  }
+  if (Array.isArray(value)) {
+    if (schema.items && typeof schema.items === "object") {
+      value.forEach((item, index) => {
+        validateSchemaValue(toolName, schema.items, item, `${pathStr}[${index}]`);
+      });
+    }
+    return;
+  }
+  if (!isPlainArgsObject(value)) return;
+  const hasObjectRules =
+    schema.properties !== undefined ||
+    schema.required !== undefined ||
+    schema.additionalProperties !== undefined;
+  if (!hasObjectRules) return;
+  const props = isPlainArgsObject(schema.properties) ? schema.properties : {};
+  if (Array.isArray(schema.required)) {
+    for (const req of schema.required) {
+      if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
+        const missingPath = pathStr ? `${pathStr}.${req}` : String(req);
+        throw invalidToolArguments(toolName, `missing required property "${missingPath}"`);
+      }
+    }
+  }
+  for (const [key, childValue] of Object.entries(value)) {
+    const childPath = pathStr ? `${pathStr}.${key}` : key;
+    if (Object.prototype.hasOwnProperty.call(props, key)) {
+      validateSchemaValue(toolName, props[key], childValue, childPath);
+    } else if (schema.additionalProperties === false) {
+      throw invalidToolArguments(toolName, `unexpected property "${childPath}"`);
+    } else if (isPlainArgsObject(schema.additionalProperties)) {
+      validateSchemaValue(toolName, schema.additionalProperties, childValue, childPath);
+    }
+  }
+}
+
+/**
+ * Validates tools/call arguments against the tool's declared inputSchema.
+ * Only the MCP protocol entrypoint enforces this; handleToolCall keeps its
+ * historical permissive semantics for direct callers/tests.
+ */
+export function validateToolArguments(name, args) {
+  const tool = TOOLS.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`Unknown tool: ${name}`);
+  const normalized = args === undefined || args === null ? {} : args;
+  if (!isPlainArgsObject(normalized)) {
+    throw invalidToolArguments(name, "arguments must be an object");
+  }
+  validateSchemaValue(name, tool.inputSchema || { type: "object" }, normalized, "");
+  return normalized;
 }
 
 function writeMessage(msg) {
@@ -1346,7 +1981,7 @@ function sendError(id, code, message) {
   writeMessage({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-async function handleMessage(msg) {
+export async function handleMessage(msg) {
   if (!msg || msg.jsonrpc !== "2.0") return;
   const { id, method, params } = msg;
   if (id === undefined || id === null) return;
@@ -1370,8 +2005,9 @@ async function handleMessage(msg) {
       return;
     }
     if (method === "tools/call") {
-      const toolArgs = params?.arguments || {};
-      const out = await handleToolCall(params?.name, toolArgs);
+      const toolName = params?.name;
+      const toolArgs = validateToolArguments(toolName, params?.arguments ?? {});
+      const out = await handleToolCall(toolName, toolArgs);
       sendResult(id, {
         content: [{ type: "text", text: formatToolResultText(out, toolArgs.verbose === true) }],
       });

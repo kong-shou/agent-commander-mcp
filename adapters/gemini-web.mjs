@@ -5,7 +5,6 @@ import {
   acquireLease,
   isLeasedByOther,
   listActiveLeases,
-  releaseByJobKey,
   releaseLease,
 } from "./commander-leases.mjs";
 import { loadConfig } from "./commander-config.mjs";
@@ -1010,42 +1009,55 @@ export function buildGeminiAppUrl(accountIndex) {
   return `https://gemini.google.com/u/${Math.trunc(index)}/app`;
 }
 
+function parseQuotaPercent(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 /**
  * Pure account-health evaluator. Usability is checked first so an expired
  * account that still reports a healthy quota is never recommended.
+ *
+ * Both the five-hour pool (quotaPercent) and the weekly pool
+ * (weeklyPercent), when reported, must meet the configured threshold.
+ * A numeric quotaPercent is authoritative: the status script's fixed
+ * lowQuota flag (legacy <= 15%) must not override minQuotaPercent.
  */
 export function evaluateAccountHealth(status, { minQuotaPercent = 5 } = {}) {
   const src = status && typeof status === "object" ? status : {};
-  const rawQuota = src.quotaPercent;
-  const parsedQuota =
-    typeof rawQuota === "number"
-      ? rawQuota
-      : typeof rawQuota === "string" && rawQuota.trim() !== ""
-      ? Number(rawQuota)
-      : null;
-  const quotaPercent =
-    parsedQuota !== null && Number.isFinite(parsedQuota) ? parsedQuota : null;
+  const quotaPercent = parseQuotaPercent(src.quotaPercent);
+  const weeklyPercent = parseQuotaPercent(src.weeklyPercent);
   const usable = src.usable !== false;
+  const shape = (quotaOk, reason) => {
+    const out = { usable, quotaOk, quotaPercent };
+    if (weeklyPercent !== null) {
+      const pools = [quotaPercent, weeklyPercent].filter((v) => v !== null);
+      out.weeklyPercent = weeklyPercent;
+      out.effectiveQuotaPercent = pools.length ? Math.min(...pools) : null;
+    }
+    out.reason = reason;
+    return out;
+  };
   if (!usable) {
     const authReason =
       typeof src.authReason === "string" && src.authReason.trim()
         ? src.authReason.trim()
         : "account_error";
-    return { usable: false, quotaOk: false, quotaPercent, reason: authReason };
+    return shape(false, authReason);
   }
   const thresholdNumber = Number(minQuotaPercent);
   const threshold =
     Number.isFinite(thresholdNumber) && thresholdNumber >= 0 ? thresholdNumber : 5;
-  const quotaOk = !(
-    src.lowQuota === true ||
-    (quotaPercent !== null && quotaPercent < threshold)
-  );
-  return {
-    usable: true,
-    quotaOk,
-    quotaPercent,
-    reason: quotaOk ? null : "low_quota",
-  };
+  const weeklyOk = weeklyPercent === null || weeklyPercent >= threshold;
+  const quotaOk =
+    quotaPercent !== null
+      ? quotaPercent >= threshold && weeklyOk
+      : src.lowQuota !== true && weeklyOk;
+  return shape(quotaOk, quotaOk ? null : "low_quota");
 }
 
 function trimText(value) {
@@ -1349,6 +1361,10 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
+  const editorReadyTimeoutMs = (() => {
+    const raw = Number(deps.editorReadyTimeoutMs);
+    return Number.isFinite(raw) && raw > 0 ? raw : 20000;
+  })();
   const loadConfigDep = typeof deps.loadConfig === "function" ? deps.loadConfig : loadConfig;
   const cdpAuthorize =
     typeof deps.authorizeBridgeViaCdp === "function"
@@ -1457,16 +1473,25 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       );
     }
     await wait(250);
-    const ready = await waitForEditorReady(targetId, url, 20000, { settleMs: 1200 });
-    return { targetId, url: ready.url || url, title: ready.title || "" };
+    try {
+      const ready = await waitForEditorReady(targetId, url, editorReadyTimeoutMs, {
+        settleMs: 1200,
+      });
+      return { targetId, url: ready.url || url, title: ready.title || "" };
+    } catch (err) {
+      await closeTemporaryTarget(targetId);
+      throw err;
+    }
   }
 
-  async function probeTargetStatus(target, { includeQuota = true } = {}) {
+  async function probeTargetStatus(target, { includeQuota = true, minQuotaPercent } = {}) {
     const fnSrc = read(statusScriptPath);
+    const options = { includeQuota };
+    if (minQuotaPercent !== undefined) options.minQuotaPercent = minQuotaPercent;
     const data = await evaluate(
       cdp,
       target.targetId,
-      `(${fnSrc})(${JSON.stringify({ includeQuota })})`,
+      `(${fnSrc})(${JSON.stringify(options)})`,
       12000
     );
     const status = data && typeof data === "object" ? data : {};
@@ -1512,7 +1537,9 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     }
     await wait(250);
     try {
-      const ready = await waitForEditorReady(targetId, url, 20000, { settleMs: 1200 });
+      const ready = await waitForEditorReady(targetId, url, editorReadyTimeoutMs, {
+        settleMs: 1200,
+      });
       return { targetId, url: ready.url || url, title: ready.title || "" };
     } catch (err) {
       await closeTemporaryTarget(targetId);
@@ -1578,7 +1605,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
 
     let currentStatus = null;
     try {
-      currentStatus = await probeTargetStatus(target, { includeQuota: true });
+      currentStatus = await probeTargetStatus(target, { includeQuota: true, minQuotaPercent });
     } catch (err) {
       currentStatus = {
         usable: false,
@@ -1655,14 +1682,34 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
             skippedAccounts.push({ accountIndex, reason: "not_open", quotaPercent: null });
             continue;
           }
-          tab = await createRawTarget(buildGeminiAppUrl(accountIndex));
+          const candidateUrl = buildGeminiAppUrl(accountIndex);
+          tab = await createRawTarget(candidateUrl);
           tempTargetId = tab.targetId;
           tempCandidate = true;
+          try {
+            const ready = await waitForEditorReady(tempTargetId, candidateUrl, 20000, {
+              settleMs: 1200,
+            });
+            tab = {
+              targetId: tempTargetId,
+              url: ready.url || candidateUrl,
+              title: ready.title || "",
+            };
+          } catch {
+            await closeTemporaryTarget(tempTargetId);
+            tempTargetId = "";
+            skippedAccounts.push({
+              accountIndex,
+              reason: "editor_unavailable",
+              quotaPercent: null,
+            });
+            continue;
+          }
         }
         const maxProbeAttempts = tempCandidate ? 3 : 1;
         for (let attempt = 0; attempt < maxProbeAttempts; attempt += 1) {
           try {
-            status = await probeTargetStatus(tab, { includeQuota: true });
+            status = await probeTargetStatus(tab, { includeQuota: true, minQuotaPercent });
           } catch {
             status = null;
           }
@@ -1681,7 +1728,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           if (tempTargetId) await closeTemporaryTarget(tempTargetId);
           skippedAccounts.push({
             accountIndex,
-            reason: "account_error",
+            reason: tempCandidate ? "editor_unavailable" : "account_error",
             quotaPercent: null,
           });
           continue;
@@ -1709,15 +1756,21 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         if (tempTargetId) await closeTemporaryTarget(tempTargetId);
         skippedAccounts.push({
           accountIndex,
-          reason: "account_error",
+          reason: tempCandidate ? "editor_unavailable" : "account_error",
           quotaPercent: null,
         });
       }
     }
 
+    const effectiveQuota = (health) => {
+      const effective = health && health.effectiveQuotaPercent;
+      if (typeof effective === "number" && Number.isFinite(effective)) return effective;
+      const quota = health && health.quotaPercent;
+      return typeof quota === "number" && Number.isFinite(quota) ? quota : null;
+    };
     healthy.sort((a, b) => {
-      const aq = a.health.quotaPercent;
-      const bq = b.health.quotaPercent;
+      const aq = effectiveQuota(a.health);
+      const bq = effectiveQuota(b.health);
       const av = aq === null ? -Infinity : aq;
       const bv = bq === null ? -Infinity : bq;
       if (av !== bv) return bv - av;
@@ -1728,44 +1781,62 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       quotaPercent: item.health.quotaPercent,
       usable: true,
       reason: null,
+      ...(item.health.weeklyPercent !== undefined && item.health.weeklyPercent !== null
+        ? {
+            weeklyPercent: item.health.weeklyPercent,
+            effectiveQuotaPercent: item.health.effectiveQuotaPercent,
+          }
+        : {}),
     });
     const failedOpenIndexes = new Set();
     let chosen = null;
     let chosenTarget = null;
-    for (let i = 0; i < healthy.length; i += 1) {
-      const item = healthy[i];
-      try {
-        let opened;
-        if (item.tempTargetId) {
-          try {
-            const ready = await waitForEditorReady(
-              item.tempTargetId,
-              item.candidateUrl,
-              20000,
-              { settleMs: 1200 }
-            );
-            opened = {
-              targetId: item.tempTargetId,
-              url: ready.url || item.candidateUrl,
-              title: ready.title || "",
-            };
-          } catch (err) {
-            await closeTemporaryTarget(item.tempTargetId);
-            throw err;
+    try {
+      for (let i = 0; i < healthy.length; i += 1) {
+        const item = healthy[i];
+        try {
+          let opened;
+          if (item.tempTargetId) {
+            try {
+              const ready = await waitForEditorReady(
+                item.tempTargetId,
+                item.candidateUrl,
+                20000,
+                { settleMs: 1200 }
+              );
+              opened = {
+                targetId: item.tempTargetId,
+                url: ready.url || item.candidateUrl,
+                title: ready.title || "",
+              };
+            } catch (err) {
+              await closeTemporaryTarget(item.tempTargetId);
+              item.tempTargetId = "";
+              throw err;
+            }
+          } else {
+            opened = await openNewAccountTarget(item.candidateUrl);
           }
-        } else {
-          opened = await openNewAccountTarget(item.candidateUrl);
+          chosen = item;
+          chosenTarget = opened;
+          break;
+        } catch (err) {
+          failedOpenIndexes.add(item.accountIndex);
+          skippedAccounts.push({
+            accountIndex: item.accountIndex,
+            reason: "editor_unavailable",
+            quotaPercent: item.health.quotaPercent,
+          });
         }
-        chosen = item;
-        chosenTarget = opened;
-        break;
-      } catch (err) {
-        failedOpenIndexes.add(item.accountIndex);
-        skippedAccounts.push({
-          accountIndex: item.accountIndex,
-          reason: "editor_unavailable",
-          quotaPercent: item.health.quotaPercent,
-        });
+      }
+    } finally {
+      // Close every healthy probe tab that was not selected so parallel
+      // preflight checks do not accumulate background Gemini tabs.
+      for (const item of healthy) {
+        if (!item.tempTargetId) continue;
+        if (chosen === item) continue;
+        await closeTemporaryTarget(item.tempTargetId);
+        item.tempTargetId = "";
       }
     }
     const recommendedAccounts = healthy
@@ -1932,37 +2003,43 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         if (!lease) {
           throw makeTargetError(
             "no_free_gemini_tab",
-            `Gemini resource ${resourceKey} is leased by another commander (no_free_gemini_tab).`,
-            { resourceKey }
+            `Gemini resource ${resourceKey} is leased by another active job (no_free_gemini_tab).`,
+            { resourceKey, busy: true }
           );
         }
         keys.push(resourceKey);
       }
     } catch (err) {
       try {
-        releaseByJobKey(jobKey);
+        for (const key of keys) {
+          releaseLease(key, { conversationId: owner, jobKey });
+        }
       } catch {}
       throw err;
     }
     return { acquired: true, owner, jobKey, keys };
   }
 
-  function releaseOwnLeasesForTarget(owner, target, sessionId) {
-    if (!owner || !target || !target.targetId) return;
+  function releaseOwnLeasesForTarget(owner, target, sessionId, jobKey) {
+    const currentJobKey = trimText(jobKey);
+    if (!owner || !target || !target.targetId || !currentJobKey) return;
     const keys = new Set([`gemini-web:tab:${target.targetId}`]);
     if (sessionId) keys.add(`gemini-web:chat:${sessionId}`);
     try {
       for (const lease of listActiveLeases()) {
         if (lease.worker !== "gemini-web") continue;
         if (lease.conversationId !== owner) continue;
+        if (trimText(lease.jobKey) !== currentJobKey) continue;
         if (!keys.has(lease.resourceKey)) continue;
-        releaseLease(lease.resourceKey, { conversationId: owner });
+        releaseLease(lease.resourceKey, { conversationId: owner, jobKey: currentJobKey });
       }
     } catch {}
   }
 
   function releaseSwitchedLeases(provisional, args) {
     if (!provisional.acquired) return;
+    const jobKey = trimText(provisional.jobKey);
+    if (!jobKey) return;
     const explicitSwitch =
       args.newChat === true || Boolean(trimText(args.sessionId));
     if (!explicitSwitch) return;
@@ -1971,8 +2048,12 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       for (const lease of listActiveLeases()) {
         if (lease.worker !== "gemini-web") continue;
         if (lease.conversationId !== provisional.owner) continue;
+        if (trimText(lease.jobKey) !== jobKey) continue;
         if (keep.has(lease.resourceKey)) continue;
-        releaseLease(lease.resourceKey, { conversationId: provisional.owner });
+        releaseLease(lease.resourceKey, {
+          conversationId: provisional.owner,
+          jobKey,
+        });
       }
     } catch {}
   }
@@ -2051,6 +2132,12 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       let sessionId = null;
       let openedNewTab = false;
       let provisional;
+      const closeOpenedTab = async () => {
+        if (!openedNewTab || !target || !target.targetId) return;
+        const id = target.targetId;
+        openedNewTab = false;
+        await closeTemporaryTarget(id);
+      };
       const maxAttempts = canRetrySelection ? 3 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         let resolved;
@@ -2081,7 +2168,12 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           null;
         try {
           if (!canRetrySelection) {
-            releaseOwnLeasesForTarget(leaseOwnerOf(args), target, sessionId);
+            releaseOwnLeasesForTarget(
+              leaseOwnerOf(args),
+              target,
+              sessionId,
+              args.jobKey || args.leaseJobKey
+            );
           }
           provisional = acquireProvisionalLeases(
             args,
@@ -2099,12 +2191,14 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
             continue;
           }
           if (err && err.reason) {
+            await closeOpenedTab();
             return {
               worker: "gemini-web",
               ok: false,
               reason: err.reason,
               targetId: target.targetId,
               ...(sessionId ? { sessionId } : {}),
+              ...(err.busy ? { busy: true } : {}),
               error: String(err.message || err),
             };
           }
@@ -2115,7 +2209,13 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       const releaseProvisional = () => {
         if (!provisional || !provisional.acquired) return;
         try {
-          releaseByJobKey(provisional.jobKey);
+          const keys = Array.isArray(provisional.keys) ? provisional.keys.slice() : [];
+          for (const key of keys) {
+            releaseLease(key, {
+              conversationId: provisional.owner,
+              jobKey: provisional.jobKey,
+            });
+          }
         } catch {}
         provisional.acquired = false;
         provisional.keys = [];
@@ -2134,6 +2234,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         const accountSwitch = await maybeSwitchGeminiAccount({ args, cfg, target });
         if (accountSwitch.action === "unavailable") {
           releaseProvisional();
+          await closeOpenedTab();
           return {
             worker: "gemini-web",
             ok: false,
@@ -2148,9 +2249,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         }
         if (accountSwitch.action === "switched") {
           releaseProvisional();
-          if (openedNewTab && targetId) {
-            await closeTemporaryTarget(targetId);
-          }
+          await closeOpenedTab();
           target = accountSwitch.target;
           targetId = target.targetId;
           sessionId = extractGeminiChatId(target.url) || null;
@@ -2163,11 +2262,13 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
               args.jobKey || args.leaseJobKey
             );
           } catch (err) {
+            await closeOpenedTab();
             return {
               worker: "gemini-web",
               ok: false,
               reason: err && err.reason ? err.reason : "no_free_gemini_tab",
               targetId,
+              ...(err && err.busy ? { busy: true } : {}),
               switchedAccount: accountSwitch.switchedAccount,
               recommendedAccounts: accountSwitch.recommendedAccounts,
               skippedAccounts: accountSwitch.skippedAccounts,
@@ -2298,10 +2399,12 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         );
       } catch (err) {
         releaseProvisional();
+        await closeOpenedTab();
         throw err;
       }
       if (!data || data.ok === false || data.dryRun || !data.sent) {
         releaseProvisional();
+        await closeOpenedTab();
         return {
           worker: "gemini-web",
           targetId,

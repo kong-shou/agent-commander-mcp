@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -11,6 +12,7 @@ import {
   listActiveLeases,
   releaseByJobKey,
   releaseLease,
+  renewLeasesByJobKey,
   resolveLeasesPath,
   withOperationLock,
 } from "../adapters/commander-leases.mjs";
@@ -249,6 +251,360 @@ test("withOperationLock serializes concurrent operations, releases on error, and
   });
 });
 
+test("withOperationLock: a live holder past staleMs is not stolen and the waiter times out cleanly", async () => {
+  await withTempLeaseEnv("acm-oplock-live-", async ({ dir }) => {
+    const lockFile = path.join(dir, ".live.op.lock");
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    let releaseHolder;
+    const gate = new Promise((resolve) => {
+      releaseHolder = resolve;
+    });
+    const holder = withOperationLock(
+      "live",
+      async () => {
+        signalStarted();
+        await gate;
+        return "holder-finished";
+      },
+      { staleMs: 50, timeoutMs: 2000, pollMs: 5 }
+    );
+    await started;
+    const before = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+    assert.equal(typeof before.token, "string");
+    assert.ok(before.token.length >= 16);
+    assert.equal(before.name, "live");
+    assert.equal(before.pid, process.pid);
+    assert.equal(typeof before.acquiredAt, "string");
+    assert.ok(Number.isFinite(Date.parse(before.acquiredAt)));
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await assert.rejects(
+      () =>
+        withOperationLock("live", async () => "must-not-run", {
+          staleMs: 50,
+          timeoutMs: 40,
+          pollMs: 5,
+        }),
+      (err) => err && err.code === "OPERATION_LOCK_TIMEOUT" && /live/.test(err.message)
+    );
+
+    assert.equal(fs.existsSync(lockFile), true, "live lock must survive a waiter timeout");
+    const during = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+    assert.equal(during.token, before.token, "live lock token must be unchanged");
+    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false, "reclaim mutex is released");
+
+    releaseHolder();
+    assert.equal(await holder, "holder-finished");
+    assert.equal(fs.existsSync(lockFile), false, "owner releases its lock in finally");
+
+    const next = await withOperationLock("live", async () => "next", {
+      staleMs: 50,
+      timeoutMs: 500,
+      pollMs: 5,
+    });
+    assert.equal(next, "next");
+    assert.equal(fs.existsSync(lockFile), false);
+  });
+});
+
+test("withOperationLock: heartbeat keeps refreshing mtime during a long hold", async () => {
+  await withTempLeaseEnv("acm-oplock-heartbeat-", async ({ dir }) => {
+    const lockFile = path.join(dir, ".heartbeat.op.lock");
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    let releaseHolder;
+    const gate = new Promise((resolve) => {
+      releaseHolder = resolve;
+    });
+    const holder = withOperationLock(
+      "heartbeat",
+      async () => {
+        signalStarted();
+        await gate;
+        return "long-hold-done";
+      },
+      { staleMs: 60, timeoutMs: 2000, pollMs: 5 }
+    );
+    await started;
+    const first = fs.statSync(lockFile).mtimeMs;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const second = fs.statSync(lockFile).mtimeMs;
+    assert.ok(second > first, `heartbeat should advance mtime (${first} -> ${second})`);
+    assert.ok(Date.now() - second < 150, "mtime was refreshed recently");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).pid, process.pid);
+    releaseHolder();
+    assert.equal(await holder, "long-hold-done");
+    assert.equal(fs.existsSync(lockFile), false);
+  });
+});
+
+test("withOperationLock: release leaves a lock alone when its token was replaced", async () => {
+  await withTempLeaseEnv("acm-oplock-replaced-", async ({ dir }) => {
+    const lockFile = path.join(dir, ".replaced.op.lock");
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    let releaseHolder;
+    const gate = new Promise((resolve) => {
+      releaseHolder = resolve;
+    });
+    let originalToken = null;
+    const holder = withOperationLock(
+      "replaced",
+      async () => {
+        originalToken = JSON.parse(fs.readFileSync(lockFile, "utf8")).token;
+        signalStarted();
+        await gate;
+        return "owner-done";
+      },
+      { staleMs: 500, timeoutMs: 2000, pollMs: 5 }
+    );
+    await started;
+    assert.equal(typeof originalToken, "string");
+    const replacement = {
+      token: "another-owner-token",
+      name: "replaced",
+      pid: process.pid,
+      acquiredAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(lockFile, JSON.stringify(replacement), "utf8");
+    releaseHolder();
+    assert.equal(await holder, "owner-done");
+    assert.equal(fs.existsSync(lockFile), true, "replaced lock must not be unlinked by the old owner");
+    const onDisk = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+    assert.equal(onDisk.token, "another-owner-token");
+    assert.notEqual(onDisk.token, originalToken);
+  });
+});
+
+test("locks: stale JSON locks from dead pids are reclaimed (operation and state locks)", async () => {
+  await withTempLeaseEnv("acm-locks-deadpid-", async ({ dir, leasesFile }) => {
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    const deadPid = exited.pid;
+    assert.ok(Number.isInteger(deadPid) && deadPid > 0, "child pid captured");
+    assert.throws(() => process.kill(deadPid, 0), "spawned helper should have exited");
+    const old = new Date(Date.now() - 10000);
+
+    const opLock = path.join(dir, ".deadpid.op.lock");
+    fs.writeFileSync(
+      opLock,
+      JSON.stringify({
+        token: "dead-op-token",
+        name: "deadpid",
+        pid: deadPid,
+        acquiredAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+    fs.utimesSync(opLock, old, old);
+    const result = await withOperationLock(
+      "deadpid",
+      async () => {
+        const active = JSON.parse(fs.readFileSync(opLock, "utf8"));
+        assert.notEqual(active.token, "dead-op-token");
+        assert.equal(active.pid, process.pid);
+        return "reclaimed-op";
+      },
+      { staleMs: 50, timeoutMs: 500, pollMs: 5 }
+    );
+    assert.equal(result, "reclaimed-op");
+    assert.equal(fs.existsSync(opLock), false);
+
+    const stateLock = `${leasesFile}.lock`;
+    fs.writeFileSync(
+      stateLock,
+      JSON.stringify({
+        token: "dead-state-token",
+        name: "leases-state",
+        pid: deadPid,
+        acquiredAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+    fs.utimesSync(stateLock, old, old);
+    assert.deepEqual(listActiveLeases(), [], "state lock from a dead pid is reclaimed");
+    assert.equal(fs.existsSync(stateLock), false, "state lock released after the operation");
+  });
+});
+
+test("renewLeasesByJobKey extends only matching active leases and records renewal timestamps", async () => {
+  await withTempLeaseEnv("acm-leases-renew-", async () => {
+    const t0 = Date.parse("2026-01-01T00:00:00.000Z");
+    const base = { worker: "gemini-web", conversationId: "conv-1" };
+    acquireLease({ ...base, resourceKey: "gemini-web:tab:A", jobKey: "job-renew" }, { now: t0, ttlMs: 1000 });
+    acquireLease({ ...base, resourceKey: "gemini-web:chat:A", jobKey: "job-renew" }, { now: t0, ttlMs: 1000 });
+    acquireLease({ ...base, resourceKey: "gemini-web:tab:B", jobKey: "job-other" }, { now: t0, ttlMs: 1000 });
+
+    const t1 = t0 + 500;
+    const renewedCount = renewLeasesByJobKey("job-renew", { now: t1, ttlMs: 60000 });
+    assert.equal(renewedCount, 2);
+
+    const active = listActiveLeases({ now: () => t1 + 1 });
+    const renewed = active.filter((lease) => lease.jobKey === "job-renew");
+    assert.equal(renewed.length, 2);
+    for (const lease of renewed) {
+      assert.equal(Date.parse(lease.expiresAt), t1 + 60000);
+      assert.equal(lease.renewedAt, new Date(t1).toISOString());
+      assert.equal(lease.heartbeatAt, new Date(t1).toISOString());
+    }
+    const other = active.find((lease) => lease.jobKey === "job-other");
+    assert.equal(Date.parse(other.expiresAt), t0 + 1000, "other jobKey must not be renewed");
+    assert.equal(other.renewedAt, undefined);
+    assert.equal(other.heartbeatAt, undefined);
+
+    // Default TTL stays 30 minutes and opts.now may be a function.
+    assert.equal(renewLeasesByJobKey("job-other", { now: () => t1 + 100 }), 1);
+    const otherAfter = listActiveLeases({ now: t1 + 101 }).find((lease) => lease.jobKey === "job-other");
+    assert.equal(Date.parse(otherAfter.expiresAt), t1 + 100 + 30 * 60 * 1000);
+    assert.equal(renewLeasesByJobKey("job-unknown", { now: t1 }), 0);
+    assert.equal(renewLeasesByJobKey("", { now: t1 }), 0);
+
+    // Expired leases are never revived by a later renewal.
+    const expiredBase = { ...base, resourceKey: "gemini-web:tab:EXP", jobKey: "job-expired" };
+    acquireLease(expiredBase, { now: t0, ttlMs: 100 });
+    assert.equal(renewLeasesByJobKey("job-expired", { now: t0 + 500, ttlMs: 60000 }), 0);
+    assert.equal(
+      listActiveLeases({ now: t0 + 501 }).some((lease) => lease.jobKey === "job-expired"),
+      false
+    );
+
+    // Renewing far in the future prunes the previously renewed leases as expired.
+    const farFuture = t1 + 100 + 30 * 60 * 1000 + 1;
+    assert.equal(renewLeasesByJobKey("job-renew", { now: farFuture, ttlMs: 60000 }), 0);
+    assert.deepEqual(listActiveLeases({ now: farFuture }), []);
+  });
+});
+
+test("leases.json: corrupt or structurally invalid state is backed up and rejected, never overwritten", async () => {
+  await withTempLeaseEnv("acm-leases-corrupt-", async ({ dir, leasesFile }) => {
+    const backupNames = () =>
+      fs.readdirSync(dir).filter((name) => /^leases\.json\.corrupt-\d+-[0-9a-f]+\.bak$/.test(name));
+
+    const invalidJson = "{ this is not valid json";
+    fs.writeFileSync(leasesFile, invalidJson, "utf8");
+    assert.throws(
+      () => listActiveLeases(),
+      (err) => err && err.code === "STATE_CORRUPT" && /invalid JSON|corrupt/i.test(err.message)
+    );
+    let backups = backupNames();
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(dir, backups[0]), "utf8"), invalidJson);
+    assert.equal(fs.readFileSync(leasesFile, "utf8"), invalidJson, "corrupt file must not be overwritten");
+
+    assert.throws(
+      () =>
+        acquireLease({
+          resourceKey: "gemini-web:tab:NEW",
+          worker: "gemini-web",
+          conversationId: "conv-1",
+          jobKey: "job-new",
+        }),
+      (err) => err && err.code === "STATE_CORRUPT"
+    );
+    assert.equal(fs.readFileSync(leasesFile, "utf8"), invalidJson, "failed acquire must not overwrite corrupt state");
+    assert.equal(backupNames().length, 2, "every corrupt read preserves a backup");
+    assert.equal(fs.existsSync(`${leasesFile}.lock`), false, "state lock released after STATE_CORRUPT");
+
+    const badShape = JSON.stringify({ version: 1, leases: "not-an-array" });
+    fs.writeFileSync(leasesFile, badShape, "utf8");
+    assert.throws(
+      () => listActiveLeases(),
+      (err) => err && err.code === "STATE_CORRUPT" && /structure|leases array|corrupt/i.test(err.message)
+    );
+    assert.equal(fs.readFileSync(leasesFile, "utf8"), badShape);
+    const latest = backupNames().at(-1);
+    assert.equal(fs.readFileSync(path.join(dir, latest), "utf8"), badShape);
+
+    // Once repaired (or removed), the state file works normally again.
+    fs.writeFileSync(leasesFile, JSON.stringify({ version: 1, leases: [] }), "utf8");
+    assert.deepEqual(listActiveLeases(), []);
+    const lease = acquireLease({
+      resourceKey: "gemini-web:tab:NEW",
+      worker: "gemini-web",
+      conversationId: "conv-1",
+      jobKey: "job-new",
+    });
+    assert.equal(lease.resourceKey, "gemini-web:tab:NEW");
+    assert.equal(listActiveLeases().length, 1);
+  });
+});
+
+test("leases.json: rename failure is retried then thrown, never falling back to an in-place write", async () => {
+  await withTempLeaseEnv("acm-leases-rename-", async ({ dir, leasesFile }) => {
+    const original =
+      `${JSON.stringify(
+        {
+          version: 1,
+          leases: [
+            {
+              resourceKey: "gemini-web:tab:OLD",
+              worker: "gemini-web",
+              conversationId: "conv-old",
+              jobKey: "job-old",
+              acquiredAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 600000).toISOString(),
+            },
+          ],
+        },
+        null,
+        2
+      )}\n`;
+    fs.writeFileSync(leasesFile, original, "utf8");
+    const realRenameSync = fs.renameSync;
+    let renameAttempts = 0;
+    fs.renameSync = function patchedRenameSync(from, to) {
+      if (String(to) === leasesFile) {
+        renameAttempts += 1;
+        const err = new Error("EPERM: simulated rename denial");
+        err.code = "EPERM";
+        throw err;
+      }
+      return realRenameSync.call(fs, from, to);
+    };
+    try {
+      assert.throws(
+        () =>
+          acquireLease({
+            resourceKey: "gemini-web:tab:NEW",
+            worker: "gemini-web",
+            conversationId: "conv-new",
+            jobKey: "job-new",
+          }),
+        (err) =>
+          err &&
+          err.code === "STATE_WRITE_FAILED" &&
+          /EPERM|simulated rename denial/.test(err.message)
+      );
+    } finally {
+      fs.renameSync = realRenameSync;
+    }
+    assert.equal(renameAttempts, 5, "rename is retried a bounded number of times");
+    assert.equal(fs.readFileSync(leasesFile, "utf8"), original, "existing leases.json stays byte-identical");
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")),
+      [],
+      "temporary file is cleaned up after rename failure"
+    );
+    assert.equal(fs.existsSync(`${leasesFile}.lock`), false, "state lock released after write failure");
+
+    // With rename restored, the next operation succeeds against the intact state.
+    const lease = acquireLease({
+      resourceKey: "gemini-web:tab:NEW",
+      worker: "gemini-web",
+      conversationId: "conv-new",
+      jobKey: "job-new",
+    });
+    assert.equal(lease.resourceKey, "gemini-web:tab:NEW");
+    assert.equal(listActiveLeases().length, 2);
+  });
+});
+
 test("extractGeminiChatId and pickGeminiTarget: explicit session, lease avoidance, all-busy, release switches freely", async () => {
   assert.equal(extractGeminiChatId("https://gemini.google.com/app/abc_123-X"), "abc_123-X");
   assert.equal(extractGeminiChatId("https://gemini.google.com/u/0/app/chat42?x=1"), "chat42");
@@ -472,7 +828,18 @@ test("gemini-web adapter: explicit sessionId opens /app/<id>, newChat opens fres
     const leases = listActiveLeases();
     assert.equal(leases.some((lease) => lease.resourceKey === "gemini-web:tab:new-1" && lease.jobKey === "job-new" && lease.conversationId === "conv-1"), true);
     assert.equal(leases.some((lease) => lease.resourceKey === `gemini-web:chat:${sent.sessionId}` && lease.jobKey === "job-new"), true);
-    assert.equal(leases.some((lease) => lease.resourceKey === "gemini-web:tab:old-tab"), false, "explicit switch releases old lease");
+    // P0-2: an explicit switch only releases leases of the current jobKey.
+    // Another active jobKey's lease (old-job) must never be swept by owner.
+    assert.equal(
+      leases.some(
+        (lease) =>
+          lease.resourceKey === "gemini-web:tab:old-tab" &&
+          lease.jobKey === "old-job" &&
+          lease.conversationId === "conv-1"
+      ),
+      true,
+      "explicit switch keeps another active jobKey's lease intact"
+    );
     adapter.close();
   });
 });
@@ -666,7 +1033,7 @@ test("gemini-web v1.6.5: only own leased tab returns no_free_gemini_tab and auto
   });
 });
 
-test("gemini-web v1.6.5: explicit sessionId/targetId is not blocked by the same supervisor's lease", async () => {
+test("gemini-web v1.6.5: explicit sessionId/targetId is rejected as busy while another jobKey holds an active lease", async () => {
   await withTempLeaseEnv("acm-gemini-explicit-own-", async () => {
     const tabs = [
       { targetId: "tab-a", url: "https://gemini.google.com/app/chat-a", title: "Gemini" },
@@ -716,15 +1083,19 @@ test("gemini-web v1.6.5: explicit sessionId/targetId is not blocked by the same 
       conversationId: "conv-1",
       jobKey: "job-2",
     });
-    assert.equal(sentByTarget.ok, true);
-    assert.equal(sentByTarget.targetId, "tab-a");
-    assert.equal(sentByTarget.sessionId, "chat-a");
+    // P0-2: the tab still has an active lease for job-1; a second jobKey of
+    // the same supervisor must be rejected as busy instead of sweeping it.
+    assert.equal(sentByTarget.ok, false);
+    assert.equal(sentByTarget.reason, "no_free_gemini_tab");
+    assert.equal(sentByTarget.busy, true);
+    let activeLeases = listActiveLeases();
+    assert.equal(activeLeases.length, 2);
     assert.equal(
-      listActiveLeases().some(
-        (lease) => lease.resourceKey === "gemini-web:tab:tab-a" && lease.jobKey === "job-2"
-      ),
-      true
+      activeLeases.every((lease) => lease.jobKey === "job-1" && lease.conversationId === "conv-1"),
+      true,
+      "job-1's tab/chat leases stay active after the rejected send"
     );
+    assert.equal(fake.evalCalls.length, 0, "rejected send must not touch the page");
 
     const sentBySession = await adapter.send({
       prompt: "continue via sessionId",
@@ -732,9 +1103,17 @@ test("gemini-web v1.6.5: explicit sessionId/targetId is not blocked by the same 
       conversationId: "conv-1",
       jobKey: "job-3",
     });
-    assert.equal(sentBySession.ok, true);
-    assert.equal(sentBySession.targetId, "tab-a");
-    assert.equal(sentBySession.sessionId, "chat-a");
+    assert.equal(sentBySession.ok, false);
+    assert.equal(sentBySession.reason, "no_free_gemini_tab");
+    assert.equal(sentBySession.busy, true);
+    activeLeases = listActiveLeases();
+    assert.equal(activeLeases.length, 2);
+    assert.equal(
+      activeLeases.every((lease) => lease.jobKey === "job-1"),
+      true,
+      "a rejected sessionId send must not rewrite or drop job-1's leases"
+    );
+    assert.equal(fake.evalCalls.length, 0, "rejected send must not touch the page");
     adapter.close();
   });
 });
@@ -820,7 +1199,13 @@ test("doubao adapter wraps control/send DOM operations with the doubao-ui operat
   const evalInTarget = async (cdpArg, targetId, expression) => {
     if (expression.includes("__CTRL__")) {
       if (expression.includes('"workspaces"')) return { ok: true, workspaces: [] };
-      return { ok: true, sessionId: "123", url: "chrome://doubao-chat/chat/123", editorReady: true };
+      return {
+        ok: true,
+        ready: true,
+        sessionId: "123",
+        url: "chrome://doubao-chat/chat/123",
+        editorReady: true,
+      };
     }
     if (expression.includes("__SEND__")) {
       return {
@@ -913,6 +1298,9 @@ function makeWakeHarness() {
     jobsList: () => Array.from(jobs.values()),
     traceAppend: () => {},
     log: () => {},
+    // Lease heartbeats are exercised in the dedicated leases tests; keep the
+    // wake harness from mixing its fake `now` (starts at 0) into real leases.
+    renewLeasesByJobKey: () => 0,
   });
   async function runNextTimer() {
     const timer = timers.find((item) => !item.cleared);
@@ -928,7 +1316,10 @@ test("doubao wake monitor skips snapshots from another supervisor's session (no 
   await withTempLeaseEnv("acm-wake-foreign-", async () => {
     assert.equal(isForeignSessionSnapshot("chat-A", { sessionId: "chat-B" }), true);
     assert.equal(isForeignSessionSnapshot("chat-A", { sessionId: "chat-A" }), false);
-    assert.equal(isForeignSessionSnapshot("chat-A", { sessionId: null }), false);
+    // With a bound session a null/empty snapshot is foreign: it belongs to a
+    // different tab/session view (e.g. Doubao opened on /chat/) and must not
+    // be mistaken for the bound job finishing.
+    assert.equal(isForeignSessionSnapshot("chat-A", { sessionId: null }), true);
     assert.equal(isForeignSessionSnapshot("", { sessionId: "chat-B" }), false);
 
     const h = makeWakeHarness();

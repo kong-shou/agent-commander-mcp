@@ -924,7 +924,7 @@ test("buildFlowSnapshot enriches supervisors and flows with conversation metadat
   }
 });
 
-test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchiveSession, corrupt reads and write fail-open", () => {
+test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchiveSession, corrupt reads and write failure reporting", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-archive-persist-"));
   const archiveFile = path.join(dir, "archive.json");
   const env = {
@@ -981,6 +981,7 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
       { reason: "batch_reason", env }
     );
     assert.equal(first.version, 1);
+    assert.equal(first.ok, true);
     assert.equal(first.archivedCount, 4);
     assert.equal(first.items.length, 4);
     assert.deepEqual(first.items.map((item) => item.key).sort(), [
@@ -1051,6 +1052,7 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
       { env }
     );
     assert.equal(second.version, 1);
+    assert.equal(second.ok, true);
     assert.equal(second.archivedCount, 1);
     assert.equal(second.items.length, 5);
     assert.equal(new Set(second.items.map((item) => item.key)).size, 5);
@@ -1068,6 +1070,22 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
     assert.equal(JSON.parse(fs.readFileSync(archiveFile, "utf8")).items.length, 5);
     assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes(".tmp")), []);
 
+    const emptyIncoming = archiveSessions([], { env });
+    assert.equal(emptyIncoming.ok, true);
+    assert.equal(emptyIncoming.version, 1);
+    assert.equal(emptyIncoming.archivedCount, 0);
+    assert.equal(emptyIncoming.items.length, 5);
+    const allDuplicate = archiveSessions(["plain-flow-key"], { env });
+    assert.equal(allDuplicate.ok, true);
+    assert.equal(allDuplicate.archivedCount, 0);
+    assert.deepEqual(allDuplicate.items.map((item) => item.key).sort(), [
+      "brand-new-key",
+      "flow-obj-1",
+      "flow-reason-override",
+      "flow-title-fallback",
+      "plain-flow-key",
+    ]);
+
     assert.equal(unarchiveSession("flow-obj-1", { env }), true);
     const afterUnarchive = readArchive({ env });
     assert.equal(afterUnarchive.items.length, 4);
@@ -1079,15 +1097,65 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
     assert.equal(afterUnarchiveOnDisk.version, 1);
     assert.equal(afterUnarchiveOnDisk.items.some((item) => item.key === "flow-obj-1"), false);
 
+    const backupPath = `${archiveFile}.corrupt.bak`;
     fs.writeFileSync(archiveFile, "{bad", "utf8");
-    assert.deepEqual(readArchive({ env }), { version: 1, items: [] });
+    const badJson = readArchive({ env });
+    assert.deepEqual(badJson, {
+      version: 1,
+      items: [],
+      ok: false,
+      error: "archive_corrupt",
+      backupPath,
+    });
+    assert.equal(fs.readFileSync(backupPath, "utf8"), "{bad");
+    const fixedBackupTime = new Date("2020-01-01T00:00:00.000Z");
+    fs.utimesSync(backupPath, fixedBackupTime, fixedBackupTime);
+    assert.deepEqual(readArchive({ env }), badJson);
+    assert.ok(
+      Math.abs(fs.statSync(backupPath).mtimeMs - fixedBackupTime.getTime()) < 2000,
+      "unchanged corrupt content must not rewrite the backup"
+    );
+    const refusedOverwrite = archiveSessions(["must-not-overwrite"], { env });
+    assert.deepEqual(refusedOverwrite, {
+      ok: false,
+      error: "archive_corrupt",
+      version: 1,
+      items: [],
+      archivedCount: 0,
+    });
+    assert.equal(fs.readFileSync(archiveFile, "utf8"), "{bad");
+    assert.equal(unarchiveSession("whatever", { env }), false);
+    assert.equal(fs.readFileSync(archiveFile, "utf8"), "{bad");
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes(".tmp")), []);
 
-    fs.writeFileSync(archiveFile, JSON.stringify([{ key: "array-root" }]), "utf8");
-    assert.deepEqual(readArchive({ env }), { version: 1, items: [] });
-    fs.writeFileSync(archiveFile, JSON.stringify({ version: 1, items: "not-array" }), "utf8");
-    assert.deepEqual(readArchive({ env }), { version: 1, items: [] });
-    fs.writeFileSync(archiveFile, JSON.stringify({ version: 1, items: { key: "x" } }), "utf8");
-    assert.deepEqual(readArchive({ env }), { version: 1, items: [] });
+    const invalidStructures = [
+      JSON.stringify([{ key: "array-root" }]),
+      JSON.stringify({ version: 1, items: "not-array" }),
+      JSON.stringify({ version: 1, items: { key: "x" } }),
+      JSON.stringify({ version: 2, items: [] }),
+      JSON.stringify({ items: [] }),
+      "null",
+    ];
+    for (const raw of invalidStructures) {
+      fs.writeFileSync(archiveFile, raw, "utf8");
+      const corrupt = readArchive({ env });
+      assert.deepEqual(corrupt, {
+        version: 1,
+        items: [],
+        ok: false,
+        error: "archive_corrupt",
+        backupPath,
+      });
+      assert.equal(fs.readFileSync(archiveFile, "utf8"), raw);
+      assert.equal(fs.readFileSync(backupPath, "utf8"), raw);
+      const rejected = archiveSessions([{ key: `no-write-${raw.length}` }], { env });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.error, "archive_corrupt");
+      assert.equal(rejected.version, 1);
+      assert.equal(rejected.archivedCount, 0);
+      assert.equal(fs.readFileSync(archiveFile, "utf8"), raw);
+      assert.equal(fs.readFileSync(backupPath, "utf8"), raw);
+    }
 
     const fullItem = {
       worker: "unknown",
@@ -1134,8 +1202,12 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
     });
     assert.ok(writeResult && typeof writeResult === "object");
     assert.equal(writeResult.version, 1);
+    assert.equal(writeResult.ok, false);
+    assert.equal(typeof writeResult.error, "string");
+    assert.ok(writeResult.error.length > 0 && writeResult.error.length <= 300);
     assert.ok(Array.isArray(writeResult.items));
-    assert.equal(typeof writeResult.archivedCount, "number");
+    assert.equal(writeResult.archivedCount, 0);
+    assert.equal(fs.statSync(blockedArchivePath).isDirectory(), true);
 
     let removeResult;
     assert.doesNotThrow(() => {
@@ -1143,6 +1215,154 @@ test("archive persistence: resolveArchivePath, archiveSessions dedupe, unarchive
     });
     assert.equal(removeResult, false);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("atomic writes retry transient renames, never truncate targets on failure, and redact errors", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-atomic-"));
+  const traceFile = path.join(dir, "trace.jsonl");
+  const archiveFile = path.join(dir, "archive.json");
+  const env = {
+    AGENT_COMMANDER_TRACE: traceFile,
+    AGENT_COMMANDER_ARCHIVE: archiveFile,
+    AGENT_COMMANDER_SUMMARIES_DB: path.join(dir, "missing.db"),
+  };
+  const originalRename = fs.renameSync;
+  try {
+    const firstTrace = traceAppend(
+      {
+        kind: "dispatch",
+        status: "running",
+        summary: "first",
+        ts: new Date().toISOString(),
+      },
+      { env }
+    );
+    assert.ok(firstTrace);
+    const traceBefore = fs.readFileSync(traceFile, "utf8");
+
+    const initialArchive = archiveSessions(
+      [
+        {
+          key: "keep-me",
+          worker: "deepseek",
+          archivedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      { env }
+    );
+    assert.equal(initialArchive.ok, true);
+    const archiveBefore = fs.readFileSync(archiveFile, "utf8");
+
+    let archiveAttempts = 0;
+    let traceAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (to === archiveFile) {
+        archiveAttempts += 1;
+        const err = new Error(
+          `rename locked ${archiveFile} Bearer abcdef123456789 sk-supersecret12345 ${"x".repeat(500)}`
+        );
+        err.code = "EPERM";
+        throw err;
+      }
+      if (to === traceFile) {
+        traceAttempts += 1;
+        const err = new Error(`rename busy ${traceFile}`);
+        err.code = "EBUSY";
+        throw err;
+      }
+      return originalRename(from, to);
+    };
+
+    const failedArchive = archiveSessions(["new-key"], { env });
+    assert.equal(archiveAttempts, 5);
+    assert.equal(failedArchive.ok, false);
+    assert.equal(failedArchive.version, 1);
+    assert.equal(failedArchive.archivedCount, 0);
+    assert.deepEqual(failedArchive.items.map((item) => item.key), ["keep-me"]);
+    assert.equal(typeof failedArchive.error, "string");
+    assert.ok(failedArchive.error.length <= 300);
+    assert.match(failedArchive.error, /rename locked/);
+    assert.match(failedArchive.error, /Bearer \*\*\*/);
+    assert.match(failedArchive.error, /sk-\*\*\*/);
+    assert.equal(failedArchive.error.includes("abcdef123456789"), false);
+    assert.equal(failedArchive.error.includes("sk-supersecret12345"), false);
+    assert.equal(fs.readFileSync(archiveFile, "utf8"), archiveBefore);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    assert.equal(
+      traceAppend(
+        { kind: "dispatch", status: "running", summary: "second" },
+        { env }
+      ),
+      null
+    );
+    assert.equal(traceAttempts, 5);
+    assert.equal(fs.readFileSync(traceFile, "utf8"), traceBefore);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    traceAttempts = 0;
+    const pruned = tracePrune({ env, now: Date.now() });
+    assert.equal(traceAttempts, 5);
+    assert.equal(pruned.before, 1);
+    assert.equal(pruned.after, 1);
+    assert.equal(typeof pruned.error, "string");
+    assert.ok(pruned.error.length <= 300);
+    assert.match(pruned.error, /rename busy/);
+    assert.equal(fs.readFileSync(traceFile, "utf8"), traceBefore);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    archiveAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (to === archiveFile) {
+        archiveAttempts += 1;
+        if (archiveAttempts <= 2) {
+          const err = new Error("transient busy");
+          err.code = "EBUSY";
+          throw err;
+        }
+      }
+      return originalRename(from, to);
+    };
+    const recovered = archiveSessions(["new-key"], { env });
+    assert.equal(archiveAttempts, 3);
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.archivedCount, 1);
+    assert.deepEqual(recovered.items.map((item) => item.key).sort(), [
+      "keep-me",
+      "new-key",
+    ]);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(archiveFile, "utf8"))
+        .items.map((item) => item.key)
+        .sort(),
+      ["keep-me", "new-key"]
+    );
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    archiveAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (to === archiveFile) {
+        archiveAttempts += 1;
+        const err = new Error("no space left on device");
+        err.code = "ENOSPC";
+        throw err;
+      }
+      return originalRename(from, to);
+    };
+    const nonRetryable = archiveSessions(["never"], { env });
+    assert.equal(archiveAttempts, 1);
+    assert.equal(nonRetryable.ok, false);
+    assert.equal(nonRetryable.archivedCount, 0);
+    assert.match(nonRetryable.error, /no space left on device/);
+    assert.deepEqual(nonRetryable.items.map((item) => item.key).sort(), [
+      "keep-me",
+      "new-key",
+    ]);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+  } finally {
+    fs.renameSync = originalRename;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1697,7 +1917,7 @@ test("buildFlowSnapshot marks closed-tab gemini-web flows archivable only when t
         conversationId: "conv-gem",
         title: "Open Target",
         state: "delivered",
-        sessionId: "tab-active-1",
+        sessionId: null,
         targetId: "tab-active-1",
         createdAt: at(0),
         finishedAt: at(4500),
@@ -1940,6 +2160,213 @@ test("buildFlowSnapshot marks closed-tab gemini-web flows archivable only when t
         assert.notEqual(flow.archiveReason, "tab_closed_done", label);
       }
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildFlowSnapshot matches live gemini tabs by Gemini conversation URL, falling back to targetId only without chatId", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-gemini-match-"));
+  const env = {
+    AGENT_COMMANDER_ARCHIVE: path.join(dir, "archive.json"),
+    AGENT_COMMANDER_SUMMARIES_DB: path.join(dir, "missing.db"),
+  };
+  try {
+    const now = Date.now();
+    const t0 = now - 60_000;
+    const at = (offset) => new Date(t0 + offset).toISOString();
+    const makeJob = (key, sessionId, targetId, state = "delivered") => ({
+      key,
+      worker: "gemini-web",
+      conversationId: "conv-gemini-match",
+      title: key,
+      state,
+      sessionId,
+      targetId,
+      createdAt: at(0),
+      finishedAt: at(1000),
+    });
+    const inspect = (job, liveGeminiTabs) => {
+      const snapshot = buildFlowSnapshot({
+        jobs: [job],
+        leases: [],
+        inbox: [],
+        traces: [],
+        env,
+        now,
+        liveGeminiTabs,
+      });
+      assert.equal(snapshot.flows.length, 1);
+      return { flow: snapshot.flows[0], snapshot };
+    };
+    const expectClosed = (job, tabs, label) => {
+      const { flow, snapshot } = inspect(job, tabs);
+      assert.equal(flow.tabClosed, true, `${label}: tabClosed`);
+      assert.equal(flow.archivable, true, `${label}: archivable`);
+      assert.equal(flow.archiveReason, "tab_closed_done", `${label}: archiveReason`);
+      assert.equal(snapshot.archive.archivableCount, 1, `${label}: archivableCount`);
+    };
+    const expectOpen = (job, tabs, label) => {
+      const { flow, snapshot } = inspect(job, tabs);
+      assert.equal(flow.tabClosed, false, `${label}: tabClosed`);
+      assert.equal(flow.archivable, false, `${label}: archivable`);
+      assert.equal(flow.archiveReason, undefined, `${label}: archiveReason`);
+      assert.equal(snapshot.archive.archivableCount, 0, `${label}: archivableCount`);
+    };
+
+    const chatJob = makeJob("chat-flow", "chat-a", "tab-same");
+
+    // a) With a chatId, a matching targetId never keeps a navigated tab open.
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://example.com" }],
+      "same targetId on example.com"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://example.com/app/chat-a" }],
+      "same targetId on non-Gemini URL with chat path"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/u/0/app/other" }],
+      "same targetId on other /u/0 chat"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/app/other" }],
+      "same targetId on other chat"
+    );
+
+    // b) URL chatId match works even when the targetId differs.
+    expectOpen(
+      chatJob,
+      [{ targetId: "tab-different", url: "https://gemini.google.com/u/1/app/chat-a" }],
+      "different targetId with matching /u/1 URL"
+    );
+    expectOpen(
+      chatJob,
+      [{ targetId: "tab-different", url: "http://gemini.google.com/app/chat-a" }],
+      "different targetId with matching http URL"
+    );
+    expectOpen(
+      chatJob,
+      [
+        {
+          targetId: "tab-different",
+          url: "https://gemini.google.com/u/1/app/chat-a?hl=en#bottom",
+        },
+      ],
+      "matching URL with query and hash"
+    );
+
+    // c) With a chatId, Gemini root / bare /app pages are not open conversations.
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/" }],
+      "Gemini root page"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/app" }],
+      "Gemini bare /app"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/u/0/app" }],
+      "Gemini bare /u/0/app"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/app/" }],
+      "Gemini /app/ without an id"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", chatId: "chat-a", url: "https://gemini.google.com/" }],
+      "direct chatId with Gemini root URL"
+    );
+
+    // Additional URL and direct-chatId consistency checks.
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "ftp://gemini.google.com/app/chat-a" }],
+      "ftp scheme"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com.evil.example/app/chat-a" }],
+      "lookalike host"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", url: "https://gemini.google.com/app/chat-a/extra" }],
+      "extra path segment"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", chatId: "chat-b", url: "https://gemini.google.com/u/0/app/chat-a" }],
+      "direct chatId conflicts with matching URL"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", chatId: "chat-a", url: "https://gemini.google.com/u/0/app/other" }],
+      "direct chatId matches flow but URL is another chat"
+    );
+    expectClosed(
+      chatJob,
+      [{ targetId: "tab-same", chatId: "chat-a", url: "https://example.com/app/chat-a" }],
+      "direct chatId with non-Gemini URL"
+    );
+    expectOpen(
+      chatJob,
+      [{ targetId: "tab-same", chatId: "chat-a", url: "https://gemini.google.com/u/0/app/chat-a" }],
+      "direct chatId agrees with matching URL"
+    );
+
+    // d) Without a chatId, targetId fallback still requires a Gemini conversation page.
+    for (const sessionId of [null, "", "   "]) {
+      const label = `sessionId=${JSON.stringify(sessionId)}`;
+      const fallbackJob = makeJob("fallback-flow", sessionId, "tab-fallback");
+      expectOpen(
+        fallbackJob,
+        [{ targetId: "tab-fallback", url: "https://gemini.google.com/u/0/app/any-chat" }],
+        `${label} target match with /u/0 conversation URL`
+      );
+      expectOpen(
+        fallbackJob,
+        [{ targetId: "tab-fallback", url: "https://gemini.google.com/app/any-chat" }],
+        `${label} target match with /app conversation URL`
+      );
+      expectClosed(
+        fallbackJob,
+        [{ targetId: "tab-fallback", url: "https://example.com/app/any-chat" }],
+        `${label} target match with non-Gemini URL`
+      );
+      expectClosed(
+        fallbackJob,
+        [{ targetId: "tab-fallback", url: "https://gemini.google.com/" }],
+        `${label} target match with Gemini root`
+      );
+      expectClosed(
+        fallbackJob,
+        [{ targetId: "tab-fallback", url: "https://gemini.google.com/app" }],
+        `${label} target match with bare /app`
+      );
+      expectClosed(
+        fallbackJob,
+        [{ targetId: "tab-other", url: "https://gemini.google.com/app/any-chat" }],
+        `${label} different targetId`
+      );
+    }
+
+    // Non-terminal states still stay non-archivable even when the tab is gone.
+    const running = inspect(makeJob("chat-running", "chat-a", "tab-same", "pending"), [
+      { targetId: "tab-same", url: "https://example.com" },
+    ]);
+    assert.equal(running.flow.tabClosed, false);
+    assert.equal(running.flow.archivable, false);
+    assert.equal(running.snapshot.archive.archivableCount, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

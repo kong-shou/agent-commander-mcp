@@ -91,6 +91,56 @@ function errorText(err) {
   return String(err?.message || err || "internal_error").slice(0, 300);
 }
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+function normalizeBaseUrlForCompare(value) {
+  return String(value || "").trim().replace(/\/+$/, "");
+}
+
+function isAllowedStandaloneRequest(req, localPort) {
+  const hostHeader = String(req?.headers?.host || "").trim();
+  if (!hostHeader) return false;
+  let hostUrl;
+  try {
+    hostUrl = new URL(`http://${hostHeader}`);
+  } catch {
+    return false;
+  }
+  if (!isLoopbackHostname(hostUrl.hostname)) return false;
+  const hostPort = hostUrl.port ? Number(hostUrl.port) : 80;
+  if (Number.isFinite(localPort) && localPort > 0 && hostPort !== localPort) return false;
+
+  const originHeader = req?.headers?.origin;
+  if (originHeader !== undefined && originHeader !== null) {
+    const origin = String(originHeader).trim();
+    if (!origin || origin.toLowerCase() === "null") return false;
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") return false;
+    if (!isLoopbackHostname(parsedOrigin.hostname)) return false;
+    const originPort = parsedOrigin.port
+      ? Number(parsedOrigin.port)
+      : parsedOrigin.protocol === "https:"
+      ? 443
+      : 80;
+    if (Number.isFinite(localPort) && localPort > 0 && originPort !== localPort) return false;
+  }
+
+  const fetchSite = req?.headers?.["sec-fetch-site"];
+  if (fetchSite !== undefined && fetchSite !== null) {
+    const normalized = String(fetchSite).trim().toLowerCase();
+    if (normalized && normalized !== "same-origin" && normalized !== "none") return false;
+  }
+  return true;
+}
+
 function resolveChromeActivePortPath(env) {
   if (env.CHROME_DEVTOOLS_ACTIVE_PORT) return env.CHROME_DEVTOOLS_ACTIVE_PORT;
   if (process.platform === "win32") {
@@ -183,6 +233,10 @@ export function createSettingsController(options = {}) {
       execFileImpl: options.execFileImpl,
       env,
     });
+  const archiveSessionsFn =
+    typeof options.archiveSessions === "function" ? options.archiveSessions : archiveSessions;
+  const unarchiveSessionFn =
+    typeof options.unarchiveSession === "function" ? options.unarchiveSession : unarchiveSession;
   const webDir = options.webDir || DEFAULT_WEB_DIR;
   const webIndexPath = path.join(webDir, "index.html");
   const probeTimeoutMs = Math.min(
@@ -256,8 +310,29 @@ export function createSettingsController(options = {}) {
 
   async function handleTestApi(input) {
     const body = normalizeBodyInput(input);
+    if (typeof body.apiKeyEnv === "string" && body.apiKeyEnv.trim()) {
+      let cfg = null;
+      try {
+        cfg = await Promise.resolve(loadConfigFn());
+      } catch {}
+      const savedEnvName =
+        String(cfg?.api?.apiKeyEnv || "OPENCODE_GO_API_KEY").trim() || "OPENCODE_GO_API_KEY";
+      if (body.apiKeyEnv.trim() !== savedEnvName) {
+        return jsonResult({ ok: false, error: "api_key_env_override_not_allowed" }, 400);
+      }
+    }
+    if (typeof body.baseUrl === "string" && body.baseUrl.trim()) {
+      let cfg = null;
+      try {
+        cfg = await Promise.resolve(loadConfigFn());
+      } catch {}
+      const savedBaseUrl = normalizeBaseUrlForCompare(cfg?.api?.baseUrl);
+      if (!savedBaseUrl || normalizeBaseUrlForCompare(body.baseUrl) !== savedBaseUrl) {
+        return jsonResult({ ok: false, error: "base_url_override_not_allowed" }, 400);
+      }
+    }
     const override = {};
-    for (const key of ["baseUrl", "model", "apiKey", "apiKeyEnv", "provider"]) {
+    for (const key of ["model", "apiKey", "provider"]) {
       if (typeof body[key] === "string" && body[key].trim()) override[key] = body[key].trim();
     }
     if (body.timeoutMs !== undefined && Number.isFinite(Number(body.timeoutMs))) {
@@ -804,17 +879,95 @@ export function createSettingsController(options = {}) {
         }
       }
       const entries = Array.from(entriesByKey.values());
+      if (!entries.length) {
+        const items = readArchiveItemsSafe();
+        const tree = buildArchiveTreeSafe(items);
+        const archivableCount = await computeArchivableCount();
+        return jsonResult({
+          ok: true,
+          archivedCount: 0,
+          items,
+          tree,
+          count: items.length,
+          archivableCount,
+        });
+      }
+      const itemsBefore = readArchiveItemsSafe();
+      const keysBefore = new Set(itemsBefore.map((item) => queryText(item?.key)).filter(Boolean));
+      const requestedKeys = entries.map((entry) => queryText(entry?.key)).filter(Boolean);
+      const allRequestedAlreadyArchived =
+        requestedKeys.length > 0 && requestedKeys.every((key) => keysBefore.has(key));
       let archivedCount = 0;
       let resultItems = null;
+      let archiveResult = null;
       try {
-        const result = archiveSessions(entries, { reason: bodyReason, env });
-        if (isPlainObject(result)) {
-          const count = Number(result.archivedCount);
+        archiveResult = archiveSessionsFn(entries, { reason: bodyReason, env });
+        if (isPlainObject(archiveResult)) {
+          const count = Number(archiveResult.archivedCount);
           if (Number.isFinite(count) && count >= 0) archivedCount = Math.floor(count);
-          if (Array.isArray(result.items)) resultItems = result.items;
+          if (Array.isArray(archiveResult.items)) resultItems = archiveResult.items;
         }
-      } catch {}
+      } catch (err) {
+        return jsonResult(
+          {
+            ok: false,
+            error: `archive_failed: ${errorText(err)}`,
+            archivedCount: 0,
+            items: itemsBefore,
+            tree: buildArchiveTreeSafe(itemsBefore),
+            count: itemsBefore.length,
+            archivableCount: await computeArchivableCount(),
+          },
+          500
+        );
+      }
+      if (
+        !isPlainObject(archiveResult) ||
+        archiveResult.ok === false ||
+        archiveResult.error
+      ) {
+        const message = isPlainObject(archiveResult)
+          ? errorText(archiveResult.error || "archive_failed")
+          : "archive_failed";
+        const items = readArchiveItemsSafe();
+        return jsonResult(
+          {
+            ok: false,
+            error: message,
+            archivedCount: 0,
+            items,
+            tree: buildArchiveTreeSafe(items),
+            count: items.length,
+            archivableCount: await computeArchivableCount(),
+          },
+          500
+        );
+      }
       let items = readArchiveItemsSafe();
+      if (
+        archiveResult.ok === undefined &&
+        archivedCount === 0 &&
+        !allRequestedAlreadyArchived
+      ) {
+        const afterKeys = new Set(items.map((item) => queryText(item?.key)).filter(Boolean));
+        const persistedAny = requestedKeys.some(
+          (key) => afterKeys.has(key) && !keysBefore.has(key)
+        );
+        if (!persistedAny) {
+          return jsonResult(
+            {
+              ok: false,
+              error: "archive_write_failed",
+              archivedCount: 0,
+              items,
+              tree: buildArchiveTreeSafe(items),
+              count: items.length,
+              archivableCount: await computeArchivableCount(),
+            },
+            500
+          );
+        }
+      }
       if ((!Array.isArray(items) || items.length === 0) && Array.isArray(resultItems)) {
         items = resultItems;
       }
@@ -842,9 +995,12 @@ export function createSettingsController(options = {}) {
       }
       let removed = false;
       try {
-        removed = Boolean(unarchiveSession(key, { env }));
-      } catch {
-        removed = false;
+        removed = Boolean(unarchiveSessionFn(key, { env }));
+      } catch (err) {
+        return jsonResult(
+          { ok: false, error: `archive_restore_failed: ${errorText(err)}`, restored: false, key },
+          500
+        );
       }
       const items = readArchiveItemsSafe();
       const tree = buildArchiveTreeSafe(items);
@@ -878,7 +1034,6 @@ export function createSettingsController(options = {}) {
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
-      "Access-Control-Allow-Origin": "*",
     });
     if (typeof res.flushHeaders === "function") {
       try {
@@ -1017,17 +1172,7 @@ export function createSettingsController(options = {}) {
       routePath = routePath.split("?")[0] || "/";
     }
     if (httpMethod === "OPTIONS") {
-      return {
-        status: 204,
-        contentType: "text/plain; charset=utf-8",
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Headers": "Content-Type",
-          "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-        },
-        body: "",
-        json: undefined,
-      };
+      return jsonResult({ ok: false, error: "method_not_allowed" }, 405);
     }
     if (httpMethod === "GET" && (routePath === "/" || routePath === "/index.html")) {
       return handleIndex();
@@ -1146,15 +1291,24 @@ export function createStandaloneServer(options = {}) {
       query = {};
     }
     try {
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      const bound = server.address();
+      const localPort =
+        bound && typeof bound === "object" && Number.isFinite(bound.port) ? bound.port : handle.port;
+      if (!isAllowedStandaloneRequest(req, localPort)) {
+        writeResponse(res, jsonResult({ ok: false, error: "forbidden_origin" }, 403));
+        return;
+      }
       if (method === "GET" && pathname === "/api/flow/stream") {
         controller.handleFlowStream(req, res, query);
         return;
       }
       let body;
       if (method === "POST") {
+        const contentType = req.headers?.["content-type"];
+        if (contentType && !/^application\/json(?:\s*;|$)/i.test(String(contentType).trim())) {
+          writeResponse(res, jsonResult({ ok: false, error: "unsupported_media_type" }, 415));
+          return;
+        }
         const raw = await readRequestBody(req);
         if (raw.tooLarge) {
           writeResponse(res, jsonResult({ ok: false, error: "payload_too_large" }, 413));

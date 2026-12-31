@@ -3,6 +3,28 @@ async (prompt, options = {}) => {
   const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
   const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const normalizeDraft = (value) =>
+    String(value === undefined || value === null ? "" : value)
+      .replace(/\u00A0/g, " ")
+      .replace(/\r\n?/g, "\n")
+      .trim();
+
+  let text = typeof prompt === "string" ? prompt : "";
+  text = text.replace(/\r\n?/g, "\n");
+  if (singleLine) {
+    text = text.replace(/\n+/g, " ");
+  }
+  const expectedText = normalizeDraft(text);
+  if (!expectedText) {
+    const existingBox = document.querySelector(
+      'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]'
+    );
+    return {
+      ok: false,
+      reason: "empty_prompt",
+      draftLength: existingBox ? txt(existingBox).length : 0,
+    };
+  }
 
   const buttons = () => Array.from(document.querySelectorAll("button"));
   const findSendBtn = () =>
@@ -28,19 +50,13 @@ async (prompt, options = {}) => {
     return { ok: false, reason: "textbox_not_found", draftLength: 0 };
   }
 
-  const responsesBefore = Array.from(
-    document.querySelectorAll("message-content, model-response, .model-response-text")
-  );
+  const RESPONSE_SELECTOR = "message-content, model-response, .model-response-text";
+  const collectResponses = () => Array.from(document.querySelectorAll(RESPONSE_SELECTOR));
+  const responsesBefore = collectResponses();
   const responseCountBefore = responsesBefore.length;
   const lastResponseTailBefore = responsesBefore.length
     ? txt(responsesBefore[responsesBefore.length - 1]).slice(-4000)
     : "";
-
-  let text = typeof prompt === "string" ? prompt : "";
-  text = text.replace(/\r\n?/g, "\n");
-  if (singleLine) {
-    text = text.replace(/\n+/g, " ");
-  }
 
   if (dryRun) {
     return {
@@ -121,10 +137,27 @@ async (prompt, options = {}) => {
     } catch {}
   };
 
-  let wroteDraft = false;
+  const existingDraftNodes = clearExisting
+    ? []
+    : Array.from(textbox.childNodes || textbox.children || []);
 
-  const writeParagraphs = (value, inputType, data) => {
-    while (textbox.firstChild) textbox.removeChild(textbox.firstChild);
+  const restoreExistingDraft = () => {
+    if (clearExisting) {
+      clearEditor();
+      return;
+    }
+    try {
+      while (textbox.firstChild) textbox.removeChild(textbox.firstChild);
+      for (let i = 0; i < existingDraftNodes.length; i += 1) {
+        textbox.appendChild(existingDraftNodes[i]);
+      }
+    } catch {}
+  };
+
+  const writeParagraphs = (value, inputType, data, append = false) => {
+    if (!append) {
+      while (textbox.firstChild) textbox.removeChild(textbox.firstChild);
+    }
     const lines = String(value).split("\n");
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
@@ -138,7 +171,6 @@ async (prompt, options = {}) => {
       textbox.appendChild(p);
     }
     removeBlankClass();
-    wroteDraft = true;
     moveCursorToEnd();
     dispatchDraftEvents(inputType, data);
   };
@@ -204,42 +236,41 @@ async (prompt, options = {}) => {
   };
 
   let isMultiline = false;
-  if (text.length > 0) {
-    isMultiline = text.includes("\n");
-    if (isMultiline) {
-      clearEditor();
-      writeParagraphs(text, "insertFromPaste");
-    } else {
-      textbox.focus();
-      if (clearExisting) {
-        try {
-          if (typeof document.execCommand === "function") {
-            document.execCommand("selectAll", false, null);
-            document.execCommand("delete", false, null);
-          }
-        } catch {}
-      }
-      let inserted = false;
+  isMultiline = text.includes("\n");
+  if (isMultiline) {
+    if (clearExisting) clearEditor();
+    writeParagraphs(text, "insertFromPaste", undefined, !clearExisting);
+  } else {
+    textbox.focus();
+    if (clearExisting) {
       try {
         if (typeof document.execCommand === "function") {
-          inserted = document.execCommand("insertText", false, text);
+          document.execCommand("selectAll", false, null);
+          document.execCommand("delete", false, null);
         }
-      } catch {
-        inserted = false;
+      } catch {}
+    } else {
+      moveCursorToEnd();
+    }
+    let inserted = false;
+    try {
+      if (typeof document.execCommand === "function") {
+        inserted = document.execCommand("insertText", false, text);
       }
-      if (!inserted) {
-        writeParagraphs(text, "insertText", text);
-      } else {
-        wroteDraft = true;
-        dispatchDraftEvents("insertText", text);
-      }
+    } catch {
+      inserted = false;
+    }
+    if (!inserted) {
+      writeParagraphs(text, "insertText", text, !clearExisting);
+    } else {
+      dispatchDraftEvents("insertText", text);
     }
   }
 
   // Wait for Angular to swap the microphone button for the enabled Send button.
   let sendBtn = await waitForSendBtn();
   if ((!sendBtn || sendBtn.disabled) && isMultiline) {
-    clearEditor();
+    restoreExistingDraft();
     moveCursorToEnd();
     if (tryPasteFallback()) {
       removeBlankClass();
@@ -247,7 +278,20 @@ async (prompt, options = {}) => {
     }
   }
 
-  const draftLength = wroteDraft ? txt(textbox).length || text.length : txt(textbox).length;
+  const actualDraftRaw = txt(textbox);
+  const actualDraft = normalizeDraft(actualDraftRaw);
+  const draftLength = actualDraftRaw.length;
+  const draftMatches = clearExisting
+    ? actualDraft === expectedText
+    : actualDraft.includes(expectedText);
+  if (!draftMatches) {
+    return {
+      ok: false,
+      reason: "draft_mismatch",
+      draftLength,
+      responseCountBefore,
+    };
+  }
   if (!sendBtn || sendBtn.disabled) {
     return {
       ok: false,
@@ -257,14 +301,46 @@ async (prompt, options = {}) => {
     };
   }
 
+  const rawConfirmWait = Number(options.confirmWaitMs);
+  const confirmWaitMs =
+    options.confirmWaitMs !== undefined &&
+    options.confirmWaitMs !== null &&
+    Number.isFinite(rawConfirmWait) &&
+    rawConfirmWait >= 0
+      ? rawConfirmWait
+      : Math.max(400, Math.min(3000, Number(waitMs) || 0));
   sendBtn.click();
-  await sleep(150);
+  const confirmDeadline = Date.now() + confirmWaitMs;
+  let responseCountAfter = responseCountBefore;
+  let confirmed = false;
+  while (true) {
+    responseCountAfter = collectResponses().length;
+    if (responseCountAfter > responseCountBefore || isRunning()) {
+      confirmed = true;
+      break;
+    }
+    if (Date.now() >= confirmDeadline) break;
+    await sleep(Math.max(1, Math.min(80, confirmDeadline - Date.now())));
+  }
+
+  if (!confirmed) {
+    return {
+      ok: false,
+      sent: false,
+      reason: "send_not_confirmed",
+      draftLength,
+      responseCountBefore,
+      responseCountAfter,
+      url: String(location.href || ""),
+    };
+  }
 
   return {
     ok: true,
     sent: true,
     sentLength: text.length || draftLength,
     responseCountBefore,
+    responseCountAfter,
     lastResponseTailBefore,
     draftLength,
     url: String(location.href || ""),
