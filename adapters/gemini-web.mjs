@@ -6,8 +6,10 @@ import {
   isLeasedByOther,
   listActiveLeases,
   releaseLease,
+  withOperationLock,
 } from "./commander-leases.mjs";
 import { loadConfig } from "./commander-config.mjs";
+import { execFile as nodeExecFile } from "node:child_process";
 
 export class CdpClient {
   constructor(resolveWsUrl) {
@@ -1009,6 +1011,781 @@ export function buildGeminiAppUrl(accountIndex) {
   return `https://gemini.google.com/u/${Math.trunc(index)}/app`;
 }
 
+// ---------------------------------------------------------------------------
+// Gemini-Bridge CLI + dedicated Chrome (frozen contract §3.1 / §7)
+// ---------------------------------------------------------------------------
+
+/**
+ * Default bridge CLI on this machine: the Rust single-binary build
+ * (`gemini-bridge-rs`). A native `.exe` is exec'd directly — no `cmd.exe` hop — so
+ * `--json` payloads stay argv-exact and a cold start cannot end up inside a shell
+ * job object (see execBridgeCli). A `.cmd` / `.bat` shim still works as a fallback.
+ */
+export const GEMINI_BRIDGE_CLI_DEFAULT =
+  "D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe";
+
+/** Frozen dedicated-Chrome defaults; config/env may override every field. */
+export const GEMINI_DEDICATED_CHROME_DEFAULTS = Object.freeze({
+  enabled: true,
+  port: 9333,
+  profile: "D:\\Tools\\gemini-chrome-profile",
+  visible: false,
+  autoLaunch: true,
+});
+
+/** Cross-process lock guarding a bridged Chrome cold start (contract §3.1). */
+export const GEMINI_DEDICATED_CHROME_LOCK_NAME = "gemini-dedicated-chrome-launch";
+
+const BRIDGE_TRUTHY_WORDS = new Set(["1", "true", "yes", "on"]);
+const BRIDGE_FALSY_WORDS = new Set(["0", "false", "no", "off"]);
+
+function readEnvFlag(value) {
+  if (typeof value !== "string") return undefined;
+  const word = value.trim().toLowerCase();
+  if (!word) return undefined;
+  if (BRIDGE_TRUTHY_WORDS.has(word)) return true;
+  if (BRIDGE_FALSY_WORDS.has(word)) return false;
+  return undefined;
+}
+
+/** `null` when the value is unusable so callers can fall through to config. */
+function normalizeChromePort(value) {
+  if (value === undefined || value === null) return null;
+  const text = typeof value === "string" ? value.trim() : value;
+  if (text === "") return null;
+  const port = Number(text);
+  if (!Number.isFinite(port) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
+
+function chromePortOrDefault(value) {
+  const port = normalizeChromePort(value);
+  return port === null ? GEMINI_DEDICATED_CHROME_DEFAULTS.port : port;
+}
+
+function readDuration(value, fallback, min, max) {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(ms)));
+}
+
+function cliFileExists(cliPath) {
+  try {
+    return Boolean(cliPath) && fs.existsSync(cliPath);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the bridge CLI path plus the dedicated-Chrome block.
+ * Env overrides: GEMINI_BRIDGE_CLI_BIN, GEMINI_DEDICATED_CHROME_PORT,
+ * GEMINI_DEDICATED_CHROME_ENABLED — invalid or empty values are ignored.
+ */
+export function resolveGeminiBridgeSettings(cfg = {}, env = process.env) {
+  const cfgSrc = cfg && typeof cfg === "object" ? cfg : {};
+  const workers = cfgSrc.workers && typeof cfgSrc.workers === "object" ? cfgSrc.workers : {};
+  const gemini =
+    workers.geminiWeb && typeof workers.geminiWeb === "object" ? workers.geminiWeb : {};
+  const envSrc = env && typeof env === "object" ? env : {};
+  const defaults = GEMINI_DEDICATED_CHROME_DEFAULTS;
+
+  let bridgeCliPath =
+    typeof gemini.bridgeCliPath === "string"
+      ? gemini.bridgeCliPath.trim()
+      : GEMINI_BRIDGE_CLI_DEFAULT;
+  if (typeof envSrc.GEMINI_BRIDGE_CLI_BIN === "string" && envSrc.GEMINI_BRIDGE_CLI_BIN.trim()) {
+    bridgeCliPath = envSrc.GEMINI_BRIDGE_CLI_BIN.trim();
+  }
+
+  const cfgChrome =
+    gemini.dedicatedChrome && typeof gemini.dedicatedChrome === "object"
+      ? gemini.dedicatedChrome
+      : {};
+
+  const envEnabled = readEnvFlag(envSrc.GEMINI_DEDICATED_CHROME_ENABLED);
+  const envPort = normalizeChromePort(envSrc.GEMINI_DEDICATED_CHROME_PORT);
+  const cfgPort = normalizeChromePort(cfgChrome.port);
+
+  return {
+    bridgeCliPath,
+    dedicatedChrome: {
+      enabled:
+        envEnabled !== undefined
+          ? envEnabled
+          : typeof cfgChrome.enabled === "boolean"
+            ? cfgChrome.enabled
+            : defaults.enabled,
+      port: envPort !== null ? envPort : cfgPort !== null ? cfgPort : defaults.port,
+      profile:
+        typeof cfgChrome.profile === "string" ? cfgChrome.profile.trim() : defaults.profile,
+      visible:
+        typeof cfgChrome.visible === "boolean" ? cfgChrome.visible : defaults.visible,
+      autoLaunch:
+        typeof cfgChrome.autoLaunch === "boolean" ? cfgChrome.autoLaunch : defaults.autoLaunch,
+    },
+  };
+}
+
+/** Session path understood by the bridge: `/u/<n>/app` or `/app/<chatId>`. */
+export function deriveGeminiSessionPath(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  let pathname = raw.split(/[?#]/)[0];
+  try {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) pathname = new URL(raw).pathname;
+  } catch {}
+  if (!pathname.startsWith("/")) pathname = `/${pathname}`;
+  const account = pathname.match(/^\/u\/(\d+)\/app(?:\/.*)?$/i);
+  if (account) return `/u/${account[1]}/app`;
+  const chat = pathname.match(/^\/app\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
+  if (chat) return `/app/${chat[1]}`;
+  if (/^\/app\/?$/i.test(pathname)) return "/app";
+  return "";
+}
+
+function normalizeSessionPath(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return "";
+  const withSlash = raw.startsWith("/") ? raw : `/${raw}`;
+  return withSlash.replace(/\s+/g, "");
+}
+
+/** Cheap per-process memo so `describe()` can report readiness synchronously. */
+const chromeProbeMemo = new Map();
+
+function recordChromeProbe(port, result) {
+  try {
+    chromeProbeMemo.set(port, {
+      ok: Boolean(result && result.ok === true),
+      at: Date.now(),
+      webSocketDebuggerUrl: result && result.webSocketDebuggerUrl,
+      error: result && result.error,
+    });
+  } catch {}
+}
+
+export function readChromeProbeMemo(port) {
+  try {
+    return chromeProbeMemo.get(chromePortOrDefault(port)) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET /json/version with a bounded timeout. Never throws.
+ * => { ok, port, webSocketDebuggerUrl?, browser?, error? }
+ */
+export async function probeDedicatedChrome(port, deps = {}) {
+  const opts = deps && typeof deps === "object" ? deps : {};
+  const targetPort = chromePortOrDefault(port);
+  const timeoutMs = readDuration(opts.timeoutMs, 1500, 25, 20000);
+  const fetchImpl =
+    typeof opts.fetchImpl === "function"
+      ? opts.fetchImpl
+      : typeof globalThis.fetch === "function"
+        ? globalThis.fetch.bind(globalThis)
+        : null;
+
+  const fail = (error) => {
+    const result = { ok: false, port: targetPort, error: String(error || "probe_failed") };
+    recordChromeProbe(targetPort, result);
+    return result;
+  };
+
+  if (!fetchImpl) return fail("fetch_unavailable");
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  try {
+    if (controller) {
+      timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {}
+      }, timeoutMs);
+    }
+    const response = await fetchImpl(`http://127.0.0.1:${targetPort}/json/version`, {
+      method: "GET",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (response && response.ok === false) {
+      return fail(`http_${Number(response.status) || "error"}`);
+    }
+    const data =
+      response && typeof response.json === "function" ? await response.json() : null;
+    const wsUrl =
+      data && typeof data.webSocketDebuggerUrl === "string"
+        ? data.webSocketDebuggerUrl.trim()
+        : "";
+    if (!wsUrl) return fail("no_webSocketDebuggerUrl");
+    const browser = data && (data.Browser || data.browser);
+    const result = { ok: true, port: targetPort, webSocketDebuggerUrl: wsUrl };
+    if (browser) result.browser = String(browser);
+    recordChromeProbe(targetPort, result);
+    return result;
+  } catch (err) {
+    const message =
+      err && err.name === "AbortError"
+        ? "timeout"
+        : String((err && (err.code || err.message)) || err || "probe_failed");
+    return fail(message.slice(0, 160));
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** GET /json/list, page targets only. `[]` on any failure. */
+export async function listDedicatedChromePages(port, deps = {}) {
+  const opts = deps && typeof deps === "object" ? deps : {};
+  const targetPort = chromePortOrDefault(port);
+  const timeoutMs = readDuration(opts.timeoutMs, 1500, 25, 20000);
+  const fetchImpl =
+    typeof opts.fetchImpl === "function"
+      ? opts.fetchImpl
+      : typeof globalThis.fetch === "function"
+        ? globalThis.fetch.bind(globalThis)
+        : null;
+  if (!fetchImpl) return [];
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  try {
+    if (controller) {
+      timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {}
+      }, timeoutMs);
+    }
+    const response = await fetchImpl(`http://127.0.0.1:${targetPort}/json/list`, {
+      method: "GET",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response || response.ok === false) return [];
+    const data =
+      typeof response.json === "function" ? await response.json() : [];
+    const targets = Array.isArray(data) ? data : [];
+    return targets
+      .filter((target) => target && target.type === "page")
+      .map((target) => ({
+        targetId: String(target.id || target.targetId || ""),
+        url: String(target.url || ""),
+        title: String(target.title || ""),
+      }));
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** `"<cli>" arg…` — the inner command line handed to `cmd.exe /d /s /c`. */
+function buildBridgeCliCommand(cliPath, tailArgs) {
+  const head = `"${String(cliPath || "").replace(/"/g, '\\"')}"`;
+  const tail = Array.isArray(tailArgs) ? tailArgs.map((item) => quoteShellArg(item)) : [];
+  return [head, ...tail].join(" ");
+}
+
+/**
+ * Quote ONE raw argv item for a `cmd.exe /d /s /c` command line. Tail items stay raw
+ * (the shell-free python runner forwards them byte-exact); only the cmd.exe path needs
+ * quoting, and it also folds line breaks because cmd would otherwise split on them.
+ */
+function quoteShellArg(value) {
+  const text = String(value === undefined || value === null ? "" : value)
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/\0/g, "");
+  if (!text) return '""';
+  if (!/[\s"]/.test(text)) return text;
+  return `"${text.replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * True when `bridgeCliPath` is a native Windows executable that must be spawned
+ * itself (`gemini-bridge.exe`). Everything else on win32 keeps the `cmd.exe /d /s /c`
+ * shim so `.cmd` / `.bat` forks of the bridge still work.
+ */
+function isNativeBridgeCli(cliPath, platform) {
+  if (platform !== "win32") return false;
+  return /\.(?:exe|com)$/i.test(String(cliPath || "").trim());
+}
+
+/**
+ * Resolve a shell-free runner for the `gemini-bridge-cli.cmd` shim. The shim only
+ * forwards `%*` to `<root>\backend\.venv\Scripts\python.exe -m gemini_bridge.ctrl_cli`
+ * (falling back to `%GEMINI_BRIDGE_PYTHON%` / `py -3` / `python`).
+ *
+ * When a concrete python executable exists we exec it directly, so steer/note text
+ * keeps its exact bytes: no cmd.exe re-quoting, no `%VAR%` expansion and no
+ * backslash-escape ambiguity for quotes. Everything else (missing backend, non-win32,
+ * `preferShell: true`) keeps the original `cmd.exe /d /s /c` path.
+ * => { file, preface, backendDir } | null
+ */
+function resolveBridgeCliDirectRunner(cliDir, opts = {}) {
+  if (!cliDir) return null;
+  // Deliberately a REAL fs probe: the injected `cliExists` is a test/routing knob and
+  // must not make us exec a python interpreter that does not exist on disk.
+  const existsFn = (candidate) => {
+    try {
+      return fs.existsSync(candidate);
+    } catch {
+      return false;
+    }
+  };
+  const backendDir = path.join(cliDir, "backend");
+  try {
+    if (!existsFn(path.join(backendDir, "gemini_bridge", "ctrl_cli.py"))) return null;
+  } catch {
+    return null;
+  }
+  const envSource = opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  const candidates = [path.join(backendDir, ".venv", "Scripts", "python.exe")];
+  const envPython = String((envSource && envSource.GEMINI_BRIDGE_PYTHON) || "").trim();
+  if (envPython) candidates.push(envPython);
+  for (const candidate of candidates) {
+    if (existsFn(candidate)) return { file: candidate, preface: [], backendDir };
+  }
+  return null;
+}
+
+function parseJsonLoose(text) {
+  const raw = String(text === undefined || text === null ? "" : text).trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {}
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(raw.slice(start, end + 1));
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Run the bridge CLI once. Never throws.
+ * `useCliDir` runs the shim from its own directory under its bare name, so a
+ * read-only probe never inherits an unrelated working directory.
+ * => { ok, code, stdout, stderr, timedOut, error, argv, reason }
+ */
+function execBridgeCli({
+  bridgeCliPath = "",
+  tail = [],
+  deps = {},
+  timeoutMs = 4000,
+  useCliDir = false,
+} = {}) {
+  const opts = deps && typeof deps === "object" ? deps : {};
+  const cliPath = String(bridgeCliPath || "").trim();
+  const platform =
+    typeof opts.platform === "string" && opts.platform ? opts.platform : process.platform;
+  const execFileImpl = typeof opts.execFile === "function" ? opts.execFile : nodeExecFile;
+  const existsFn = typeof opts.cliExists === "function" ? opts.cliExists : cliFileExists;
+  const limit = readDuration(timeoutMs, 4000, 200, 600000);
+  const empty = { ok: false, code: undefined, stdout: "", stderr: "", timedOut: false, error: "", argv: [] };
+
+  if (!cliPath) {
+    return Promise.resolve({ ...empty, reason: "bridge_cli_missing", error: "bridgeCliPath is empty." });
+  }
+  let exists = false;
+  try {
+    exists = Boolean(existsFn(cliPath));
+  } catch {
+    exists = false;
+  }
+  if (!exists) {
+    return Promise.resolve({
+      ...empty,
+      reason: "bridge_cli_missing",
+      error: `Bridge CLI not found at ${cliPath}.`,
+    });
+  }
+
+  // Native `.exe` (Rust single-binary build) is exec'd directly: argv stays exact
+  // for every flag (no cmd.exe re-quoting) and the bridge never lands in a shell
+  // job object — which is exactly what makes `launch-chrome --json` hang when a
+  // detaching browser keeps the job alive. `.cmd` / `.bat` keep the original shim.
+  const nativeExe = isNativeBridgeCli(cliPath, platform);
+  const useCmd = platform === "win32" && !nativeExe;
+  const bare = useCliDir ? path.basename(cliPath) : cliPath;
+  const cliDir = path.dirname(cliPath);
+  const baseEnv = opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  // Prefer the shell-free python runner so free-text payloads survive verbatim.
+  const direct =
+    useCmd && opts.preferShell !== true ? resolveBridgeCliDirectRunner(cliDir, opts) : null;
+  const file = direct ? direct.file : useCmd ? "cmd.exe" : nativeExe ? cliPath : bare;
+  const argv = direct
+    ? ["-m", "gemini_bridge.ctrl_cli", ...tail.map((item) => String(item))]
+    : useCmd
+      ? ["/d", "/s", "/c", `"${buildBridgeCliCommand(bare, tail)}"`]
+      : tail.map((item) => String(item));
+  // Pipes, never inherited handles: the bridge itself must not push our stdout/stderr
+  // into a detaching browser. The Rust build already spawns Chrome with
+  // DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB and Stdio::null(), so nothing holds
+  // the write end of `stdout` and `launch-chrome --json` returns instead of blocking
+  // until a browser that outlives us exits. `timeout` stays as the bounded backstop
+  // (reported as `cli_timeout`) if a future fork regresses that guarantee.
+  const execOpts = {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    timeout: limit,
+    maxBuffer: 4 * 1024 * 1024,
+    env: direct
+      ? {
+          ...baseEnv,
+          PYTHONPATH: [direct.backendDir, baseEnv && baseEnv.PYTHONPATH]
+            .filter(Boolean)
+            .join(path.delimiter),
+        }
+      : baseEnv,
+    ...(useCliDir ? { cwd: cliDir } : {}),
+    ...(useCmd && !direct ? { windowsVerbatimArguments: true } : {}),
+  };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    const guard = setTimeout(
+      () =>
+        finish({
+          ...empty,
+          argv,
+          timedOut: true,
+          reason: "cli_timeout",
+          error: `Bridge CLI did not return within ${limit}ms.`,
+        }),
+      limit + 400
+    );
+    try {
+      execFileImpl(file, argv, execOpts, (err, stdout, stderr) => {
+        clearTimeout(guard);
+        const out = typeof stdout === "string" ? stdout : String(stdout || "");
+        const errOut = typeof stderr === "string" ? stderr : String(stderr || "");
+        if (!err) {
+          finish({ ok: true, code: 0, stdout: out, stderr: errOut, timedOut: false, error: "", reason: "", argv });
+          return;
+        }
+        const codeText = String(err.code === undefined ? "" : err.code);
+        const numericCode = typeof err.code === "number" ? err.code : Number(err.exitCode);
+        const code = Number.isFinite(numericCode) ? numericCode : undefined;
+        const timedOut =
+          err.killed === true ||
+          codeText === "ETIMEDOUT" ||
+          /timed?\s*out/i.test(String(err.message || ""));
+        const notCallable = ["ENOENT", "EACCES", "EPERM", "EINVAL", "ENOTDIR"].includes(codeText);
+        finish({
+          ok: false,
+          code,
+          stdout: out,
+          stderr: errOut,
+          timedOut,
+          error: String(errOut || err.message || err || "bridge_cli_failed").trim().slice(0, 300),
+          reason: timedOut ? "cli_timeout" : notCallable ? "bridge_cli_not_callable" : "cli_failed",
+          argv,
+        });
+      });
+    } catch (err) {
+      clearTimeout(guard);
+      finish({
+        ...empty,
+        argv,
+        reason: "bridge_cli_not_callable",
+        error: String((err && err.message) || err || "bridge_cli_not_callable").slice(0, 300),
+      });
+    }
+  });
+}
+
+/** `gemini-bridge-cli --json tabs` (best effort, never throws). */
+async function readBridgeCliTabs({ bridgeCliPath = "", deps = {}, timeoutMs = 4000 } = {}) {
+  const result = await execBridgeCli({
+    bridgeCliPath,
+    tail: ["--json", "tabs"],
+    deps,
+    timeoutMs: readDuration(timeoutMs, 4000, 200, 15000),
+    useCliDir: true,
+  });
+  if (!result.ok) {
+    return { ok: false, available: false, tabs: [], reason: result.reason || "bridge_cli_failed" };
+  }
+  const parsed = parseJsonLoose(result.stdout);
+  const tabs = parsed && Array.isArray(parsed.tabs) ? parsed.tabs.filter((tab) => tab && typeof tab === "object") : [];
+  return { ok: true, available: true, tabs, reason: "" };
+}
+
+/**
+ * Cold-start the dedicated Chrome through the bridge CLI. Never throws.
+ * reasons: bridge_cli_missing | bridge_cli_not_callable | launch_failed |
+ *          launch_timeout | unsupported_platform
+ */
+export async function launchDedicatedChrome(settings, deps = {}) {
+  const opts = deps && typeof deps === "object" ? deps : {};
+  const src = settings && typeof settings === "object" ? settings : {};
+  const chrome =
+    src.dedicatedChrome && typeof src.dedicatedChrome === "object" ? src.dedicatedChrome : {};
+  const port = chromePortOrDefault(chrome.port);
+  const profile =
+    typeof chrome.profile === "string" ? chrome.profile.trim() : GEMINI_DEDICATED_CHROME_DEFAULTS.profile;
+  const visible = chrome.visible === true;
+  const bridgeCliPath = String(src.bridgeCliPath || "").trim();
+  const platform =
+    typeof opts.platform === "string" && opts.platform ? opts.platform : process.platform;
+  const timeoutMs = readDuration(opts.timeoutMs, 25000, 1000, 180000);
+  const base = { ok: false, launched: false, port, profile };
+
+  if (platform !== "win32") {
+    return {
+      ...base,
+      reason: "unsupported_platform",
+      error: `launch-chrome is only wired for win32 (platform=${platform}).`,
+    };
+  }
+
+  // Raw values: the native `.exe` receives them as single argv entries (a profile path
+  // with spaces survives untouched) and the `.cmd` fallback quotes them itself.
+  const tail = ["--json", "launch-chrome", "--port", String(port)];
+  if (profile) tail.push("--profile", profile);
+  if (visible) tail.push("--visible");
+
+  const result = await execBridgeCli({
+    bridgeCliPath,
+    tail,
+    deps: opts,
+    timeoutMs,
+  });
+
+  if (result.ok) {
+    // `launch-chrome --json` answers `{ok, launched, running, pid, port, profile, cdp,
+    // nativeHost, extension}`. `ok:false` is a real failure even behind exit code 0.
+    const parsed = parseJsonLoose(result.stdout);
+    const report = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    if (report.ok === false) {
+      const { ok: _ignoredOk, error: reportError, ...rest } = report;
+      return {
+        ...base,
+        reason: "launch_failed",
+        code: 0,
+        ...(result.stdout ? { stdout: result.stdout } : {}),
+        ...rest,
+        error: String(reportError || result.error || "launch-chrome reported ok:false."),
+      };
+    }
+    const { ok: _ignoredReportOk, ...fields } = report;
+    return {
+      ...fields,
+      ok: true,
+      // A successful `launch-chrome` means the endpoint is up. Whether *this* call was
+      // the one that spawned Chrome is the bridge's own `launched`, kept verbatim.
+      launched: true,
+      ...(typeof fields.launched === "boolean" ? { bridgeLaunched: fields.launched } : {}),
+      port: normalizeChromePort(fields.port) === null ? port : normalizeChromePort(fields.port),
+      profile: typeof fields.profile === "string" && fields.profile ? fields.profile : profile,
+      stdout: result.stdout,
+      code: 0,
+    };
+  }
+  const reason =
+    result.reason === "bridge_cli_missing"
+      ? "bridge_cli_missing"
+      : result.reason === "bridge_cli_not_callable"
+        ? "bridge_cli_not_callable"
+        : result.timedOut
+          ? "launch_timeout"
+          : "launch_failed";
+  return {
+    ...base,
+    reason,
+    ...(result.code === undefined ? {} : { code: result.code }),
+    ...(result.stdout ? { stdout: result.stdout } : {}),
+    error: result.error || "launch-chrome failed.",
+  };
+}
+
+/**
+ * Poll the CDP endpoint until it answers or the budget is gone.
+ * => { ok, port, webSocketDebuggerUrl?, attempts, waitedMs, error? }
+ */
+export async function waitForDedicatedChrome(port, deps = {}) {
+  const opts = deps && typeof deps === "object" ? deps : {};
+  const targetPort = chromePortOrDefault(port);
+  const probeFn = typeof opts.probe === "function" ? opts.probe : probeDedicatedChrome;
+  const sleepFn = typeof opts.sleep === "function" ? opts.sleep : sleep;
+  const nowFn = typeof opts.now === "function" ? opts.now : Date.now;
+  const timeoutMs = readDuration(opts.timeoutMs, 15000, 1, 300000);
+  const pollMs = readDuration(opts.pollMs, 400, 1, 10000);
+  const startedAt = Number(nowFn()) || 0;
+  const maxAttempts = Math.max(1, Math.ceil(timeoutMs / pollMs) + 2);
+
+  let attempts = 0;
+  let lastError = "";
+  while (true) {
+    attempts += 1;
+    let probeResult = null;
+    try {
+      probeResult = await probeFn(targetPort);
+    } catch (err) {
+      probeResult = { ok: false, port: targetPort, error: String((err && err.message) || err) };
+    }
+    if (probeResult && probeResult.ok === true) {
+      return {
+        ok: true,
+        port: targetPort,
+        webSocketDebuggerUrl: probeResult.webSocketDebuggerUrl,
+        attempts,
+        waitedMs: Math.max(0, (Number(nowFn()) || 0) - startedAt),
+      };
+    }
+    if (probeResult && probeResult.error) lastError = String(probeResult.error);
+    const waitedMs = Math.max(0, (Number(nowFn()) || 0) - startedAt);
+    if (waitedMs >= timeoutMs || attempts >= maxAttempts) {
+      return {
+        ok: false,
+        port: targetPort,
+        attempts,
+        waitedMs,
+        error: lastError || "dedicated_chrome_not_ready",
+      };
+    }
+    await sleepFn(Math.min(pollMs, Math.max(1, timeoutMs - waitedMs)));
+  }
+}
+
+/**
+ * probe -> (optional launch under the cross-process lock) -> wait ready.
+ * Never throws; `enabled !== true` always skips the launch.
+ */
+export async function ensureDedicatedChrome(settings, opts = {}, deps = {}) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  const d = deps && typeof deps === "object" ? deps : {};
+  const source = settings && typeof settings === "object" ? settings : {};
+  const chrome = {
+    ...GEMINI_DEDICATED_CHROME_DEFAULTS,
+    ...(source.dedicatedChrome && typeof source.dedicatedChrome === "object"
+      ? source.dedicatedChrome
+      : {}),
+  };
+  const normalized = {
+    bridgeCliPath:
+      typeof source.bridgeCliPath === "string" ? source.bridgeCliPath : GEMINI_BRIDGE_CLI_DEFAULT,
+    dedicatedChrome: {
+      ...chrome,
+      port: chromePortOrDefault(chrome.port),
+      enabled: chrome.enabled === true,
+      autoLaunch: chrome.autoLaunch === true,
+      visible: chrome.visible === true,
+    },
+  };
+  const port = normalized.dedicatedChrome.port;
+  const probeFn = typeof d.probe === "function" ? d.probe : probeDedicatedChrome;
+  const launchFn = typeof d.launch === "function" ? d.launch : launchDedicatedChrome;
+  const waitFn = typeof d.wait === "function" ? d.wait : waitForDedicatedChrome;
+  const lockFn = typeof d.withLock === "function" ? d.withLock : withOperationLock;
+  const autoLaunch =
+    options.autoLaunch === undefined
+      ? normalized.dedicatedChrome.autoLaunch
+      : options.autoLaunch === true;
+
+  if (normalized.dedicatedChrome.enabled !== true) {
+    return {
+      ok: false,
+      reused: false,
+      launched: false,
+      port,
+      reason: "dedicated_chrome_disabled",
+      error: "dedicatedChrome.enabled is false.",
+    };
+  }
+
+  let first = null;
+  try {
+    first = await probeFn(port);
+  } catch (err) {
+    first = { ok: false, port, error: String((err && err.message) || err) };
+  }
+  if (first && first.ok === true) {
+    return { ok: true, reused: true, launched: false, port, webSocketDebuggerUrl: first.webSocketDebuggerUrl };
+  }
+  if (autoLaunch !== true) {
+    return {
+      ok: false,
+      reused: false,
+      launched: false,
+      port,
+      reason: "dedicated_chrome_not_ready",
+      error: (first && first.error) || "Dedicated Chrome is not listening.",
+    };
+  }
+
+  const launchUnderLock = async () => {
+    let ready = null;
+    try {
+      ready = await probeFn(port);
+    } catch (err) {
+      ready = { ok: false, port, error: String((err && err.message) || err) };
+    }
+    if (ready && ready.ok === true) {
+      return { ok: true, reused: true, launched: false, port, webSocketDebuggerUrl: ready.webSocketDebuggerUrl };
+    }
+
+    let launchResult = null;
+    try {
+      launchResult = await launchFn(normalized);
+    } catch (err) {
+      launchResult = { ok: false, launched: false, reason: "launch_failed", error: String((err && err.message) || err) };
+    }
+    if (!launchResult || launchResult.ok !== true) {
+      return {
+        ok: false,
+        reused: false,
+        launched: false,
+        port,
+        reason: (launchResult && launchResult.reason) || "launch_failed",
+        error: (launchResult && launchResult.error) || "launch-chrome failed.",
+      };
+    }
+
+    let waited = null;
+    try {
+      waited = await waitFn(port, { timeoutMs: 15000, pollMs: 400 });
+    } catch (err) {
+      waited = { ok: false, port, error: String((err && err.message) || err) };
+    }
+    if (waited && waited.ok === true) {
+      return { ok: true, reused: false, launched: true, port, webSocketDebuggerUrl: waited.webSocketDebuggerUrl };
+    }
+    return {
+      ok: false,
+      reused: false,
+      launched: true,
+      port,
+      reason: "launch_timeout",
+      error: (waited && waited.error) || "Dedicated Chrome did not come up.",
+    };
+  };
+
+  try {
+    return await lockFn(GEMINI_DEDICATED_CHROME_LOCK_NAME, launchUnderLock);
+  } catch (err) {
+    return {
+      ok: false,
+      reused: false,
+      launched: false,
+      port,
+      reason: "lock_failed",
+      error: String((err && err.message) || err || "dedicated chrome lock failed"),
+    };
+  }
+}
+
 function parseQuotaPercent(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string" && value.trim() !== "") {
@@ -1357,7 +2134,6 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const sendScriptPath = path.join(scriptsDir, "send_gemini_prompt.js");
   const authScriptPath = path.join(scriptsDir, "authorize_gemini_bridge.js");
   const Cdp = deps.CdpClient || CdpClient;
-  const cdp = deps.cdp || new Cdp(() => getChromeWsUrl());
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
@@ -1370,6 +2146,224 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     typeof deps.authorizeBridgeViaCdp === "function"
       ? deps.authorizeBridgeViaCdp
       : authorizeBridgeViaCdp;
+
+  // --- Gemini-Bridge CLI / dedicated Chrome wiring (contract §3.2 / §3.4) ---
+  const nowDep = typeof deps.now === "function" ? deps.now : Date.now;
+  const lockDep =
+    typeof deps.withOperationLock === "function" ? deps.withOperationLock : withOperationLock;
+  const probeChromeDep =
+    typeof deps.probeDedicatedChrome === "function"
+      ? deps.probeDedicatedChrome
+      : probeDedicatedChrome;
+  const listChromePagesDep =
+    typeof deps.listDedicatedChromePages === "function"
+      ? deps.listDedicatedChromePages
+      : listDedicatedChromePages;
+  const launchChromeDep =
+    typeof deps.launchDedicatedChrome === "function"
+      ? deps.launchDedicatedChrome
+      : launchDedicatedChrome;
+  const waitChromeDep =
+    typeof deps.waitForDedicatedChrome === "function"
+      ? deps.waitForDedicatedChrome
+      : waitForDedicatedChrome;
+  const ensureChromeDep =
+    typeof deps.ensureDedicatedChrome === "function"
+      ? deps.ensureDedicatedChrome
+      : ensureDedicatedChrome;
+  const settingsDep =
+    typeof deps.getGeminiBridgeSettings === "function" ? deps.getGeminiBridgeSettings : null;
+  const getWsUrlDep = typeof deps.getWsUrl === "function" ? deps.getWsUrl : getChromeWsUrl;
+  const bridgeDeps = {
+    execFile: typeof deps.execFile === "function" ? deps.execFile : undefined,
+    cliExists: typeof deps.cliExists === "function" ? deps.cliExists : undefined,
+    platform: typeof deps.platform === "string" ? deps.platform : undefined,
+    env: deps.env && typeof deps.env === "object" ? deps.env : undefined,
+    // Opt-out switch for the shell-free python runner (keeps the cmd.exe shim).
+    ...(deps.preferShell === true ? { preferShell: true } : {}),
+  };
+  const launchDeps = {
+    execFile: bridgeDeps.execFile,
+    cliExists: bridgeDeps.cliExists,
+    platform: bridgeDeps.platform,
+    env: bridgeDeps.env,
+    ...(Number.isFinite(Number(deps.launchTimeoutMs)) && Number(deps.launchTimeoutMs) > 0
+      ? { timeoutMs: Number(deps.launchTimeoutMs) }
+      : {}),
+  };
+  const chromeDeps = {
+    probe: (port) => probeChromeForPort(port),
+    launch: (settings) => launchChromeDep(settings, launchDeps),
+    wait: waitChromeDep,
+    withLock: lockDep,
+  };
+  let chromeProbeState = null;
+  const chromeEnsureInFlight = new Map();
+  const wsUrlCache = { key: "", url: "", at: 0 };
+
+  function coerceBridgeSettings(value) {
+    const src = value && typeof value === "object" ? value : {};
+    if (src.workers && typeof src.workers === "object") return resolveGeminiBridgeSettings(src);
+    const chrome =
+      src.dedicatedChrome && typeof src.dedicatedChrome === "object" ? src.dedicatedChrome : {};
+    const defaults = GEMINI_DEDICATED_CHROME_DEFAULTS;
+    return {
+      bridgeCliPath:
+        typeof src.bridgeCliPath === "string" ? src.bridgeCliPath.trim() : GEMINI_BRIDGE_CLI_DEFAULT,
+      dedicatedChrome: {
+        enabled: typeof chrome.enabled === "boolean" ? chrome.enabled : defaults.enabled,
+        port: chromePortOrDefault(chrome.port),
+        profile: typeof chrome.profile === "string" ? chrome.profile.trim() : defaults.profile,
+        visible: typeof chrome.visible === "boolean" ? chrome.visible : defaults.visible,
+        autoLaunch:
+          typeof chrome.autoLaunch === "boolean" ? chrome.autoLaunch : defaults.autoLaunch,
+      },
+    };
+  }
+
+  function readBridgeSettings() {
+    try {
+      if (settingsDep) return coerceBridgeSettings(settingsDep());
+      return coerceBridgeSettings(loadConfigDep() || {});
+    } catch {
+      return coerceBridgeSettings({});
+    }
+  }
+
+  async function probeChromeForPort(port) {
+    let result = null;
+    try {
+      result = await probeChromeDep(port);
+    } catch (err) {
+      result = { ok: false, port: chromePortOrDefault(port), error: String((err && err.message) || err) };
+    }
+    const normalized = result && typeof result === "object" ? result : { ok: false, port };
+    chromeProbeState = {
+      ok: normalized.ok === true,
+      port: chromePortOrDefault(port),
+      webSocketDebuggerUrl: normalized.webSocketDebuggerUrl,
+      error: normalized.error,
+    };
+    return normalized;
+  }
+
+  /**
+   * Endpoint priority: CHROME_WS_URL → dedicated Chrome 9333 (enabled + alive)
+   * → the untouched DevToolsActivePort fallback. Lazy + async on purpose: the
+   * default CdpClient awaits whatever this resolver returns.
+   */
+  async function resolveGeminiWsUrl() {
+    if (process.env.CHROME_WS_URL) return process.env.CHROME_WS_URL;
+    const settings = readBridgeSettings();
+    const chrome = settings.dedicatedChrome;
+    if (chrome.enabled === true) {
+      const key = String(chrome.port);
+      const now = Number(nowDep()) || 0;
+      if (wsUrlCache.url && wsUrlCache.key === key && now - wsUrlCache.at < 5000) {
+        return wsUrlCache.url;
+      }
+      const probe = await probeChromeForPort(chrome.port);
+      if (probe && probe.ok === true && probe.webSocketDebuggerUrl) {
+        wsUrlCache.key = key;
+        wsUrlCache.url = String(probe.webSocketDebuggerUrl);
+        wsUrlCache.at = now;
+        return wsUrlCache.url;
+      }
+    }
+    return getWsUrlDep();
+  }
+
+  const cdp = deps.cdp || new Cdp(() => resolveGeminiWsUrl());
+
+  /**
+   * The dedicated-Chrome pipeline only runs when this adapter really owns it:
+   * an injected `cdp` means the caller drives CDP itself, unless it also wired
+   * at least one dedicated-Chrome dependency.
+   */
+  function chromeEnsureAllowed() {
+    if (typeof deps.ensureDedicatedChrome === "function") return true;
+    if (!deps.cdp) return true;
+    return (
+      typeof deps.probeDedicatedChrome === "function" ||
+      typeof deps.launchDedicatedChrome === "function" ||
+      typeof deps.waitForDedicatedChrome === "function" ||
+      typeof deps.getGeminiBridgeSettings === "function" ||
+      typeof deps.withOperationLock === "function"
+    );
+  }
+
+  /** After a cold start: open the Gemini app tab when the browser has none. */
+  async function openGeminiAppIfMissing(port) {
+    let pages = [];
+    try {
+      pages = await listChromePagesDep(port);
+    } catch {
+      pages = [];
+    }
+    const list = Array.isArray(pages) ? pages : [];
+    const hasGeminiPage = list.some(
+      (page) => page && typeof page.url === "string" && page.url.includes("gemini.google.com")
+    );
+    if (hasGeminiPage) return false;
+    try {
+      await cdp.send("Target.createTarget", { url: buildGeminiAppUrl(0) });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Probe, and launch only when the caller + config both allow it. */
+  async function ensureChrome({ autoLaunch = false, dryRun = false } = {}) {
+    if (!chromeEnsureAllowed()) return { ok: false, skipped: true, reason: "injected_cdp" };
+    const settings = readBridgeSettings();
+    const chrome = settings.dedicatedChrome;
+    if (chrome.enabled !== true) {
+      return {
+        ok: false,
+        skipped: true,
+        reused: false,
+        launched: false,
+        port: chrome.port,
+        reason: "dedicated_chrome_disabled",
+      };
+    }
+    const wantLaunch = autoLaunch === true && dryRun !== true && chrome.autoLaunch === true;
+    const key = `${chrome.port}|${wantLaunch ? "launch" : "probe"}`;
+    const pending = chromeEnsureInFlight.get(key);
+    if (pending) return pending;
+    const promise = (async () => {
+      try {
+        const result = await ensureChromeDep(settings, { autoLaunch: wantLaunch }, chromeDeps);
+        const out = result && typeof result === "object" ? result : { ok: false };
+        if (out.ok === true && out.launched === true) {
+          out.openedAppTab = await openGeminiAppIfMissing(chrome.port);
+        }
+        chromeProbeState = {
+          ok: out.ok === true,
+          port: chrome.port,
+          webSocketDebuggerUrl: out.webSocketDebuggerUrl,
+          error: out.error,
+        };
+        return out;
+      } catch (err) {
+        const out = {
+          ok: false,
+          reused: false,
+          launched: false,
+          port: chrome.port,
+          reason: "ensure_failed",
+          error: String((err && err.message) || err),
+        };
+        chromeProbeState = { ok: false, port: chrome.port, error: out.error };
+        return out;
+      } finally {
+        chromeEnsureInFlight.delete(key);
+      }
+    })();
+    chromeEnsureInFlight.set(key, promise);
+    return promise;
+  }
 
   function summarizeBridgeAuth(authRes, warning) {
     const src = authRes && typeof authRes === "object" ? authRes : {};
@@ -1426,12 +2420,89 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     }
   }
 
-  async function listTabs() {
+  /** Legacy CDP-only listing: no probing, no bridge CLI, no enrichment. */
+  async function listTabsRaw() {
     const result = await cdp.send("Target.getTargets");
     const infos = Array.isArray(result?.targetInfos) ? result.targetInfos : [];
     return infos
       .filter((t) => t.type === "page" && typeof t.url === "string" && t.url.includes("gemini.google.com"))
       .map((t) => ({ targetId: t.targetId, title: t.title || "", url: t.url }));
+  }
+
+  /** `--json tabs` snapshot, skipped for disabled/absent bridges. Never throws. */
+  async function bridgeTabsSnapshot() {
+    const settings = readBridgeSettings();
+    const bridgeCliPath = String(settings.bridgeCliPath || "").trim();
+    if (!bridgeCliPath) return { ok: false, available: false, tabs: [], reason: "bridge_cli_missing" };
+    if (settings.dedicatedChrome.enabled === false) {
+      return { ok: false, available: false, tabs: [], reason: "dedicated_chrome_disabled" };
+    }
+    try {
+      return await readBridgeCliTabs({ bridgeCliPath, deps: bridgeDeps, timeoutMs: 4000 });
+    } catch {
+      return { ok: false, available: false, tabs: [], reason: "bridge_cli_failed" };
+    }
+  }
+
+  function matchBridgeTabId(bridgeTabs, sessionPath, url) {
+    const list = Array.isArray(bridgeTabs) ? bridgeTabs : [];
+    if (!list.length) return null;
+    if (sessionPath) {
+      const hit = list.find((tab) => String(tab.sessionPath || "").trim() === sessionPath);
+      if (hit && hit.tabId !== undefined && hit.tabId !== null) return String(hit.tabId);
+    }
+    const base = String(url || "").split(/[?#]/)[0].replace(/\/+$/, "");
+    if (!base) return null;
+    const hit = list.find((tab) => {
+      const other = String(tab.url || "").split(/[?#]/)[0].replace(/\/+$/, "");
+      if (!other) return false;
+      return other === base || base.startsWith(other) || other.startsWith(base);
+    });
+    return hit && hit.tabId !== undefined && hit.tabId !== null ? String(hit.tabId) : null;
+  }
+
+  /**
+   * Public listing: probe-only Chrome ensure, plus `sessionPath` from the tab
+   * URL and a best-effort `bridgeTabId` from `gemini-bridge-cli --json tabs`.
+   */
+  async function listTabs(args = {}) {
+    const a = args && typeof args === "object" ? args : {};
+    await ensureChrome({
+      autoLaunch: a.autoLaunchChrome === true || a.ensureChrome === true,
+      dryRun: a.dryRun === true,
+    });
+    let tabs;
+    try {
+      tabs = await listTabsRaw();
+    } catch (err) {
+      const settings = readBridgeSettings();
+      if (settings.dedicatedChrome.enabled !== true) throw err;
+      let pages = [];
+      try {
+        pages = await listChromePagesDep(settings.dedicatedChrome.port);
+      } catch {
+        pages = [];
+      }
+      const geminiPages = (Array.isArray(pages) ? pages : []).filter(
+        (page) => page && typeof page.url === "string" && page.url.includes("gemini.google.com")
+      );
+      if (!geminiPages.length) throw err;
+      tabs = geminiPages.map((page) => ({
+        targetId: String(page.targetId || ""),
+        title: String(page.title || ""),
+        url: String(page.url || ""),
+      }));
+    }
+    if (!tabs.length) return [];
+    const snapshot = await bridgeTabsSnapshot();
+    return tabs.map((tab) => {
+      const sessionPath = deriveGeminiSessionPath(tab.url);
+      return {
+        ...tab,
+        sessionPath,
+        bridgeTabId: matchBridgeTabId(snapshot.tabs, sessionPath, tab.url),
+      };
+    });
   }
 
   async function waitForEditorReady(targetId, fallbackUrl = "", timeoutMs = 20000, { settleMs = 1200 } = {}) {
@@ -1553,7 +2624,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     }
     let tabs = [];
     try {
-      tabs = await listTabs();
+      tabs = await listTabsRaw();
     } catch {
       tabs = [];
     }
@@ -1876,9 +2947,138 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     };
   }
 
+  /**
+   * Native mid-run interruption through `gemini-bridge-cli --json steer`:
+   * no tab focus, no leases, no CDP. Never throws.
+   */
+  async function steer(args = {}) {
+    const a = args && typeof args === "object" ? args : {};
+    const prompt = typeof a.prompt === "string" ? a.prompt.trim() : "";
+    const settings = readBridgeSettings();
+    const bridgeCliPath = String(settings.bridgeCliPath || "").trim();
+    const sessionId = trimText(a.sessionId) || null;
+    const failure = (reason, error, extra = {}) => ({
+      worker: "gemini-web",
+      ok: false,
+      sent: false,
+      steered: false,
+      mode: "steer",
+      reason,
+      sessionId,
+      bridgeCliPath,
+      error,
+      ...extra,
+    });
+
+    if (!prompt) {
+      return failure("empty_prompt", "steer requires a non-empty prompt.");
+    }
+
+    let sessionPath = normalizeSessionPath(a.sessionPath);
+    if (!sessionPath && sessionId) {
+      const snapshot = await readBridgeCliTabs({
+        bridgeCliPath,
+        deps: bridgeDeps,
+        timeoutMs: 4000,
+      }).catch(() => ({ available: false, tabs: [] }));
+      if (snapshot && snapshot.available) {
+        const hit = (snapshot.tabs || []).find((tab) => String(tab.tabId) === sessionId);
+        if (hit) {
+          sessionPath = normalizeSessionPath(hit.sessionPath) || deriveGeminiSessionPath(hit.url);
+        }
+      }
+    }
+    if (!sessionPath && sessionId) sessionPath = `/app/${sessionId}`;
+
+    const outBase = { sessionPath: sessionPath || null };
+    const cid = trimText(a.cid);
+    const scope = trimText(a.scope);
+
+    if (a.dryRun === true) {
+      return {
+        worker: "gemini-web",
+        ok: true,
+        sent: false,
+        steered: false,
+        mode: "steer",
+        sessionId,
+        ...outBase,
+        bridgeCliPath,
+        exitCode: 0,
+        result: null,
+        dryRun: true,
+      };
+    }
+
+    // Raw text: the direct runner forwards it untouched, the cmd.exe path quotes it.
+    const tail = ["--json", "steer", prompt];
+    if (sessionPath) tail.push("--session-path", sessionPath);
+    if (cid) tail.push("--cid", cid);
+    if (scope) tail.push("--scope", scope);
+
+    const timeoutMs = readDuration(a.timeoutMs, 120000, 5000, 600000);
+    let result = await execBridgeCli({
+      bridgeCliPath,
+      tail,
+      deps: bridgeDeps,
+      timeoutMs,
+    });
+    let droppedForkFlags = false;
+    // `--cid` / `--scope` are fork-only extras: the Rust build binds a session by
+    // `--session-path` alone and rejects unknown flags. Retry once without them
+    // instead of failing a perfectly addressable steer.
+    if (!result.ok && (cid || scope) && /unknown argument|unexpected argument|unrecognized/i.test(String(result.stderr || ""))) {
+      const retryTail = ["--json", "steer", prompt];
+      if (sessionPath) retryTail.push("--session-path", sessionPath);
+      droppedForkFlags = true;
+      result = await execBridgeCli({
+        bridgeCliPath,
+        tail: retryTail,
+        deps: bridgeDeps,
+        timeoutMs,
+      });
+    }
+
+    if (result.reason === "bridge_cli_missing" || result.reason === "bridge_cli_not_callable") {
+      return failure(
+        "bridge_cli_missing",
+        result.error || `Bridge CLI not found at ${bridgeCliPath || "(unset)"}.`,
+        outBase
+      );
+    }
+    if (result.timedOut) {
+      return failure(
+        "steer_timeout",
+        result.error || `steer did not return within ${timeoutMs}ms.`,
+        outBase
+      );
+    }
+    if (!result.ok) {
+      return failure(
+        "steer_cli_failed",
+        result.error || "steer exited with a non-zero status.",
+        { ...outBase, ...(result.code === undefined ? {} : { exitCode: result.code }) }
+      );
+    }
+
+    return {
+      worker: "gemini-web",
+      ok: true,
+      sent: true,
+      steered: true,
+      mode: "steer",
+      sessionId,
+      ...outBase,
+      bridgeCliPath,
+      exitCode: 0,
+      ...(droppedForkFlags ? { droppedForkFlags: true } : {}),
+      result: parseJsonLoose(result.stdout),
+    };
+  }
+
   async function resolveTarget(args = {}, { forSend = false } = {}) {
     const explicitSessionId = trimText(args.sessionId);
-    const tabs = await listTabs();
+    const tabs = await listTabsRaw();
     if (args.newChat === true) {
       const opened = await openTarget(GEMINI_APP_URL);
       return {
@@ -2077,18 +3277,51 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     name: "gemini-web",
     kind: "browser-cdp",
     describe() {
-      const activePortExists = Boolean(process.env.CHROME_WS_URL) || fs.existsSync(resolveChromeActivePortPath());
+      let activePortExists = false;
+      try {
+        activePortExists = Boolean(process.env.CHROME_WS_URL) || fs.existsSync(resolveChromeActivePortPath());
+      } catch {
+        activePortExists = false;
+      }
+      const settings = readBridgeSettings();
+      const chrome = settings.dedicatedChrome;
+      const memo = readChromeProbeMemo(chrome.port);
+      const known =
+        chromeProbeState && chromeProbeState.port === chrome.port
+          ? { ok: chromeProbeState.ok, source: "session" }
+          : memo
+            ? { ok: memo.ok, source: "memo" }
+            : null;
+      const ready = known ? known.ok === true : null;
+      const bridgeCliExists = cliFileExists(settings.bridgeCliPath);
+      const available = activePortExists || ready === true;
       return {
         worker: "gemini-web",
         kind: "browser-cdp",
-        available: activePortExists,
-        note: activePortExists
-          ? "Chrome DevToolsActivePort detected; pairs with Gemini-Bridge + built-in GraphQL quota lookup."
-          : "Enable Chrome remote debugging or set CHROME_WS_URL.",
+        available,
+        note: available
+          ? "Chrome DevTools endpoint detected; pairs with Gemini-Bridge + built-in GraphQL quota lookup."
+          : "Enable Chrome remote debugging, start the dedicated Chrome, or set CHROME_WS_URL.",
+        bridgeCliPath: settings.bridgeCliPath,
+        bridgeCliExists,
+        dedicatedChrome: {
+          enabled: chrome.enabled === true,
+          port: chrome.port,
+          profile: chrome.profile,
+          visible: chrome.visible === true,
+          autoLaunch: chrome.autoLaunch === true,
+          ready,
+          readyKnown: known !== null,
+        },
       };
     },
     listTabs,
+    steer,
     async status(args = {}) {
+      await ensureChrome({
+        autoLaunch: args?.autoLaunchChrome === true || args?.ensureChrome === true,
+        dryRun: args?.dryRun === true,
+      });
       let resolved;
       try {
         resolved = await resolveTarget(args, { forSend: false });
@@ -2121,6 +3354,13 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       return { worker: "gemini-web", targetId: target.targetId, ...data, sessionId };
     },
     async send(args = {}) {
+      // Mid-run interruption must never touch target selection, leases, account
+      // switching or the baseline: short-circuit before any of that.
+      if (String((args && args.mode) || "").trim().toLowerCase() === "steer") {
+        return steer(args);
+      }
+      // Explicit dispatch may cold-start the dedicated Chrome (contract §3.3).
+      await ensureChrome({ autoLaunch: true, dryRun: args && args.dryRun === true });
       const prompt = typeof args.prompt === "string" ? args.prompt : "";
       const canRetrySelection = !(
         args.newChat === true ||

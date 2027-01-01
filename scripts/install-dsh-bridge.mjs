@@ -19,6 +19,12 @@ const dest = path.join(pluginsDir, "dsh-commander-bridge");
 fs.mkdirSync(pluginsDir, { recursive: true });
 fs.rmSync(dest, { recursive: true, force: true });
 fs.cpSync(src, dest, { recursive: true });
+// The installed bridge loads the shared board module from ./commander-board.mjs
+// (copied next to lib/index.js); the repo-relative mirrors are not available there.
+const boardModuleSrc = path.join(root, "plugin", "lib", "commander-board.mjs");
+const boardModuleDest = path.join(dest, "lib", "commander-board.mjs");
+fs.mkdirSync(path.dirname(boardModuleDest), { recursive: true });
+fs.copyFileSync(boardModuleSrc, boardModuleDest);
 
 const profileDir = path.join(dshHome, "profiles", "desktop");
 const pkgPath = path.join(profileDir, "package.json");

@@ -26,6 +26,8 @@ const sharedModules = [
   "commander-jobs.mjs",
   "commander-leases.mjs",
   "commander-trace.mjs",
+  "commander-board.mjs",
+  "git-guard.mjs",
   "api-worker.mjs",
 ];
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 import {
   resolveConfigPath,
@@ -78,6 +79,7 @@ test("resolveConfigPath honors AGENT_COMMANDER_CONFIG and default location", () 
       doubao: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
       "gemini-web": { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
       codex: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+      opencode: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
     },
   });
   assert.equal(DEFAULT_CONFIG.workers.deepseek.defaultPermission, "danger-full-access");
@@ -85,6 +87,22 @@ test("resolveConfigPath honors AGENT_COMMANDER_CONFIG and default location", () 
   assert.equal(DEFAULT_CONFIG.workers.geminiWeb.autoContinueOnToolLimit, false);
   assert.equal(DEFAULT_CONFIG.workers.geminiWeb.maxToolLimitContinues, 3);
   assert.equal(DEFAULT_CONFIG.workers.geminiWeb.judgeBeforeContinue, true);
+  assert.deepEqual(DEFAULT_CONFIG.workers.opencode, {
+    enabled: true,
+    bin: "",
+    model: "opencode-go/deepseek-v4.1-flash",
+    agent: "",
+    variant: "",
+    reasoningEffort: "",
+    format: "json",
+    timeoutMs: 600000,
+    role: "",
+    extraArgs: [],
+    env: {},
+    defaultModel: "opencode-go/deepseek-v4.1-flash",
+    defaultFormat: "json",
+    defaultAgent: "",
+  });
   assert.equal(DEFAULT_CONFIG.output.tailLimit, 1200);
   assert.equal(DEFAULT_CONFIG.output.verboseTailLimit, 4000);
   assert.equal(DEFAULT_CONFIG.wake.forceWakeAfterMs, 90000);
@@ -1006,4 +1024,340 @@ test("config lock: keeps a live foreign lock on timeout and reclaims a stale loc
       []
     );
   });
+});
+
+test("opencode worker config: defaults, save/load hot reload, validation and legacy fill", () => {
+  withTempConfig(({ file }) => {
+    const cfg = loadConfig();
+    assert.deepEqual(cfg.workers.opencode, {
+      enabled: true,
+      bin: "",
+      model: "opencode-go/deepseek-v4.1-flash",
+      agent: "",
+      variant: "",
+      reasoningEffort: "",
+      format: "json",
+      timeoutMs: 600000,
+      role: "",
+      extraArgs: [],
+      env: {},
+      defaultModel: "opencode-go/deepseek-v4.1-flash",
+      defaultFormat: "json",
+      defaultAgent: "",
+    });
+    assert.equal(cfg.policy.workers.opencode.enabled, true);
+    assert.equal(cfg.policy.workers.opencode.role, "");
+
+    const saved = saveConfig({
+      workers: {
+        opencode: {
+          bin: "D:\\Tools\\opencode\\opencode.cmd",
+          defaultModel: "opencode-go/kimi-k3",
+          defaultFormat: "raw",
+          defaultAgent: "plan",
+          timeoutMs: 120000,
+        },
+      },
+      policy: { workers: { opencode: { role: "本地侦察", promptPrefix: "OC>", promptSuffix: "<OC", enabled: false } } },
+    });
+    assert.equal(saved.workers.opencode.bin, "D:\\Tools\\opencode\\opencode.cmd");
+    assert.equal(saved.workers.opencode.model, "opencode-go/kimi-k3");
+    assert.equal(saved.workers.opencode.defaultModel, "opencode-go/kimi-k3");
+    assert.equal(saved.workers.opencode.format, "raw");
+    assert.equal(saved.workers.opencode.defaultFormat, "raw");
+    assert.equal(saved.workers.opencode.agent, "plan");
+    assert.equal(saved.workers.opencode.defaultAgent, "plan");
+    assert.equal(saved.workers.opencode.timeoutMs, 120000);
+    assert.equal(saved.policy.workers.opencode.role, "本地侦察");
+    assert.equal(saved.policy.workers.opencode.promptPrefix, "OC>");
+    assert.equal(saved.policy.workers.opencode.promptSuffix, "<OC");
+    assert.equal(saved.policy.workers.opencode.enabled, false);
+    assert.equal(fs.existsSync(file), true);
+    const reloaded = loadConfig();
+    assert.equal(reloaded.workers.opencode.defaultModel, "opencode-go/kimi-k3");
+    assert.equal(reloaded.workers.opencode.model, "opencode-go/kimi-k3");
+    assert.equal(reloaded.policy.workers.opencode.enabled, false);
+
+    // UI-facing aliases (model/agent/format/enabled/role/variant/reasoningEffort/
+    // extraArgs/env) round-trip and stay synced with canonical fields.
+    const aliasSaved = saveConfig({
+      workers: {
+        opencode: {
+          enabled: false,
+          bin: "C:\\tools\\opencode.exe",
+          model: "opencode-go/qwen4-max",
+          agent: "explore",
+          variant: "max",
+          reasoningEffort: "high",
+          format: "default",
+          timeoutMs: 90000,
+          role: "本地侦察",
+          extraArgs: ["--pure", "  ", "--print-logs"],
+          env: { OPENCODE_EXTRA: "1", DEBUG: true },
+        },
+      },
+    });
+    const ao = aliasSaved.workers.opencode;
+    assert.equal(ao.enabled, false);
+    assert.equal(ao.model, "opencode-go/qwen4-max");
+    assert.equal(ao.defaultModel, "opencode-go/qwen4-max");
+    assert.equal(ao.agent, "explore");
+    assert.equal(ao.defaultAgent, "explore");
+    assert.equal(ao.variant, "max");
+    assert.equal(ao.reasoningEffort, "high");
+    assert.equal(ao.format, "raw");
+    assert.equal(ao.defaultFormat, "raw");
+    assert.equal(ao.timeoutMs, 90000);
+    assert.equal(ao.role, "本地侦察");
+    assert.deepEqual(ao.extraArgs, ["--pure", "--print-logs"]);
+    assert.deepEqual(ao.env, { OPENCODE_EXTRA: "1", DEBUG: "true" });
+    const aliasReloaded = loadConfig();
+    assert.equal(aliasReloaded.workers.opencode.model, "opencode-go/qwen4-max");
+    assert.equal(aliasReloaded.workers.opencode.enabled, false);
+    assert.equal(aliasReloaded.workers.opencode.extraArgs.length, 2);
+    assert.equal(aliasReloaded.workers.opencode.env.DEBUG, "true");
+    // Other workers keep their defaults untouched.
+    assert.equal(reloaded.workers.codex, undefined);
+    assert.equal(reloaded.policy.workers.codex.enabled, true);
+    assert.equal(reloaded.workers.geminiWeb.maxToolLimitContinues, 3);
+  });
+
+  // Lenient mode ignores an invalid defaultFormat and keeps the default.
+  withTempConfig(({ file }) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ workers: { opencode: { defaultFormat: "yaml", timeoutMs: 5 } } }),
+      "utf8"
+    );
+    const lenient = loadConfig();
+    assert.equal(lenient.workers.opencode.defaultFormat, "json");
+    assert.equal(lenient.workers.opencode.timeoutMs, 600000);
+    assert.equal(lenient.workers.opencode.defaultModel, "opencode-go/deepseek-v4.1-flash");
+  });
+
+  // Strict save rejects invalid defaultFormat and out-of-range timeoutMs.
+  withTempConfig(() => {
+    assert.throws(() => saveConfig({ workers: { opencode: { defaultFormat: "yaml" } } }), /defaultFormat/);
+    assert.throws(() => saveConfig({ workers: { opencode: { format: "yaml" } } }), /format/);
+    assert.throws(() => saveConfig({ workers: { opencode: { timeoutMs: 10 } } }), /timeoutMs/);
+    assert.throws(() => saveConfig({ workers: { opencode: { extraArgs: "not-array" } } }), /extraArgs/);
+    assert.throws(() => saveConfig({ workers: { opencode: { env: [] } } }), /env/);
+    assert.throws(() => saveConfig({ workers: { opencode: { enabled: "yes" } } }), /enabled/);
+  });
+});
+
+test("geminiWeb bridge CLI + dedicatedChrome: defaults, legacy files, round-trip, validation, mirror parity", () => {
+  const DEDICATED_CHROME_DEFAULT = {
+    enabled: true,
+    port: 9333,
+    profile: "D:\\Tools\\gemini-chrome-profile",
+    visible: false,
+    autoLaunch: true,
+  };
+  const BRIDGE_CLI_PATH_DEFAULT =
+    "D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe";
+
+  // Defaults are present and correct, and do not disturb the pre-existing keys.
+  const webDefaults = DEFAULT_CONFIG.workers.geminiWeb;
+  assert.equal(webDefaults.bridgeCliPath, BRIDGE_CLI_PATH_DEFAULT);
+  assert.deepEqual(webDefaults.dedicatedChrome, DEDICATED_CHROME_DEFAULT);
+  assert.equal(webDefaults.autoSwitchAccount, true);
+  assert.equal(webDefaults.minQuotaPercent, 5);
+  assert.deepEqual(webDefaults.accounts, []);
+
+  // A legacy config file without the new keys still loads and picks up the new defaults.
+  withTempConfig(({ dir, file }) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        workers: {
+          geminiWeb: {
+            filterPermissionWake: false,
+            singleLineHint: false,
+            maxToolLimitContinues: 7,
+            minQuotaPercent: 11,
+            accounts: [{ id: "legacy", label: "Legacy" }],
+          },
+        },
+      }),
+      "utf8"
+    );
+    const legacy = loadConfig();
+    const gw = legacy.workers.geminiWeb;
+    assert.equal(gw.filterPermissionWake, false);
+    assert.equal(gw.singleLineHint, false);
+    assert.equal(gw.maxToolLimitContinues, 7);
+    assert.equal(gw.minQuotaPercent, 11);
+    assert.equal(gw.accounts.length, 1);
+    assert.equal(gw.bridgeCliPath, BRIDGE_CLI_PATH_DEFAULT);
+    assert.deepEqual(gw.dedicatedChrome, DEDICATED_CHROME_DEFAULT);
+    // Legacy load is non-destructive: nothing was written to disk.
+    const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(onDisk.workers.geminiWeb.bridgeCliPath, undefined);
+    assert.equal(onDisk.workers.geminiWeb.dedicatedChrome, undefined);
+  });
+
+  // New keys parse, and save/load round-trips them together with the older fields.
+  withTempConfig(({ file }) => {
+    const saved = saveConfig({
+      workers: {
+        geminiWeb: {
+          maxToolLimitContinues: 5,
+          autoSwitchAccount: false,
+          bridgeCliPath: " D:\\Tools\\bridge\\gemini-bridge-cli.cmd ",
+          dedicatedChrome: {
+            enabled: false,
+            port: 9444,
+            profile: "D:\\Tools\\other-profile",
+            visible: true,
+            autoLaunch: false,
+          },
+        },
+      },
+    });
+    const gw = saved.workers.geminiWeb;
+    assert.equal(gw.bridgeCliPath, "D:\\Tools\\bridge\\gemini-bridge-cli.cmd");
+    assert.deepEqual(gw.dedicatedChrome, {
+      enabled: false,
+      port: 9444,
+      profile: "D:\\Tools\\other-profile",
+      visible: true,
+      autoLaunch: false,
+    });
+    assert.equal(gw.maxToolLimitContinues, 5);
+    assert.equal(gw.autoSwitchAccount, false);
+
+    const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(onDisk.workers.geminiWeb.bridgeCliPath, "D:\\Tools\\bridge\\gemini-bridge-cli.cmd");
+    assert.equal(onDisk.workers.geminiWeb.dedicatedChrome.port, 9444);
+    assert.equal(onDisk.workers.geminiWeb.dedicatedChrome.visible, true);
+
+    const reloaded = loadConfig();
+    assert.equal(reloaded.workers.geminiWeb.bridgeCliPath, "D:\\Tools\\bridge\\gemini-bridge-cli.cmd");
+    assert.deepEqual(reloaded.workers.geminiWeb.dedicatedChrome, {
+      enabled: false,
+      port: 9444,
+      profile: "D:\\Tools\\other-profile",
+      visible: true,
+      autoLaunch: false,
+    });
+    assert.equal(reloaded.workers.geminiWeb.maxToolLimitContinues, 5);
+    assert.equal(reloaded.workers.opencode.defaultModel, "opencode-go/deepseek-v4.1-flash");
+  });
+
+  // A partial dedicatedChrome object keeps the untouched siblings at their defaults.
+  withTempConfig(() => {
+    const partial = saveConfig({ workers: { geminiWeb: { dedicatedChrome: { port: 9222 } } } });
+    assert.deepEqual(partial.workers.geminiWeb.dedicatedChrome, {
+      ...DEDICATED_CHROME_DEFAULT,
+      port: 9222,
+    });
+  });
+
+  // An explicitly empty bridgeCliPath / profile is allowed (it means "let the caller resolve it").
+  withTempConfig(() => {
+    const blank = saveConfig({
+      workers: { geminiWeb: { bridgeCliPath: "", dedicatedChrome: { profile: "" } } },
+    });
+    assert.equal(blank.workers.geminiWeb.bridgeCliPath, "");
+    assert.equal(blank.workers.geminiWeb.dedicatedChrome.profile, "");
+  });
+
+  // Strict mode rejects invalid port / enabled / boolean / type values with the standard message.
+  withTempConfig(() => {
+    for (const port of [0, 70000, -1, "abc", 2.5, true, null]) {
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: { port } } } }),
+        /Error: Invalid config at workers\.geminiWeb\.dedicatedChrome\.port: expected integer between 1 and 65535$/,
+        `port ${JSON.stringify(port)} should be rejected`
+      );
+    }
+    for (const enabled of ["maybe", 1, null]) {
+      assert.throws(
+        () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: { enabled } } } }),
+        /Error: Invalid config at workers\.geminiWeb\.dedicatedChrome\.enabled: expected boolean$/,
+        `enabled ${JSON.stringify(enabled)} should be rejected`
+      );
+    }
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: { visible: "no" } } } }),
+      /workers\.geminiWeb\.dedicatedChrome\.visible: expected boolean/
+    );
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: { autoLaunch: 0 } } } }),
+      /workers\.geminiWeb\.dedicatedChrome\.autoLaunch: expected boolean/
+    );
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: { profile: 42 } } } }),
+      /workers\.geminiWeb\.dedicatedChrome\.profile: expected string/
+    );
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { dedicatedChrome: "9333" } } }),
+      /workers\.geminiWeb\.dedicatedChrome: expected an object/
+    );
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { bridgeCliPath: 42 } } }),
+      /workers\.geminiWeb\.bridgeCliPath: expected string/
+    );
+    assert.throws(
+      () => saveConfig({ workers: { geminiWeb: { bridgeCliPath: ["cmd"] } } }),
+      /workers\.geminiWeb\.bridgeCliPath: expected string/
+    );
+  });
+
+  // Lenient mode falls back to the defaults instead of throwing, and keeps the valid siblings.
+  withTempConfig(({ dir, file }) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        workers: {
+          geminiWeb: {
+            bridgeCliPath: 42,
+            dedicatedChrome: {
+              enabled: "maybe",
+              port: 0,
+              profile: "D:\\Tools\\lenient-profile",
+              visible: "not-a-bool",
+              autoLaunch: false,
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const lenient = loadConfig();
+    const gw = lenient.workers.geminiWeb;
+    assert.equal(gw.bridgeCliPath, BRIDGE_CLI_PATH_DEFAULT);
+    assert.equal(gw.dedicatedChrome.enabled, true);
+    assert.equal(gw.dedicatedChrome.port, 9333);
+    assert.equal(gw.dedicatedChrome.visible, false);
+    assert.equal(gw.dedicatedChrome.profile, "D:\\Tools\\lenient-profile");
+    assert.equal(gw.dedicatedChrome.autoLaunch, false);
+  });
+
+  // A non-object dedicatedChrome in an on-disk file is ignored leniently.
+  withTempConfig(({ dir, file }) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ workers: { geminiWeb: { dedicatedChrome: 9333, bridgeCliPath: "" } } }),
+      "utf8"
+    );
+    const lenient = loadConfig();
+    assert.deepEqual(lenient.workers.geminiWeb.dedicatedChrome, DEDICATED_CHROME_DEFAULT);
+    assert.equal(lenient.workers.geminiWeb.bridgeCliPath, "");
+  });
+
+  // The two config modules must stay byte-identical mirrors.
+  const adapterConfig = fs.readFileSync(new URL("../adapters/commander-config.mjs", import.meta.url));
+  const pluginConfig = fs.readFileSync(new URL("../plugin/lib/commander-config.mjs", import.meta.url));
+  assert.equal(
+    crypto.createHash("sha256").update(adapterConfig).digest("hex"),
+    crypto.createHash("sha256").update(pluginConfig).digest("hex"),
+    "plugin/lib/commander-config.mjs must be a byte-identical mirror of adapters/commander-config.mjs"
+  );
+  assert.ok(adapterConfig.equals(pluginConfig), "adapter and plugin config buffers must be equal");
 });

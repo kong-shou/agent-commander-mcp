@@ -3,23 +3,32 @@
  * Agent Commander lifecycle hook (Antigravity plugin).
  *
  * Reads the hook event from stdin and injects pending completion notices for
- * that conversation straight into the agent context:
+ * that conversation straight into the agent context, followed by any unread
+ * board delta for worker "commander" (`<commander_board_delta>`: unread
+ * inter-agent messages, active claim changes, new revert alerts):
  *   Stop           -> {"decision":"continue","reason": ...}
  *   PreInvocation  -> {"injectSteps":[{"systemMessage":{"systemMessage": ...}}]}
  *   PostInvocation -> same + {"terminationBehavior":"force_continue"}
  *
  * Delivery protocol (P2-8): claim -> inject -> ack.
  *   1. `inboxClaimPending` atomically claims the pending events (an event
- *      already claimed by the idle-wake pump is skipped).
+ *      already claimed by the idle-wake pump is skipped). Then
+ *      `collectBoardDeltas({commit:false})` previews the board delta without
+ *      writing anything.
  *   2. The hook output is written to stdout. Only when the write callback
- *      reports success are the claims acked (deliveredAt stamped).
+ *      reports success are the claims acked (deliveredAt stamped) and
+ *      `commitBoardDeltas` marks "commander" read / persists claim+alert
+ *      seen-state.
  *   3. If building the output or writing stdout fails (EPIPE etc.), the
- *      claims are released so the next hook invocation retries them.
+ *      inbox claims are released and the board delta is NOT committed, so the
+ *      next hook invocation retries both.
  *
- * Any error fails open with `{}`. The inbox module is loaded dynamically:
- * `plugin/lib` is a generated copy that may lag behind the adapters, so the
- * hook checks for the claim-protocol exports and falls back to
- * `../../adapters/commander-inbox.mjs` when they are missing.
+ * Any error fails open with `{}`. The inbox and board modules are loaded
+ * dynamically: `plugin/lib` is a generated copy that may lag behind the
+ * adapters, so the hook checks for the required exports and falls back to
+ * `../../adapters/...` when they are missing. A broken board module only
+ * disables board injection; inbox notices keep working. Invalid hook events
+ * (unknown name, malformed input, missing conversationId) scan neither.
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,11 +61,69 @@ export async function loadInboxModule() {
   throw lastError || new Error("inbox module unavailable");
 }
 
+function isBoardModule(mod) {
+  return Boolean(
+    mod &&
+      typeof mod.collectBoardDeltas === "function" &&
+      typeof mod.commitBoardDeltas === "function"
+  );
+}
+
+/** Prefer the generated plugin/lib copy; fall back to the adapters source. */
+export async function loadBoardModule() {
+  let lastError = null;
+  for (const spec of ["../lib/commander-board.mjs", "../../adapters/commander-board.mjs"]) {
+    try {
+      const mod = await import(new URL(spec, import.meta.url).href);
+      if (isBoardModule(mod)) return mod;
+      lastError = new Error(`board module lacks delta API exports: ${spec}`);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error("board module unavailable");
+}
+
 async function resolveInbox(deps = {}) {
   const mod =
     typeof deps.loadInbox === "function" ? await deps.loadInbox() : await loadInboxModule();
   if (!isInboxModule(mod)) throw new Error("inbox module lacks claim protocol exports");
   return mod;
+}
+
+async function resolveBoard(deps = {}) {
+  if (deps.noBoard === true) return null;
+  const supplied = deps.loadBoard;
+  let mod;
+  if (typeof supplied === "function") mod = await supplied();
+  else if (supplied && typeof supplied === "object") mod = supplied;
+  else mod = await loadBoardModule();
+  if (!isBoardModule(mod)) throw new Error("board module lacks delta API exports");
+  return mod;
+}
+
+/**
+ * Preview the board delta for one hook event (commit:false, nothing written).
+ * Any failure (missing/broken board module, collect throwing, empty delta)
+ * yields null so the hook falls open to inbox-only behavior.
+ */
+async function collectBoardDelta(deps = {}) {
+  try {
+    const board = await resolveBoard(deps);
+    if (!board) return null;
+    const worker =
+      typeof deps.boardWorker === "string" && deps.boardWorker.trim()
+        ? deps.boardWorker.trim()
+        : "commander";
+    const boardOpts = deps.boardOpts && typeof deps.boardOpts === "object" ? deps.boardOpts : {};
+    const result = await board.collectBoardDeltas({ worker, ...boardOpts, commit: false });
+    if (!result || result.changed !== true) return null;
+    const text = typeof result.text === "string" ? result.text : "";
+    if (!text) return null;
+    return { board, result, text, opts: boardOpts };
+  } catch {
+    return null;
+  }
 }
 
 function claimVia(eventName) {
@@ -92,7 +159,9 @@ function safeAckAll(inbox, claims) {
 
 /**
  * Claim the pending events for one raw stdin payload and build the hook
- * output. Returns `{ out, claims, inbox, eventName, conversationId }`.
+ * output (inbox notices first, then the board delta joined by a blank line).
+ * Returns `{ out, claims, inbox, board, boardResult, boardOpts, eventName,
+ * conversationId }`.
  * Any failure releases the claims and returns an empty `out`.
  */
 export async function buildHookDelivery(rawInput, deps = {}) {
@@ -113,22 +182,43 @@ export async function buildHookDelivery(rawInput, deps = {}) {
     claims = list
       .map((ev) => ({ eventId: ev && ev.id, claimId: ev && ev.deliveryClaimId }))
       .filter((claim) => claim.eventId && claim.claimId);
-    if (!claims.length) {
+    const inboxText = claims.length ? list.map((ev) => inbox.formatInboxNotice(ev)).join("\n\n") : "";
+    // Board delta is collected after the inbox claim and fails open on its own.
+    const boardDelta = await collectBoardDelta(deps);
+    if (!claims.length && !boardDelta) {
       return { out: {}, claims: [], inbox, eventName, conversationId: cid };
     }
-    const text = list.map((ev) => inbox.formatInboxNotice(ev)).join("\n\n");
+    const text = [inboxText, boardDelta ? boardDelta.text : ""].filter(Boolean).join("\n\n");
     const out = buildOutput(eventName, text);
-    return { out, claims, inbox, eventName, conversationId: cid };
+    return {
+      out,
+      claims,
+      inbox,
+      board: boardDelta ? boardDelta.board : null,
+      boardResult: boardDelta ? boardDelta.result : null,
+      boardOpts: boardDelta ? boardDelta.opts : {},
+      eventName,
+      conversationId: cid,
+    };
   } catch {
     safeReleaseAll(inbox, claims);
     return { out: {}, claims: [] };
   }
 }
 
-/** Ack every claim after the output was injected. Best-effort, never throws. */
+/**
+ * Ack every claim and commit the board delta after the output was injected.
+ * Best-effort, never throws; the board delta is committed at most once.
+ */
 export function ackHookDelivery(delivery) {
   if (!delivery) return;
   safeAckAll(delivery.inbox, delivery.claims);
+  if (delivery.board && delivery.boardResult && !delivery.boardCommitted) {
+    delivery.boardCommitted = true;
+    try {
+      delivery.board.commitBoardDeltas(delivery.boardResult, delivery.boardOpts || {});
+    } catch {}
+  }
 }
 
 /** Release every claim after the output could not be injected. */
@@ -149,7 +239,9 @@ export function releaseHookDelivery(delivery) {
  */
 export async function runInboxHook(rawInput, deps = {}) {
   const delivery = await buildHookDelivery(rawInput, deps);
-  if (!delivery || !Array.isArray(delivery.claims) || !delivery.claims.length) {
+  const hasInboxClaims = Boolean(delivery && Array.isArray(delivery.claims) && delivery.claims.length);
+  const hasBoardDelta = Boolean(delivery && delivery.board && delivery.boardResult);
+  if (!hasInboxClaims && !hasBoardDelta) {
     return delivery && delivery.out ? delivery.out : {};
   }
   if (typeof deps.write === "function") {
@@ -200,7 +292,10 @@ async function main() {
   } catch {
     delivery = { out: {}, claims: [], inbox: null };
   }
-  const text = `${JSON.stringify(delivery.out || {})}\n`;
+  const out = delivery && delivery.out && typeof delivery.out === "object" ? delivery.out : {};
+  // Nothing to inject: zero stdout, exit 0, and no file is touched.
+  if (Object.keys(out).length === 0) return;
+  const text = `${JSON.stringify(out)}\n`;
   await new Promise((resolve) => {
     let settled = false;
     const onError = () => finish(false);

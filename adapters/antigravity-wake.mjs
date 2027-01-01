@@ -55,8 +55,11 @@ export const TOOL_LIMIT_CONTINUE_PROMPT =
   "请仅继续完成原任务中尚未完成的部分，不要重复已完成内容，也不要扩展任何未要求的新功能或优化。";
 
 const TOOL_LIMIT_ERROR_CODE_RE = /tool[_\s-]?call[_\s-]?limit|TOOL_LIMIT/i;
+// A legacy status snapshot could only prove a real limit screen via its
+// whole response tail being the notice itself — never via a longer answer
+// that merely starts with / quotes the wording.
 const TOOL_LIMIT_LEGACY_TAIL_RE =
-  /^(?:工具调用已达上限|tool call limit|you(?:'ve| have)? reached)/i;
+  /^(?:(?:工具调用(?:次数)?已达上限)(?:[，,。.！!\s]*(?:请稍后(?:再试|重试)?|请重试|请开启新对话|请开始新对话))?[。.!！\s]*|(?:tool call limit(?: reached)?|you(?:['’]ve| have) reached the tool[ -]call limit)(?:[.,!\s]*(?:please\s+)?try again later)?[.!]?\s*)$/i;
 
 function matchesToolLimitErrorCode(value, depth = 0) {
   if (value === undefined || value === null || depth > 2) return false;
@@ -113,8 +116,6 @@ export function isToolLimitSnapshot(snap) {
   ) {
     return true;
   }
-  if (snap.hasToolLimit === true) return true;
-  if (snap.state === "tool_limit" && snap.hasToolLimit !== false) return true;
   if (snap.state !== "tool_limit" || snap.hasToolLimit === false) return false;
   const tail = typeof snap.lastResponseTail === "string" ? snap.lastResponseTail.trim() : "";
   if (!tail) return false;
@@ -137,6 +138,74 @@ export function isForeignSessionSnapshot(boundSessionId, snapshot) {
   if (raw === undefined || raw === null) return true;
   const actual = String(raw).trim();
   if (!actual) return true;
+  return actual !== bound;
+}
+
+/**
+ * Doubao assigns a real conversation id only after a brand-new chat has been
+ * submitted, so a monitor armed from the send result can be bound to a
+ * *provisional* UI id:
+ *
+ *   ?viewId=101  ->  /chat/local_8f2c1d6e  ->  /chat/38463238109075714
+ *
+ * Provisional ids are deliberately limited to well-known prefixes. A random
+ * non-numeric string (e.g. a commander `conversationId` UUID) is NOT
+ * provisional, so it can never be silently accepted as another worker's chat.
+ */
+const PROVISIONAL_SESSION_ID_RE = /^(?:local|tmp|temp|pending|draft|ephemeral)[_:-]/i;
+
+export function isProvisionalSessionId(value) {
+  const id = value === undefined || value === null ? "" : String(value).trim();
+  if (!id) return false;
+  if (/^\d+$/.test(id)) return false; // settled numeric chat id
+  return PROVISIONAL_SESSION_ID_RE.test(id);
+}
+
+/**
+ * Re-bind a wake monitor from a provisional session id to the concrete id the
+ * SAME view settled on. Returns true when the monitor was re-bound.
+ *
+ * Without this, a job armed during the `local_*` window keeps a binding that
+ * can never equal `/chat/<digits>`, so `isForeignSessionSnapshot` skips every
+ * tick and the completion wake never fires.
+ */
+export function adoptPromotedSessionId(rec, snapshot) {
+  if (!rec || typeof rec !== "object") return false;
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const bound = String(rec.sessionId || "").trim();
+  const actual = String(snapshot.sessionId || "").trim();
+  if (!bound || !actual) return false;
+  if (!isProvisionalSessionId(bound)) return false;
+  if (isProvisionalSessionId(actual)) return false;
+  const boundTarget = String(rec.targetId || "").trim();
+  const actualTarget = String(snapshot.targetId || "").trim();
+  // Unknown target on either side still means "same monitor", but two known and
+  // different targets are a different surface and must stay foreign.
+  if (boundTarget && actualTarget && boundTarget !== actualTarget) return false;
+  rec.sessionId = actual;
+  if (!Array.isArray(rec.sessionAliases)) rec.sessionAliases = [];
+  if (!rec.sessionAliases.includes(bound)) rec.sessionAliases.push(bound);
+  if (rec.sessionAliases.length > 8) rec.sessionAliases.splice(0, rec.sessionAliases.length - 8);
+  return true;
+}
+
+/**
+ * True when a wake monitor is bound to a specific CDP view (targetId) and the
+ * polled snapshot reports a DIFFERENT view.
+ *
+ * This is the multi-view guard for Doubao: several `viewId` surfaces run their
+ * own streams, so a monitor must only read the view that issued the request.
+ * Unknown targetIds (older snapshots / workers that omit the field) stay
+ * trusted so this can never turn into a false "foreign" verdict alone.
+ */
+export function isForeignTargetSnapshot(boundTargetId, snapshot) {
+  const bound = String(boundTargetId || "").trim();
+  if (!bound) return false;
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const raw = snapshot.targetId;
+  if (raw === undefined || raw === null) return false;
+  const actual = String(raw).trim();
+  if (!actual) return false;
   return actual !== bound;
 }
 
@@ -572,6 +641,7 @@ export function createWakeManager(deps = {}) {
   const getState = deps.getConversationState || getConversationState;
   const resolveTransport = deps.resolveTransport || resolveWakeTransport;
   const log = deps.log || defaultLog;
+  const revertCheck = typeof deps.revertCheck === "function" ? deps.revertCheck : null;
 
   // Claim emulation over inboxGet/inboxMark for harnesses (or older shared
   // modules) that do not inject the atomic claim/ack/release functions.
@@ -689,6 +759,8 @@ export function createWakeManager(deps = {}) {
     touch:
       typeof deps.jobsTouch === "function"
         ? deps.jobsTouch
+        : typeof deps.jobsUpsert === "function"
+        ? () => null
         : typeof commanderJobs.jobsTouch === "function"
         ? commanderJobs.jobsTouch
         : null,
@@ -1783,6 +1855,17 @@ export function createWakeManager(deps = {}) {
       }
     }
 
+    // Shared battle board: verify protectedFiles before the completion notice
+    // is built so [REVERT_DETECTED] reaches the Commander in the wake preview.
+    if (revertCheck) {
+      try {
+        const revertRes = await revertCheck(rec, snapshot);
+        if (revertRes && revertRes.banner) {
+          preview = preview ? `${revertRes.banner}\n${preview}` : revertRes.banner;
+        }
+      } catch {}
+    }
+
     if (stopIfStale(rec)) return;
     traceComplete(rec, rec.timedOut ? "timeout" : status, preview || `任务结束（${status}）`, {
       exitCode,
@@ -2037,6 +2120,20 @@ export function createWakeManager(deps = {}) {
         const snapWaiting =
           snap.state === "waiting_permission" || snap.hasPendingPermission === true;
         if (rec.kind === "web" && isForeignSessionSnapshot(rec.sessionId, snap)) {
+          // A new chat navigates ?viewId=N -> /chat/local_* -> /chat/<digits>.
+          // While bound to the provisional id, promotion on the SAME view is
+          // the same conversation finally settling — re-bind and keep polling
+          // instead of treating the whole job as foreign forever.
+          if (adoptPromotedSessionId(rec, snap)) {
+            rec.finalSnapshot = snap;
+          }
+          rec.timer = schedule(tick, rec.pollMs);
+          if (rec.timer && rec.timer.unref) rec.timer.unref();
+          return;
+        }
+        // Multi-view workers (Doubao): never read another view's stream as this
+        // job's completion. Each job is bound to the view that issued it.
+        if (rec.kind === "web" && isForeignTargetSnapshot(rec.targetId, snap)) {
           rec.timer = schedule(tick, rec.pollMs);
           if (rec.timer && rec.timer.unref) rec.timer.unref();
           return;
@@ -2085,6 +2182,7 @@ export function createWakeManager(deps = {}) {
     const info = meta && typeof meta === "object" ? meta : {};
     for (const rec of records.values()) {
       if (rec.worker !== workerName) continue;
+      if (rec.superseded || rec.cancelled) continue;
       if (
         info.conversationId &&
         rec.conversationId &&
@@ -2097,7 +2195,12 @@ export function createWakeManager(deps = {}) {
         rec.sessionId &&
         String(info.sessionId).trim() !== String(rec.sessionId).trim()
       ) {
-        continue;
+        // A monitor re-bound from a provisional id (Doubao /chat/local_* ->
+        // /chat/<digits>) still answers to every id it was ever bound to, so a
+        // commander observing the settled id can retire it.
+        const probe = String(info.sessionId).trim();
+        const aliases = Array.isArray(rec.sessionAliases) ? rec.sessionAliases : [];
+        if (!aliases.some((alias) => String(alias || "").trim() === probe)) continue;
       }
       if (
         info.targetId &&
@@ -2107,13 +2210,25 @@ export function createWakeManager(deps = {}) {
         continue;
       }
       if (rec.jobId) {
-        if (!jobId || rec.jobId !== String(jobId)) continue;
+        const probe = jobId === undefined || jobId === null ? "" : String(jobId).trim();
+        const aliases = [rec.jobId, rec.adapterJobId, rec.sessionId]
+          .filter((value) => value !== undefined && value !== null && String(value).trim() !== "")
+          .map((value) => String(value).trim());
+        if (!probe || !aliases.includes(probe)) continue;
       } else if (rec.kind !== "web") {
         continue;
-      } else if (rec.sessionId && jobId && String(jobId) !== String(rec.sessionId)) {
-        continue;
+      } else if (rec.sessionId && jobId) {
+        const probe = String(jobId).trim();
+        const aliases = [rec.sessionId, rec.adapterJobId]
+          .filter((value) => value !== undefined && value !== null && String(value).trim() !== "")
+          .map((value) => String(value).trim());
+        if (!aliases.includes(probe)) continue;
       }
       rec.observed = true;
+      if (rec.timer) {
+        unschedule(rec.timer);
+        rec.timer = null;
+      }
       if (rec.pumpTimer) {
         unschedule(rec.pumpTimer);
         rec.pumpTimer = null;
@@ -2129,12 +2244,19 @@ export function createWakeManager(deps = {}) {
       key: rec.key,
       worker: rec.worker,
       jobId: rec.jobId,
+      adapterJobId: rec.adapterJobId || null,
       sessionId: rec.sessionId,
       targetId: rec.targetId,
+      urlContains: rec.urlContains,
+      cwd: rec.cwd,
       kind: rec.kind,
       armed: rec.armed,
       reason: rec.reason,
       conversationId: rec.conversationId,
+      generation: rec.generation,
+      closed: Boolean(rec.closed),
+      cancelled: Boolean(rec.cancelled),
+      superseded: Boolean(rec.superseded),
       done: rec.done,
       detected: rec.detected,
       observed: rec.observed,
@@ -2143,6 +2265,9 @@ export function createWakeManager(deps = {}) {
       eventId: rec.eventId,
       deliveryError: rec.deliveryError,
       timedOut: rec.timedOut,
+      waitingPermission: Boolean(rec.waitingPermission),
+      pollExhausted: Boolean(rec.pollExhausted),
+      leaseTtlMs: rec.leaseTtlMs,
       autoRetryCount: rec.autoRetryCount,
       toolLimitContinues: rec.toolLimitContinues,
       lastToolLimitTail: rec.lastToolLimitTail,
@@ -2155,17 +2280,68 @@ export function createWakeManager(deps = {}) {
     return rec ? publicView(rec) : null;
   }
 
+  /**
+   * Returns the send-time baseline of the best matching monitor for a worker
+   * (most recent generation first). Used by worker_wait so a task that already
+   * finished before the first poll (or one still warming up) is compared with
+   * what the page looked like before dispatch instead of wall-clock idle time.
+   */
+  function getBaseline(workerName, meta = {}) {
+    const wantedWorker = String(workerName || "").trim().toLowerCase();
+    if (!wantedWorker) return null;
+    const info = meta && typeof meta === "object" ? meta : {};
+    const trim = (value) => (value === undefined || value === null ? "" : String(value).trim());
+    let best = null;
+    for (const rec of records.values()) {
+      if (String(rec.worker || "").trim().toLowerCase() !== wantedWorker) continue;
+      if (rec.superseded || rec.cancelled) continue;
+      if (!rec.baseline) continue;
+      if (info.conversationId && rec.conversationId && trim(info.conversationId) !== trim(rec.conversationId)) {
+        continue;
+      }
+      if (info.sessionId && rec.sessionId && trim(info.sessionId) !== trim(rec.sessionId)) {
+        continue;
+      }
+      if (info.targetId && rec.targetId && trim(info.targetId) !== trim(rec.targetId)) {
+        continue;
+      }
+      const probe = trim(info.jobId);
+      if (probe) {
+        const aliases = [rec.jobId, rec.adapterJobId, rec.sessionId]
+          .map(trim)
+          .filter(Boolean);
+        if (aliases.length && !aliases.includes(probe)) continue;
+      }
+      if (!best || (Number(rec.generation) || 0) >= (Number(best.generation) || 0)) {
+        best = rec;
+      }
+    }
+    if (!best) return null;
+    try {
+      return JSON.parse(JSON.stringify(best.baseline));
+    } catch {
+      return best.baseline;
+    }
+  }
+
   function describe() {
     return Array.from(records.values()).map(publicView);
   }
 
   function close() {
     for (const rec of records.values()) {
-      if (rec.timer) unschedule(rec.timer);
-      if (rec.pumpTimer) unschedule(rec.pumpTimer);
+      if (rec.timer) {
+        unschedule(rec.timer);
+        rec.timer = null;
+      }
+      if (rec.pumpTimer) {
+        unschedule(rec.pumpTimer);
+        rec.pumpTimer = null;
+      }
+      rec.closed = true;
       rec.done = true;
     }
   }
 
-  return { arm, observe, get, describe, close };
+  return { arm, observe, get, describe, getBaseline, close };
 }

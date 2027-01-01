@@ -18,7 +18,7 @@ import path from "node:path";
 
 const MAX_POLICY_PROMPT_CHARS = 4000;
 const MAX_POLICY_ROLE_CHARS = 80;
-const POLICY_WORKER_NAMES = ["deepseek", "doubao", "gemini-web", "codex"];
+const POLICY_WORKER_NAMES = ["deepseek", "doubao", "gemini-web", "codex", "opencode"];
 const REASONING_EFFORT_VALUES = new Set(["", "low", "medium", "high"]);
 
 const RAW_DEFAULT_CONFIG = {
@@ -78,6 +78,30 @@ const RAW_DEFAULT_CONFIG = {
       candidateAccounts: [],
       minQuotaPercent: 5,
       autoSwitchAccount: true,
+      bridgeCliPath: "D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe",
+      dedicatedChrome: {
+        enabled: true,
+        port: 9333,
+        profile: "D:\\Tools\\gemini-chrome-profile",
+        visible: false,
+        autoLaunch: true,
+      },
+    },
+    opencode: {
+      enabled: true,
+      bin: "",
+      model: "opencode-go/deepseek-v4.1-flash",
+      agent: "",
+      variant: "",
+      reasoningEffort: "",
+      format: "json",
+      timeoutMs: 600000,
+      role: "",
+      extraArgs: [],
+      env: {},
+      defaultModel: "opencode-go/deepseek-v4.1-flash",
+      defaultFormat: "json",
+      defaultAgent: "",
     },
   },
   policy: {
@@ -88,12 +112,23 @@ const RAW_DEFAULT_CONFIG = {
       doubao: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
       "gemini-web": { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
       codex: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+      opencode: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
     },
   },
   output: {
     compactDefault: true,
     tailLimit: 1200,
     verboseTailLimit: 4000,
+  },
+  board: {
+    // null = auto: git guard turns on only when the repo has protected files
+    // or other running tasks (see shouldEnableGitGuard in git-guard.mjs).
+    gitGuard: null,
+    registryPath: "",
+    backupRetentionDays: 7,
+    maxBackups: 20,
+    keepDone: 10,
+    staleRunningDays: 7,
   },
   wake: {
     enabled: true,
@@ -545,6 +580,237 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         "workers.geminiWeb.autoSwitchAccount",
         strict
       );
+      dst.bridgeCliPath = readString(
+        src,
+        "bridgeCliPath",
+        dst.bridgeCliPath,
+        "workers.geminiWeb.bridgeCliPath",
+        { allowEmpty: true },
+        strict
+      );
+      const dedicatedChrome = readObjectField(
+        src,
+        "dedicatedChrome",
+        "workers.geminiWeb.dedicatedChrome",
+        strict
+      );
+      if (dedicatedChrome) {
+        const d = dedicatedChrome;
+        const dstDc = dst.dedicatedChrome;
+        dstDc.enabled = readBool(
+          d,
+          "enabled",
+          dstDc.enabled,
+          "workers.geminiWeb.dedicatedChrome.enabled",
+          strict
+        );
+        dstDc.port = readInt(
+          d,
+          "port",
+          dstDc.port,
+          "workers.geminiWeb.dedicatedChrome.port",
+          { min: 1, max: 65535 },
+          strict
+        );
+        dstDc.profile = readString(
+          d,
+          "profile",
+          dstDc.profile,
+          "workers.geminiWeb.dedicatedChrome.profile",
+          { allowEmpty: true },
+          strict
+        );
+        dstDc.visible = readBool(
+          d,
+          "visible",
+          dstDc.visible,
+          "workers.geminiWeb.dedicatedChrome.visible",
+          strict
+        );
+        dstDc.autoLaunch = readBool(
+          d,
+          "autoLaunch",
+          dstDc.autoLaunch,
+          "workers.geminiWeb.dedicatedChrome.autoLaunch",
+          strict
+        );
+      }
+    }
+    const opencode = readObjectField(workers, "opencode", "workers.opencode", strict);
+    if (opencode) {
+      const src = opencode;
+      const dst = out.workers.opencode;
+      dst.enabled = readBool(src, "enabled", dst.enabled, "workers.opencode.enabled", strict);
+      dst.bin = readString(
+        src,
+        "bin",
+        dst.bin,
+        "workers.opencode.bin",
+        { allowEmpty: true },
+        strict
+      );
+
+      // model / defaultModel are aliases and stay in sync.
+      const modelPrimary = readString(
+        src,
+        "model",
+        "",
+        "workers.opencode.model",
+        { allowEmpty: true },
+        strict
+      );
+      const modelAlias = readString(
+        src,
+        "defaultModel",
+        "",
+        "workers.opencode.defaultModel",
+        { allowEmpty: true },
+        strict
+      );
+      const chosenModel = modelPrimary || modelAlias || dst.model;
+      dst.model = chosenModel;
+      dst.defaultModel = chosenModel;
+
+      // agent / defaultAgent are aliases; an explicit non-empty `agent` wins.
+      const hasAgent = Object.prototype.hasOwnProperty.call(src, "agent") && src.agent !== undefined;
+      const hasDefaultAgent =
+        Object.prototype.hasOwnProperty.call(src, "defaultAgent") && src.defaultAgent !== undefined;
+      if (hasAgent || hasDefaultAgent) {
+        const agentValue = hasAgent
+          ? readString(
+              src,
+              "agent",
+              "",
+              "workers.opencode.agent",
+              { allowEmpty: true, maxLength: 120 },
+              strict
+            )
+          : "";
+        const defaultAgentValue = hasDefaultAgent
+          ? readString(
+              src,
+              "defaultAgent",
+              "",
+              "workers.opencode.defaultAgent",
+              { allowEmpty: true, maxLength: 120 },
+              strict
+            )
+          : "";
+        let chosenAgent = agentValue || defaultAgentValue;
+        if (hasAgent && agentValue === "" && hasDefaultAgent && defaultAgentValue === "") {
+          chosenAgent = "";
+        }
+        if (chosenAgent === "" && hasAgent && !hasDefaultAgent) {
+          // explicit clear through the UI-facing alias
+          chosenAgent = "";
+        }
+        dst.agent = chosenAgent;
+        dst.defaultAgent = chosenAgent;
+      }
+
+      dst.variant = readString(
+        src,
+        "variant",
+        dst.variant,
+        "workers.opencode.variant",
+        { allowEmpty: true, maxLength: 60 },
+        strict
+      );
+      dst.reasoningEffort = readString(
+        src,
+        "reasoningEffort",
+        dst.reasoningEffort,
+        "workers.opencode.reasoningEffort",
+        { allowEmpty: true, maxLength: 60 },
+        strict
+      );
+
+      // format / defaultFormat are aliases normalized to "json" or "raw".
+      const hasFormat = Object.prototype.hasOwnProperty.call(src, "format") && src.format !== undefined;
+      const hasDefaultFormat =
+        Object.prototype.hasOwnProperty.call(src, "defaultFormat") &&
+        src.defaultFormat !== undefined;
+      if (hasFormat || hasDefaultFormat) {
+        const formatField = hasFormat ? "workers.opencode.format" : "workers.opencode.defaultFormat";
+        const rawFormat = hasFormat
+          ? readString(src, "format", dst.format, formatField, { allowEmpty: true }, strict)
+          : readString(src, "defaultFormat", dst.defaultFormat, formatField, { allowEmpty: true }, strict);
+        let normalizedFormat = rawFormat.toLowerCase();
+        if (!normalizedFormat) normalizedFormat = dst.format || "json";
+        if (
+          normalizedFormat === "default" ||
+          normalizedFormat === "raw" ||
+          normalizedFormat === "text" ||
+          normalizedFormat === "plain"
+        ) {
+          normalizedFormat = "raw";
+        }
+        if (normalizedFormat !== "json" && normalizedFormat !== "raw") {
+          if (strict) {
+            throw configError(formatField, 'expected "json", "raw", or "default"');
+          }
+          normalizedFormat = dst.format || "json";
+        }
+        dst.format = normalizedFormat;
+        dst.defaultFormat = normalizedFormat;
+      }
+
+      dst.timeoutMs = readInt(
+        src,
+        "timeoutMs",
+        dst.timeoutMs,
+        "workers.opencode.timeoutMs",
+        { min: 1000, max: 3600000 },
+        strict
+      );
+
+      dst.role = readString(
+        src,
+        "role",
+        dst.role,
+        "workers.opencode.role",
+        { allowEmpty: true, maxLength: 200 },
+        strict
+      );
+
+      if (Object.prototype.hasOwnProperty.call(src, "extraArgs") && src.extraArgs !== undefined) {
+        if (!Array.isArray(src.extraArgs)) {
+          if (strict) {
+            throw configError("workers.opencode.extraArgs", "expected an array of strings");
+          }
+        } else {
+          const cleaned = [];
+          for (const item of src.extraArgs) {
+            if (typeof item !== "string") {
+              if (strict) {
+                throw configError("workers.opencode.extraArgs", "expected an array of strings");
+              }
+              continue;
+            }
+            const arg = item.trim();
+            if (arg) cleaned.push(arg);
+          }
+          dst.extraArgs = cleaned;
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(src, "env") && src.env !== undefined) {
+        if (!isPlainObject(src.env)) {
+          if (strict) {
+            throw configError("workers.opencode.env", "expected an object of string values");
+          }
+        } else {
+          const envOut = {};
+          for (const [key, value] of Object.entries(src.env)) {
+            if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+              envOut[key] = String(value);
+            } else if (strict) {
+              throw configError(`workers.opencode.env.${key}`, "expected string value");
+            }
+          }
+          dst.env = envOut;
+        }
+      }
     }
   }
 
@@ -633,6 +899,45 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
       dst.forceWakeAfterMs,
       "wake.forceWakeAfterMs",
       { min: 0, max: 86400000 },
+      strict
+    );
+  }
+
+  const board = readObjectField(input, "board", "board", strict);
+  if (board) {
+    const src = board;
+    const dst = out.board;
+    if (Object.prototype.hasOwnProperty.call(src, "gitGuard")) {
+      if (src.gitGuard === null) dst.gitGuard = null;
+      else if (typeof src.gitGuard === "boolean") dst.gitGuard = src.gitGuard;
+      else if (strict) {
+        throw configError("board.gitGuard", "expected boolean or null (null = auto)");
+      }
+    }
+    dst.registryPath = readString(
+      src,
+      "registryPath",
+      dst.registryPath,
+      "board.registryPath",
+      { allowEmpty: true },
+      strict
+    );
+    dst.backupRetentionDays = readInt(
+      src,
+      "backupRetentionDays",
+      dst.backupRetentionDays,
+      "board.backupRetentionDays",
+      { min: 0, max: 3650 },
+      strict
+    );
+    dst.maxBackups = readInt(src, "maxBackups", dst.maxBackups, "board.maxBackups", { min: 0, max: 1000 }, strict);
+    dst.keepDone = readInt(src, "keepDone", dst.keepDone, "board.keepDone", { min: 0, max: 1000 }, strict);
+    dst.staleRunningDays = readInt(
+      src,
+      "staleRunningDays",
+      dst.staleRunningDays,
+      "board.staleRunningDays",
+      { min: 0, max: 3650 },
       strict
     );
   }
@@ -933,7 +1238,19 @@ function writeConfigAtomic(file, config) {
     }
     throw err;
   }
-  cache = { file: null, stamp: null, config: null };
+  // Seed last-known-good from the write that just succeeded: if the file is
+  // corrupted externally before the next loadConfig, that call can still fall
+  // back to this valid snapshot while saveConfig refuses to overwrite it.
+  try {
+    const stat = fs.statSync(file);
+    cache = {
+      file,
+      stamp: `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.ino ?? ""}`,
+      config: deepClone(config),
+    };
+  } catch {
+    cache = { file: null, stamp: null, config: null };
+  }
 }
 
 export function loadConfig(env = process.env) {
@@ -1031,6 +1348,7 @@ function normalizeWorkerName(workerName) {
   const key = String(workerName || "").trim().toLowerCase();
   if (key === "gemini") return "gemini-web";
   if (key === "dsh") return "deepseek";
+  if (key === "oc") return "opencode";
   return key;
 }
 

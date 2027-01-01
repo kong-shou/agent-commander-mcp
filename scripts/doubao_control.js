@@ -6,6 +6,7 @@ async (action, args = {}) => {
       projects: "workspaces",
       create_project: "create_workspace",
       open_project: "open_workspace",
+      views: "tabs",
     };
     const act = aliasMap[rawAction] || rawAction;
     const txt = (el) => ((el && (el.innerText || el.textContent)) || "").trim();
@@ -39,6 +40,17 @@ async (action, args = {}) => {
     const parseWorkspaceId = (href = location.href) => {
       const m = String(href || "").match(/\/chat\/workspace\/(\d+)(?:[/?#]|$)/);
       return m ? m[1] : null;
+    };
+    // Multi-view surfaces carry their identity in `?viewId=101` (seen on
+    // doubao-launcher/chat). Never throws on odd hrefs.
+    const parseViewId = (href = location.href) => {
+      const m = String(href || "").match(/[?&#]viewId=([^&#\s]+)/i);
+      if (!m) return null;
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
     };
     const isPlainChatPath = () => {
       try {
@@ -209,10 +221,39 @@ async (action, args = {}) => {
       }
     };
 
-    const findEditor = () =>
-      document.querySelector(
-        '.ProseMirror[contenteditable="true"], .ProseMirror, [data-testid="chat_input_input"]'
-      );
+    // Shared editor contract with send_doubao_prompt.js / check_doubao_status.js:
+    // only provably editable nodes qualify, composer subtree first. The plain
+    // wrapper `[data-testid="chat_input_input"]` must never be returned here, or
+    // every control action reports editor ready on a non-writable container.
+    const EDITOR_SELECTORS = [
+      '[data-testid="chat_input"] .ProseMirror',
+      '[data-testid="chat_input"] [contenteditable="true"]',
+      '[data-testid="chat_input"] textarea',
+      '.ProseMirror[contenteditable="true"]',
+      '.ProseMirror',
+      'textarea',
+      '[contenteditable="true"]',
+    ];
+    const isEditableNode = (el) => {
+      if (!el) return false;
+      if (String(el.tagName || "").toUpperCase() === "TEXTAREA") return true;
+      if (el.isContentEditable === true) return true;
+      if (typeof el.getAttribute !== "function") return true;
+      return String(el.getAttribute("contenteditable") || "").toLowerCase() === "true";
+    };
+    const resolveEditor = () => {
+      for (const selector of EDITOR_SELECTORS) {
+        let node = null;
+        try {
+          node = document.querySelector(selector);
+        } catch {
+          node = null;
+        }
+        if (node && isEditableNode(node)) return { editor: node, selector };
+      }
+      return { editor: null, selector: null };
+    };
+    const findEditor = () => resolveEditor().editor;
     const waitForEditor = async (timeoutMs = 6000) =>
       Boolean(await waitFor(() => findEditor(), timeoutMs, 120));
 
@@ -278,15 +319,69 @@ async (action, args = {}) => {
       el.dispatchEvent(new Event("change", { bubbles: true }));
     };
 
+    const CREATE_TRIGGER_SELECTORS = [
+      '[data-testid="conversation-list-v2-project-create-menu-trigger"]',
+      '[data-testid="conversation-list-v2-project-empty-create-blank"]',
+      // Semantic fallback: reachable even when the project section mounts late
+      // or the testid is renamed per client build.
+      '[data-testid="project-grouped-section"] button[aria-label="新建项目"]',
+    ];
+    const triggerHitKey = (selector) => {
+      if (selector.includes("menu-trigger")) return "menuTrigger";
+      if (selector.includes("empty-create-blank")) return "emptyCreate";
+      if (selector.includes("aria-label")) return "ariaNewProject";
+      return selector;
+    };
+    const findCreateTrigger = () => {
+      const hits = { menuTrigger: 0, emptyCreate: 0, ariaNewProject: 0 };
+      for (const selector of CREATE_TRIGGER_SELECTORS) {
+        let node = null;
+        try {
+          node = document.querySelector(selector);
+        } catch {
+          node = null;
+        }
+        if (!node) continue;
+        hits[triggerHitKey(selector)] = 1;
+        const disabledAttr =
+          typeof node.getAttribute === "function" ? node.getAttribute("aria-disabled") : "";
+        const disabled =
+          String(disabledAttr || "").toLowerCase() === "true" || node.disabled === true;
+        if (!disabled) return { trigger: node, selector, hits };
+      }
+      return { trigger: null, selector: null, hits };
+    };
+    const probeScene = () => {
+      const url = String(location.href || "");
+      let sidebarVisible = false;
+      try {
+        sidebarVisible = Boolean(
+          document.querySelector('[data-testid="project-grouped-section"]') ||
+            document.querySelector('[data-testid="conversation-list-v2"]') ||
+            document.querySelectorAll('section[data-testid="project-grouped-section"]').length
+        );
+      } catch {
+        sidebarVisible = false;
+      }
+      return { url, sidebarVisible };
+    };
+    const candidateList = (projects) =>
+      (Array.isArray(projects) ? projects : []).slice(0, 20).map((p) => ({
+        workspaceId: p.projectId,
+        projectId: p.projectId,
+        title: p.name,
+      }));
+
     const createWorkspace = async (opts) => {
       const dirPath = String(opts.path || opts.cwd || "").trim();
       if (!dirPath) return { ok: false, error: "missing_path" };
       const forceCreate = opts.forceCreate === true;
       const title = String(opts.title || opts.name || "").trim();
       const targetNorm = normalizePath(dirPath);
+      const projects = collectProjects();
 
       if (!forceCreate) {
-        const existing = collectProjects().find((p) =>
+        const existing = projects.find((p) =>
           p.folders.some((f) => normalizePath(f.workspace) === targetNorm)
         );
         if (existing) {
@@ -301,12 +396,50 @@ async (action, args = {}) => {
             name: existing.name,
           };
         }
+
+        // P0-2: with zero folder/workspace bindings on the list we cannot prove
+        // the project is missing, so opening the create dialog would manufacture
+        // a duplicate project. Report the precise, actionable error instead.
+        const hasPathBindings = projects.some((p) => {
+          const folders = Array.isArray(p.folders) ? p.folders : [];
+          if (folders.some((f) => String((f && f.workspace) || "").trim())) return true;
+          return Boolean(String(p.workspacePath || "").trim());
+        });
+        if (projects.length > 0 && !hasPathBindings) {
+          const scene = probeScene();
+          return {
+            ok: false,
+            error: "workspace_path_unavailable",
+            workspace: dirPath,
+            path: dirPath,
+            projectCount: projects.length,
+            candidates: candidateList(projects),
+            url: scene.url,
+            sidebarVisible: scene.sidebarVisible,
+            hint:
+              "Project list exposes no folder/workspace bindings; refusing to create a duplicate project. Pass workspaceId directly, set forceCreate:true to create anyway, or wait for the project list to render folders.",
+          };
+        }
       }
 
-      const trigger =
-        document.querySelector('[data-testid="conversation-list-v2-project-create-menu-trigger"]') ||
-        document.querySelector('[data-testid="conversation-list-v2-project-empty-create-blank"]');
-      if (!trigger) return { ok: false, error: "create_trigger_not_found" };
+      // P0-2: the create trigger mounts asynchronously in the real client, so
+      // poll (with a semantic aria-label fallback) before giving up.
+      const readyTrigger = await waitFor(() => findCreateTrigger().trigger, 7000, 120);
+      const triggerInfo = findCreateTrigger();
+      const trigger = readyTrigger || triggerInfo.trigger;
+      if (!trigger) {
+        const scene = probeScene();
+        return {
+          ok: false,
+          error: "create_trigger_not_found",
+          selectorHits: triggerInfo.hits,
+          triggerSelectors: CREATE_TRIGGER_SELECTORS.slice(),
+          sidebarVisible: scene.sidebarVisible,
+          url: scene.url,
+          waitedMs: 7000,
+          candidates: candidateList(projects),
+        };
+      }
       try {
         trigger.click();
       } catch (err) {
@@ -827,12 +960,54 @@ async (action, args = {}) => {
       return await openConversation(A);
     }
     if (act === "tabs") {
+      // Compact per-view identity + editor health. `tabs`/`views` never
+      // navigate: they only report where this view is and whether its editor
+      // is really mounted (a canvas-only guidance page reports false).
+      const probeSelectors = [
+        '[data-testid="chat_input"] .ProseMirror',
+        '[data-testid="chat_input"] [contenteditable="true"]',
+        '[data-testid="chat_input"] textarea',
+        'textarea',
+        '[contenteditable="true"]',
+      ];
+      let editor = null;
+      for (const selector of probeSelectors) {
+        let node = null;
+        try {
+          node = document.querySelector(selector);
+        } catch {
+          node = null;
+        }
+        if (node) {
+          editor = node;
+          break;
+        }
+      }
+      const editorEditable = Boolean(
+        editor &&
+          (String(editor.tagName || "").toUpperCase() === "TEXTAREA" ||
+            editor.isContentEditable === true ||
+            String(editor.getAttribute("contenteditable") || "").toLowerCase() === "true")
+      );
+      let textboxReady = false;
+      if (editorEditable) {
+        try {
+          textboxReady =
+            isVisible(editor) && !editor.disabled && editor.readOnly !== true;
+        } catch {
+          textboxReady = false;
+        }
+      }
       return {
         ok: true,
         url: location.href,
         title: document.title || "",
+        viewId: parseViewId(location.href),
         sessionId: parseSessionId(location.href),
         workspaceId: parseWorkspaceId(location.href),
+        editorEditable,
+        textboxReady,
+        state: textboxReady ? "ready" : "editor_unavailable",
       };
     }
     return { ok: false, error: "unknown_action", action: rawAction };

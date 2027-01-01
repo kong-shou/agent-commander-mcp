@@ -52,11 +52,18 @@ function withTempEnv(prefix, fn) {
     inbox: process.env.AGENT_COMMANDER_INBOX,
     trace: process.env.AGENT_COMMANDER_TRACE,
     leases: process.env.AGENT_COMMANDER_LEASES,
+    boardRegistry: process.env.COMMANDER_BOARD_REGISTRY,
+    boardHookState: process.env.COMMANDER_BOARD_HOOK_STATE,
+    boardWorker: process.env.COMMANDER_BOARD_WORKER,
   };
   process.env.AGENT_COMMANDER_JOBS = jobsFile;
   process.env.AGENT_COMMANDER_INBOX = inboxFile;
   process.env.AGENT_COMMANDER_TRACE = traceFile;
   process.env.AGENT_COMMANDER_LEASES = leasesFile;
+  // Keep the inbox-hook tests off the user's real board registry/state.
+  delete process.env.COMMANDER_BOARD_REGISTRY;
+  delete process.env.COMMANDER_BOARD_HOOK_STATE;
+  delete process.env.COMMANDER_BOARD_WORKER;
   return Promise.resolve()
     .then(() => fn({ dir, jobsFile, inboxFile, traceFile, leasesFile }))
     .finally(() => {
@@ -65,6 +72,9 @@ function withTempEnv(prefix, fn) {
         ["AGENT_COMMANDER_INBOX", saved.inbox],
         ["AGENT_COMMANDER_TRACE", saved.trace],
         ["AGENT_COMMANDER_LEASES", saved.leases],
+        ["COMMANDER_BOARD_REGISTRY", saved.boardRegistry],
+        ["COMMANDER_BOARD_HOOK_STATE", saved.boardHookState],
+        ["COMMANDER_BOARD_WORKER", saved.boardWorker],
       ]) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;

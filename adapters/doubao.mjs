@@ -3,11 +3,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CdpClient, evalInTarget, readScript } from "./gemini-web.mjs";
+import { isProvisionalSessionId } from "./antigravity-wake.mjs";
 import { loadConfig } from "./commander-config.mjs";
-import { withOperationLock } from "./commander-leases.mjs";
+import {
+  withOperationLock,
+  listActiveLeases,
+  isLeasedByOther,
+  acquireLease,
+  releaseLease,
+  doubaoViewLeaseKeys,
+  findDoubaoViewLease,
+  viewOperationLockName,
+} from "./commander-leases.mjs";
 
 const DEFAULT_DOUBAO_PORT = 9223;
 const DEFAULT_DOUBAO_EXE = "D:\\Doubao\\app\\Doubao.exe";
+
+/**
+ * Operation-lock namespaces. DOM work is locked PER VIEW
+ * (`doubao-view:<targetId>`) so concurrent views dispatch/probe in parallel;
+ * only CDP launch/restart keeps a global lock (`doubao-cdp-launch`).
+ */
+export const DOUBAO_VIEW_LOCK_NAMESPACE = "doubao-view";
+export const DOUBAO_GLOBAL_LOCK_NAMESPACE = "doubao-cdp-launch";
 
 export const DOUBAO_ACTIONS = [
   "workspaces",
@@ -24,7 +42,16 @@ export const DOUBAO_ACTION_ALIASES = {
   projects: "workspaces",
   create_project: "create_workspace",
   open_project: "open_workspace",
+  views: "tabs",
 };
+
+/** Control actions that change the view's route/chat and must respect leases. */
+export const DOUBAO_MUTATING_CONTROL_ACTIONS = [
+  "new_chat",
+  "open_conversation",
+  "open_workspace",
+  "create_workspace",
+];
 
 const DOUBAO_EXCLUDED_URL_PATTERNS = [
   /doubao-background/i,
@@ -35,9 +62,53 @@ const DOUBAO_EXCLUDED_URL_PATTERNS = [
   /^about:blank/i,
 ];
 
+/**
+ * A launcher page hosting a real chat surface is NOT a helper page. Live probe
+ * (CDP 9223, 2027-01-01) showed the only editable Doubao surface as
+ * `doubao://doubao-launcher/chat?viewId=101`, while `doubao-chat/chat` was a
+ * canvas-only guidance page whose `[data-testid="chat_input"]` had zero
+ * contenteditable descendants (`editorEditable: false`).
+ */
+const DOUBAO_LAUNCHER_CHAT_PATH_RE = /\/(?:chat|conversation)(?:[/?#]|$)/i;
+const DOUBAO_VIEW_ID_RE = /[?&#]viewId=([^&#\s]+)/i;
+
+/** Extract the `viewId` query/fragment parameter of a Doubao view URL. */
+export function parseDoubaoViewId(url) {
+  const value = String(url || "");
+  const match = DOUBAO_VIEW_ID_RE.exec(value);
+  if (!match) return "";
+  const raw = String(match[1] || "").trim();
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function isExcludedDoubaoPage(url) {
   const value = String(url || "");
+  const launcherChat =
+    /doubao-launcher/i.test(value) &&
+    (DOUBAO_LAUNCHER_CHAT_PATH_RE.test(value) || Boolean(parseDoubaoViewId(value)));
+  if (launcherChat) return false;
   return DOUBAO_EXCLUDED_URL_PATTERNS.some((re) => re.test(value));
+}
+
+/**
+ * True when a page target really is a Doubao chat/view surface (and not a
+ * background/preheat/iframe/devtools helper page).
+ */
+export function isDoubaoChatViewUrl(url) {
+  const value = String(url || "").trim();
+  if (!value) return false;
+  if (isExcludedDoubaoPage(value)) return false;
+  return (
+    /doubao-chat/i.test(value) ||
+    /doubao\.com\/(?:chat|workspace|project)(?:[/?#]|$)/i.test(value) ||
+    /^(?:doubao|chrome):\/\//i.test(value) ||
+    /doubao|豆包/i.test(value)
+  );
 }
 
 /**
@@ -76,6 +147,317 @@ export function pickDoubaoTarget(tabs, opts = {}) {
       /doubao|豆包/i.test(`${t.url || ""} ${t.title || ""}`)
   );
   return chatScheme || webChat || doubaoScheme || eligible[0] || null;
+}
+
+function trimId(value) {
+  return String(value === undefined || value === null ? "" : value).trim();
+}
+
+function idSet(value) {
+  if (value === undefined || value === null) return new Set();
+  const items = Array.isArray(value) ? value : [value];
+  return new Set(items.map(trimId).filter(Boolean));
+}
+
+/**
+ * Normalize one CDP page target plus an optional health probe into the compact
+ * multi-view record used by `doubao_control(action="tabs")` and the dispatch
+ * picker.
+ *
+ * Fields: targetId, viewId, url, title, state, editorEditable, textboxReady,
+ * sessionId, workspaceId, leased, healthy/healthReason.
+ */
+export function normalizeDoubaoView(tab, extra = {}) {
+  const source = tab && typeof tab === "object" ? tab : {};
+  const health =
+    extra.health && typeof extra.health === "object" && extra.health.ok !== false
+      ? extra.health
+      : null;
+  const probeFailed = Boolean(
+    extra.health && typeof extra.health === "object" && extra.health.ok === false
+  );
+  const targetId = trimId(source.targetId || extra.targetId);
+  const url = trimId((health && health.url) || source.url);
+  const viewId = trimId(source.viewId || extra.viewId || parseDoubaoViewId(url));
+  const sessionId = trimId(
+    (health && health.sessionId) || source.sessionId || extra.sessionId
+  );
+  const workspaceId = trimId(
+    (health && health.workspaceId) || source.workspaceId || extra.workspaceId
+  );
+  const state = trimId(
+    (health && health.state) || source.state || (probeFailed ? "probe_failed" : "")
+  );
+  const textboxReady =
+    health && health.textboxReady !== undefined
+      ? health.textboxReady === true
+      : extra.textboxReady !== undefined
+      ? extra.textboxReady === true
+      : null;
+  const editorEditable =
+    health && health.editorEditable !== undefined
+      ? health.editorEditable === true
+      : extra.editorEditable !== undefined
+      ? extra.editorEditable === true
+      : null;
+  const lease =
+    extra.lease && typeof extra.lease === "object" ? extra.lease : null;
+  const view = {
+    targetId,
+    viewId,
+    url,
+    title: trimId(source.title || (health && health.title)),
+    state,
+    editorEditable,
+    textboxReady,
+    sessionId,
+    workspaceId,
+    leased: Boolean(lease) || extra.leased === true,
+    healthProbed: Boolean(health) || probeFailed,
+  };
+  if (lease) {
+    const owner = trimId(lease.conversationId);
+    const jobKey = trimId(lease.jobKey);
+    if (owner) view.leasedBy = owner;
+    if (jobKey) view.leaseJobKey = jobKey;
+  }
+  const healthy = doubaoViewHealth(view);
+  view.healthy = healthy.ok;
+  if (!healthy.ok) view.healthReason = healthy.reason;
+  return view;
+}
+
+/**
+ * Health verdict for a Doubao view. A probed view must expose a real editable
+ * textbox; an unprobed view is assumed healthy unless it was explicitly marked
+ * `editorEditable: false` / `textboxReady: false` (the fake-view signature).
+ */
+export function doubaoViewHealth(view) {
+  if (!view || typeof view !== "object") return { ok: false, reason: "invalid_view" };
+  if (trimId(view.state) === "foreign") return { ok: false, reason: "foreign_session" };
+  if (view.editorEditable === false) return { ok: false, reason: "editor_not_editable" };
+  if (view.textboxReady === false) return { ok: false, reason: "textbox_missing" };
+  if (view.healthProbed === true) {
+    if (view.textboxReady !== true && view.editorEditable !== true) {
+      return { ok: false, reason: "editor_not_ready" };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+export function isDoubaoViewHealthy(view) {
+  return doubaoViewHealth(view).ok;
+}
+
+/** Compact, model-friendly projection of one view (no internal helpers). */
+export function summarizeDoubaoView(view) {
+  const source = view && typeof view === "object" ? view : {};
+  const health = doubaoViewHealth(source);
+  return {
+    targetId: trimId(source.targetId),
+    viewId: trimId(source.viewId) || null,
+    url: trimId(source.url),
+    title: trimId(source.title),
+    state: trimId(source.state) || null,
+    editorEditable:
+      source.editorEditable === undefined ? null : source.editorEditable === true,
+    textboxReady: source.textboxReady === undefined ? null : source.textboxReady === true,
+    sessionId: trimId(source.sessionId) || null,
+    leased: source.leased === true,
+    ...(source.leasedBy ? { leasedBy: trimId(source.leasedBy) } : {}),
+    healthy: health.ok,
+    ...(health.ok ? {} : { healthReason: health.reason }),
+  };
+}
+
+export function summarizeDoubaoViews(views) {
+  return (Array.isArray(views) ? views : []).map(summarizeDoubaoView);
+}
+
+function doubaoPickSuccess(view) {
+  return {
+    ok: true,
+    view,
+    targetId: trimId(view?.targetId),
+    viewId: trimId(view?.viewId) || null,
+    sessionId: trimId(view?.sessionId) || null,
+    url: trimId(view?.url),
+    title: trimId(view?.title),
+    state: trimId(view?.state) || null,
+  };
+}
+
+function doubaoPickFailure(reason, extra = {}) {
+  return { ok: false, reason, code: reason, ...extra };
+}
+
+/**
+ * Pure multi-view picker for Doubao (mirrors gemini-web's `pickGeminiTarget`).
+ *
+ * Precedence:
+ *   1. `targetId` / `viewId` (explicit route, wins even when it is the caller's
+ *      own leased view, but never steals another owner's running view);
+ *   2. `sessionId` (continue that conversation on whichever view shows it);
+ *   3. automatic: skip helper pages, skip unhealthy views
+ *      (`editorEditable: false`), skip leased/busy views INCLUDING the caller's
+ *      own active jobs, then prefer idle over running.
+ *
+ * Returns `{ ok: true, view, targetId, viewId, sessionId, ... }` or
+ * `{ ok: false, reason, code, ... }` where reason ∈
+ * target_not_found / session_not_open / view_not_editable / no_free_doubao_view.
+ */
+export function pickDoubaoView(views, opts = {}) {
+  const list = (Array.isArray(views) ? views : []).filter(
+    (view) => view && typeof view === "object"
+  );
+  const explicitTargetId = trimId(opts.targetId);
+  const urlContains = trimId(opts.urlContains);
+  const sessionId = trimId(opts.sessionId);
+  const owner = trimId(opts.ownerConversationId || opts.owner);
+  const occupiedTargets = idSet(opts.occupiedTargetIds);
+  const occupiedSessions = idSet(opts.occupiedSessionIds);
+  const nowMs =
+    opts.now !== undefined && Number.isFinite(Number(opts.now))
+      ? Number(opts.now)
+      : Date.now();
+  const leases = (
+    Array.isArray(opts.leases)
+      ? opts.leases
+      : Array.isArray(opts.activeLeases)
+      ? opts.activeLeases
+      : []
+  ).filter((lease) => {
+    if (!lease || typeof lease !== "object") return false;
+    const expires = Date.parse(String(lease.expiresAt || ""));
+    return !Number.isFinite(expires) || expires > nowMs;
+  });
+
+  const viewIsBlocked = (view, includeOwnActiveJobs) => {
+    const targetId = trimId(view.targetId);
+    const viewSession = trimId(view.sessionId);
+    if (targetId && occupiedTargets.has(targetId)) return true;
+    if (viewSession && occupiedSessions.has(viewSession)) return true;
+    // Views already annotated as leased (e.g. straight from `listViews`) block
+    // too, so a caller can never forget to pass the lease store and then steal
+    // a running view. The caller's own lease only blocks in auto mode.
+    if (view.leased === true) {
+      const annotatedOwner = trimId(view.leasedBy);
+      const ownAnnotated = Boolean(owner) && annotatedOwner === owner;
+      if (!(ownAnnotated && !includeOwnActiveJobs)) return true;
+    }
+    for (const lease of leases) {
+      const key = trimId(lease.resourceKey);
+      const keyTarget = key.startsWith("doubao:target:")
+        ? key.slice("doubao:target:".length)
+        : "";
+      const keySession = key.startsWith("doubao:session:")
+        ? key.slice("doubao:session:".length)
+        : "";
+      const leaseTarget = trimId(lease.targetId) || keyTarget;
+      const leaseSession = trimId(lease.sessionId) || keySession;
+      const matchTarget = Boolean(targetId) && leaseTarget === targetId;
+      const matchSession = Boolean(viewSession) && leaseSession === viewSession;
+      if (!matchTarget && !matchSession) continue;
+      const leaseOwner = trimId(lease.conversationId);
+      // The caller's own running job still occupies the view unless this is an
+      // explicitly routed continue.
+      if (leaseOwner === owner && owner && !includeOwnActiveJobs) continue;
+      return true;
+    }
+    if (typeof opts.isLeasedByOther === "function") {
+      try {
+        for (const key of doubaoViewLeaseKeys(targetId, viewSession)) {
+          if (opts.isLeasedByOther(key, owner)) return true;
+        }
+      } catch {
+        // A broken lease store must not make every view look busy.
+      }
+    }
+    return false;
+  };
+
+  const failureWithViews = (reason, extra) =>
+    doubaoPickFailure(reason, {
+      total: list.length,
+      healthy: list.filter(isDoubaoViewHealthy).length,
+      views: summarizeDoubaoViews(list),
+      ...extra,
+    });
+
+  if (explicitTargetId) {
+    const exact = list.find(
+      (view) =>
+        trimId(view.targetId) === explicitTargetId ||
+        trimId(view.viewId) === explicitTargetId
+    );
+    if (!exact) {
+      return doubaoPickFailure("target_not_found", {
+        targetId: explicitTargetId,
+        views: summarizeDoubaoViews(list),
+      });
+    }
+    if (viewIsBlocked(exact, false)) {
+      return failureWithViews("no_free_doubao_view", {
+        targetId: trimId(exact.targetId),
+        busy: true,
+        blockedTargetId: trimId(exact.targetId),
+      });
+    }
+    if (!isDoubaoViewHealthy(exact)) {
+      return doubaoPickFailure("view_not_editable", {
+        targetId: trimId(exact.targetId),
+        healthReason: doubaoViewHealth(exact).reason,
+        views: summarizeDoubaoViews(list),
+      });
+    }
+    return doubaoPickSuccess(exact);
+  }
+
+  if (urlContains) {
+    const matched = list.find(
+      (view) =>
+        trimId(view.url).includes(urlContains) ||
+        trimId(view.title).includes(urlContains)
+    );
+    if (!matched) {
+      return doubaoPickFailure("target_not_found", {
+        urlContains,
+        views: summarizeDoubaoViews(list),
+      });
+    }
+    if (viewIsBlocked(matched, false) || !isDoubaoViewHealthy(matched)) {
+      return failureWithViews("no_free_doubao_view", { busy: true });
+    }
+    return doubaoPickSuccess(matched);
+  }
+
+  if (sessionId) {
+    const matches = list.filter((view) => trimId(view.sessionId) === sessionId);
+    if (!matches.length) {
+      return doubaoPickFailure("session_not_open", {
+        sessionId,
+        views: summarizeDoubaoViews(list),
+      });
+    }
+    const free = matches.filter(
+      (view) => isDoubaoViewHealthy(view) && !viewIsBlocked(view, false)
+    );
+    if (!free.length) {
+      return failureWithViews("no_free_doubao_view", { sessionId, busy: true });
+    }
+    return doubaoPickSuccess(free[0]);
+  }
+
+  const healthyViews = list.filter(isDoubaoViewHealthy);
+  const free = healthyViews.filter((view) => !viewIsBlocked(view, true));
+  if (!free.length) {
+    return failureWithViews("no_free_doubao_view", { busy: list.length > 0 });
+  }
+  const picked =
+    free.find((view) => trimId(view.state) === "idle") ||
+    free.find((view) => trimId(view.state) !== "running") ||
+    free[0];
+  return doubaoPickSuccess(picked);
 }
 
 export function normalizeWorkspacePath(value) {
@@ -557,6 +939,93 @@ function hasNonEmptyId(value) {
   return value !== undefined && value !== null && String(value).trim() !== "";
 }
 
+/**
+ * Doubao's SPA renders a *provisional* chat id before the backend assigns the
+ * real conversation id. A brand-new chat goes through:
+ *
+ *   ?viewId=101  ->  /chat/local_8f2c1d6e  ->  /chat/38463238109075714
+ *
+ * A provisional id is a UI artifact of the SAME conversation, never a second
+ * session, so it must never be compared strictly against the settled id.
+ *
+ * Only these well-known prefixes count as provisional. An arbitrary
+ * non-numeric string (e.g. a commander `conversationId` UUID) is NOT
+ * provisional — that is exactly how `conversationId` used to masquerade as a
+ * Doubao `expectedSessionId` and turn every poll into `foreign_session`.
+ */
+export function isDoubaoProvisionalSessionId(value) {
+  // Single source of truth shared with the wake monitor, so the adapter and
+  // the monitor can never disagree about which ids are provisional.
+  return isProvisionalSessionId(value);
+}
+
+/**
+ * Decide whether a polled Doubao snapshot belongs to the session the caller
+ * expected.
+ *
+ * Contract: ONLY `sessionId` (or an explicit `expectedSessionId`) may create a
+ * session expectation. `conversationId` is the supervisor/lease namespace — a
+ * completely different id space — and must never be compared with a Doubao
+ * chat id.
+ *
+ * Returns `{ match, foreign, provisional, reason }`:
+ *   - `foreign:true`  -> the view now shows a DIFFERENT concrete conversation
+ *   - `provisional:true` -> same conversation, id not settled yet (local_*)
+ *   - `match:true, foreign:false` -> safe to read the snapshot
+ */
+export function doubaoSessionVerdict(expectedSessionId, actualSessionId, extra = {}) {
+  const expected = hasNonEmptyId(expectedSessionId)
+    ? String(expectedSessionId).trim()
+    : "";
+  const actual = hasNonEmptyId(actualSessionId) ? String(actualSessionId).trim() : "";
+  const opts = extra && typeof extra === "object" ? extra : {};
+  const expectedTarget = hasNonEmptyId(opts.targetId) ? String(opts.targetId).trim() : "";
+  const boundTarget = hasNonEmptyId(opts.boundTargetId)
+    ? String(opts.boundTargetId).trim()
+    : "";
+  // Unknown on either side is not evidence of a different view.
+  const sameView = !expectedTarget || !boundTarget || expectedTarget === boundTarget;
+
+  if (!expected) {
+    return {
+      match: true,
+      foreign: false,
+      provisional: !actual,
+      reason: actual ? "no_expectation" : "no_expectation_pending",
+    };
+  }
+  if (!actual) {
+    // Unreadable for a beat (fresh /chat navigation): unknown is not foreign.
+    return { match: true, foreign: false, provisional: true, reason: "session_pending" };
+  }
+  if (expected === actual) {
+    return { match: true, foreign: false, provisional: false, reason: "exact" };
+  }
+  const expectedProvisional = isDoubaoProvisionalSessionId(expected);
+  const actualProvisional = isDoubaoProvisionalSessionId(actual);
+  if (expectedProvisional && actualProvisional) {
+    // Two UI artifacts: indistinguishable before promotion, so not foreign.
+    return {
+      match: true,
+      foreign: false,
+      provisional: true,
+      reason: "both_provisional",
+    };
+  }
+  if (expectedProvisional) {
+    // local_* -> numeric on the same view: the new chat finally got its id.
+    return sameView
+      ? { match: true, foreign: false, provisional: false, reason: "promoted_from_local" }
+      : { match: false, foreign: true, provisional: false, reason: "promoted_on_other_view" };
+  }
+  if (actualProvisional) {
+    // The settled id is bound and the SPA momentarily shows a new local_*;
+    // treat it as pending, never as another conversation.
+    return { match: true, foreign: false, provisional: true, reason: "local_settling" };
+  }
+  return { match: false, foreign: true, provisional: false, reason: "different_conversation" };
+}
+
 function extractDoubaoUrlPathname(url) {
   const raw = String(url || "");
   if (!raw) return "";
@@ -628,6 +1097,353 @@ function summarizeControl(data) {
     ...(data.projectId !== undefined ? { projectId: data.projectId } : {}),
     ...(data.sessionId !== undefined ? { sessionId: data.sessionId } : {}),
     ...(data.title !== undefined ? { title: data.title } : {}),
+    // Keep the actionable failure diagnostics in the control trail too, so a
+    // post-mortem of `res.control` explains *why* a control step failed instead
+    // of only echoing a bare error code.
+    ...pickDoubaoControlDiagnostics(data),
+  };
+}
+
+/**
+ * Diagnostics that must survive a control failure instead of being collapsed
+ * into a bare `reason` string: trigger selector hit counts, sidebar/URL state
+ * and the existing-project candidate list are what make
+ * `create_trigger_not_found` / `workspace_path_unavailable` actionable.
+ */
+export function pickDoubaoControlDiagnostics(data) {
+  if (!data || typeof data !== "object") return {};
+  const picked = {};
+  for (const key of [
+    "workspace",
+    "path",
+    "projectCount",
+    "candidates",
+    "selectorHits",
+    "triggerSelectors",
+    "sidebarVisible",
+    "url",
+    "waitedMs",
+    "hint",
+    "message",
+    "editorSelector",
+    "editorEditable",
+  ]) {
+    if (data[key] !== undefined) picked[key] = data[key];
+  }
+  return picked;
+}
+
+/**
+ * Page-side preparation for the trusted-input path. Runs inside the Doubao
+ * page: resolves the first provably editable composer node, focuses it, places
+ * the caret at the end, clears the previous draft through the editing pipeline
+ * and measures the resolved send button so the adapter can click it with a real
+ * CDP mouse event instead of a synthetic element.click().
+ */
+function buildDoubaoComposerExpr(clear) {
+  return `(() => {
+  const CLEAR = ${clear ? "true" : "false"};
+  const selectors = [
+    '[data-testid="chat_input"] .ProseMirror',
+    '[data-testid="chat_input"] [contenteditable="true"]',
+    '[data-testid="chat_input"] textarea',
+    '.ProseMirror[contenteditable="true"]',
+    '.ProseMirror',
+    'textarea',
+    '[contenteditable="true"]'
+  ];
+  const editable = (el) => {
+    if (!el) return false;
+    if (String(el.tagName || '').toUpperCase() === 'TEXTAREA') return true;
+    if (el.isContentEditable === true) return true;
+    if (typeof el.getAttribute !== 'function') return false;
+    return String(el.getAttribute('contenteditable') || '').toLowerCase() === 'true';
+  };
+  const visible = (el) => {
+    try { return typeof el.getClientRects !== 'function' || el.getClientRects().length > 0; } catch (e) { return true; }
+  };
+  const disabled = (el) => {
+    if (!el) return true;
+    if (el.disabled === true) return true;
+    try { return String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true'; } catch (e) { return false; }
+  };
+  const composerEl = (() => { try { return document.querySelector('[data-testid="chat_input"]'); } catch (e) { return null; } })();
+  const findSendPoint = () => {
+    const scopes = [];
+    if (composerEl) scopes.push(composerEl);
+    scopes.push(document);
+    for (const scope of scopes) {
+      let list = [];
+      try { list = Array.from(scope.querySelectorAll('button')); } catch (e) { list = []; }
+      for (const button of list) {
+        const aria = typeof button.getAttribute === 'function' ? (button.getAttribute('aria-label') || '') : '';
+        const testid = typeof button.getAttribute === 'function' ? (button.getAttribute('data-testid') || '') : '';
+        const label = aria + testid + (button.innerText || button.textContent || '');
+        if (!/send|发送/i.test(label)) continue;
+        if (/stop|停止/i.test(aria)) continue;
+        if (!visible(button) || disabled(button)) continue;
+        try {
+          const rect = button.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        } catch (e) { continue; }
+      }
+    }
+    return null;
+  };
+  const sendPoint = findSendPoint();
+  const sendButtonFound = sendPoint !== null;
+  const composerTextLen = (() => { try { return String((composerEl || document.body || {}).textContent || '').length; } catch (e) { return 0; } })();
+  const canvasInComposer = (() => { try { return !!composerEl && composerEl.querySelectorAll('canvas').length > 0; } catch (e) { return false; } })();
+  const composerPoint = (() => {
+    if (!composerEl) return null;
+    try {
+      const rect = composerEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      return { x: rect.left + rect.width / 2, y: rect.top + Math.min(rect.height / 2, 120) };
+    } catch (e) { return null; }
+  })();
+
+  let editor = null;
+  let editorSelector = null;
+  for (const selector of selectors) {
+    let node = null;
+    try { node = document.querySelector(selector); } catch (e) { node = null; }
+    if (node && editable(node)) { editor = node; editorSelector = selector; break; }
+  }
+
+  if (!editor) {
+    // The live client can render the composer as a canvas-backed guidance
+    // surface with no DOM-editable node at all. Nothing is safe to write into
+    // here, so report the exact shape and let the adapter type through CDP
+    // after a real click on the composer.
+    if (!composerPoint) {
+      return { ok: false, reason: 'editor_not_editable', composerFound: !!composerEl, editableCount: 0, sendButtonFound: false };
+    }
+    return {
+      ok: true,
+      mode: 'composer_focus',
+      editorSelector: null,
+      editorPoint: null,
+      composerFound: true,
+      composerPoint,
+      composerTextLen,
+      canvasInComposer,
+      editableCount: 0,
+      sendButtonFound,
+      sendPoint
+    };
+  }
+
+  try { editor.focus(); } catch (e) {}
+  if (CLEAR) try {
+    const doc = editor.ownerDocument || document;
+    const range = doc.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } catch (e) {}
+  if (CLEAR) try {
+    document.execCommand('selectAll', false, null);
+    document.execCommand('delete', false, null);
+  } catch (e) {}
+  let editorPoint = null;
+  try {
+    const rect = editor.getBoundingClientRect();
+    editorPoint = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  } catch (e) { editorPoint = null; }
+  return {
+    ok: true,
+    mode: 'dom_editor',
+    editorSelector,
+    editorPoint,
+    composerFound: !!composerEl,
+    composerPoint,
+    composerTextLen,
+    canvasInComposer,
+    editableCount: 1,
+    sendButtonFound,
+    sendPoint
+  };
+})()`;
+}
+
+const DOUBAO_PREPARE_COMPOSER_EXPR = buildDoubaoComposerExpr(true);
+const DOUBAO_MEASURE_COMPOSER_EXPR = buildDoubaoComposerExpr(false);
+
+/**
+ * Trusted-input transport used when the page-side script cannot type (or when
+ * the caller forces CDP input). It attaches once per escalation, focuses the
+ * editable composer, types through `Input.insertText`, and — when the composer
+ * exposes no clickable send button — presses it with a real
+ * `Input.dispatchMouseEvent` pair instead of a blind Enter keydown.
+ */
+export function createDoubaoInputTransport(cdp) {
+  const evaluateInSession = async (sessionId, expression, timeoutMs) => {
+    const res = await cdp.send(
+      "Runtime.evaluate",
+      { expression, awaitPromise: true, returnByValue: true, userGesture: true },
+      sessionId,
+      timeoutMs
+    );
+    if (res?.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description || res.exceptionDetails.text || "evaluate failed"
+      );
+    }
+    return res?.result?.value;
+  };
+
+  return {
+    async escalate({ targetId, text, clickSend = false, clear = true } = {}) {
+      const out = {
+        ok: false,
+        inserted: false,
+        clicked: false,
+        sendButtonFound: false,
+        editorSelector: null,
+        mode: null,
+        composerFound: false,
+        canvasInComposer: false,
+        insertVerified: null,
+        sendTrigger: null,
+        composerTextLenBefore: 0,
+        composerTextLenAfter: null,
+        stage: "attach",
+        error: null,
+      };
+      let sessionId = null;
+      try {
+        const attached = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+        sessionId = attached?.sessionId || null;
+        if (!sessionId) throw new Error("attachToTarget returned no sessionId");
+      } catch (err) {
+        out.error = String(err?.message || err);
+        return out;
+      }
+      try {
+        out.stage = "prepare";
+        const prepared = await evaluateInSession(
+          sessionId,
+          clear ? DOUBAO_PREPARE_COMPOSER_EXPR : DOUBAO_MEASURE_COMPOSER_EXPR,
+          8000
+        );
+        if (!prepared || prepared.ok !== true) {
+          out.error = prepared?.reason || "editor_not_editable";
+          return out;
+        }
+        out.editorSelector = prepared.editorSelector || null;
+        out.sendButtonFound = prepared.sendButtonFound === true;
+        out.mode = prepared.mode || "dom_editor";
+        out.composerFound = prepared.composerFound === true;
+        out.canvasInComposer = prepared.canvasInComposer === true;
+        out.composerTextLenBefore = Number(prepared.composerTextLen) || 0;
+        if (out.mode === "composer_focus" && clear && !prepared.composerPoint) {
+          out.error = "composer_not_clickable";
+          return out;
+        }
+
+        out.stage = "insertText";
+        if (clear) {
+          if (out.mode === "composer_focus" && prepared.composerPoint) {
+            // Canvas-backed composer: focus it with a real click first, then
+            // type. Input.insertText goes to the focused editing target, so this
+            // is the only route when no DOM-editable node exists.
+            const focusPoint = prepared.composerPoint;
+            await cdp.send(
+              "Input.dispatchMouseEvent",
+              { type: "mouseMoved", x: focusPoint.x, y: focusPoint.y, button: "none", clickCount: 0 },
+              sessionId,
+              6000
+            );
+            await cdp.send(
+              "Input.dispatchMouseEvent",
+              { type: "mousePressed", x: focusPoint.x, y: focusPoint.y, button: "left", clickCount: 1 },
+              sessionId,
+              6000
+            );
+            await cdp.send(
+              "Input.dispatchMouseEvent",
+              { type: "mouseReleased", x: focusPoint.x, y: focusPoint.y, button: "left", clickCount: 1 },
+              sessionId,
+              6000
+            );
+            out.focusClickDispatched = true;
+          }
+          await cdp.send("Input.insertText", { text: String(text ?? "") }, sessionId, 10000);
+          out.inserted = true;
+          // Read back the composer footprint so a silent no-op is visible in the
+          // escalation report instead of looking like success.
+          try {
+            const after = await evaluateInSession(sessionId, DOUBAO_MEASURE_COMPOSER_EXPR, 6000);
+            out.composerTextLenAfter = Number(after?.composerTextLen) || 0;
+            out.insertVerified = out.composerTextLenAfter > out.composerTextLenBefore;
+            out.sendButtonFound = after?.sendButtonFound === true;
+            if (after?.sendPoint) prepared.sendPoint = after.sendPoint;
+          } catch {
+            out.insertVerified = null;
+          }
+        }
+
+        if (clickSend && prepared.sendButtonFound === true && prepared.sendPoint) {
+          out.stage = "click";
+          const point = prepared.sendPoint;
+          await cdp.send(
+            "Input.dispatchMouseEvent",
+            { type: "mouseMoved", x: point.x, y: point.y, button: "none", clickCount: 0 },
+            sessionId,
+            6000
+          );
+          await cdp.send(
+            "Input.dispatchMouseEvent",
+            { type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1 },
+            sessionId,
+            6000
+          );
+          await cdp.send(
+            "Input.dispatchMouseEvent",
+            { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 },
+            sessionId,
+            6000
+          );
+          out.clicked = true;
+          out.sendTrigger = "mouse";
+        } else if (clickSend) {
+          // No send button rendered (typical for an empty-composer client where
+          // the button only appears once a draft exists): press Enter through
+          // CDP, which lands in the real editing pipeline.
+          out.stage = "pressEnter";
+          const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: "\r" };
+          await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key }, sessionId, 6000);
+          await cdp.send("Input.dispatchKeyEvent", { type: "char", ...key }, sessionId, 6000);
+          await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key }, sessionId, 6000);
+          out.clicked = true;
+          out.sendTrigger = "enter";
+        }
+        // A requested send that produced neither a mouse click nor an Enter
+        // press is a silent no-op: never report success for it.
+        if (clickSend && out.clicked !== true) {
+          out.error = prepared.sendButtonFound === true ? "send_point_missing" : "send_trigger_missing";
+          out.stage = "send";
+          out.ok = false;
+          return out;
+        }
+        out.stage = "done";
+        out.ok = true;
+        return out;
+      } catch (err) {
+        out.error = String(err?.message || err);
+        return out;
+      } finally {
+        try {
+          await cdp.send("Target.detachFromTarget", { sessionId }, undefined, 3000);
+        } catch {
+          /* ignore */
+        }
+      }
+    },
   };
 }
 
@@ -679,9 +1495,21 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
   const wait = deps.sleep || sleep;
+  const inputTransport =
+    deps.doubaoInputTransport && typeof deps.doubaoInputTransport.escalate === "function"
+      ? deps.doubaoInputTransport
+      : createDoubaoInputTransport(cdp);
   const now = typeof deps.now === "function" ? deps.now : Date.now;
   const runOperationLock =
     typeof deps.withOperationLock === "function" ? deps.withOperationLock : withOperationLock;
+  const readActiveLeases =
+    typeof deps.listActiveLeases === "function" ? deps.listActiveLeases : listActiveLeases;
+  const leasedByOther =
+    typeof deps.isLeasedByOther === "function" ? deps.isLeasedByOther : isLeasedByOther;
+  const claimLease = typeof deps.acquireLease === "function" ? deps.acquireLease : acquireLease;
+  const dropLease = typeof deps.releaseLease === "function" ? deps.releaseLease : releaseLease;
+  const envVars =
+    deps.env && typeof deps.env === "object" ? deps.env : process.env;
 
   async function listTabs() {
     const result = await cdp.send("Target.getTargets");
@@ -701,6 +1529,263 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       );
     }
     return picked;
+  }
+
+  /** Read-only health probe of one view (never types, never focuses). */
+  async function probeViewHealth(target, timeoutMs = 8000) {
+    const fnSrc = read(statusScriptPath);
+    const data = await evaluate(cdp, target.targetId, `(${fnSrc})()`, timeoutMs);
+    if (!data || typeof data !== "object") {
+      return { ok: false, error: "status_probe_empty" };
+    }
+    if (data.ok === false) {
+      return { ok: false, error: String(data.error || "status_probe_failed") };
+    }
+    return { ok: true, ...data };
+  }
+
+  function activeLeaseList() {
+    try {
+      const leases = readActiveLeases();
+      return Array.isArray(leases) ? leases : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Discover every Doubao chat view (multi `viewId` surfaces included) and,
+   * optionally, attach the live health verdict + lease occupancy of each.
+   * Helper pages (background/preheat/drive iframe/devtools) are dropped; a
+   * launcher page that hosts a real chat surface is kept.
+   */
+  async function listViews(options = {}) {
+    const withHealth = options.withHealth !== false;
+    const tabs = await listTabs();
+    const chatTabs = tabs.filter((tab) => isDoubaoChatViewUrl(tab.url));
+    const base = chatTabs.length
+      ? chatTabs
+      : tabs.filter((tab) => !isExcludedDoubaoPage(tab.url));
+    const leases = activeLeaseList();
+    return await Promise.all(
+      base.map(async (tab) => {
+        let health = null;
+        if (withHealth) {
+          try {
+            health = await probeViewHealth(tab, options.healthTimeoutMs);
+          } catch (err) {
+            health = { ok: false, error: String(err?.message || err) };
+          }
+        }
+        const sessionId = health && health.ok ? trimId(health.sessionId) : "";
+        let lease = null;
+        try {
+          lease = findDoubaoViewLease(
+            { targetId: tab.targetId, sessionId },
+            { leases, now: now() }
+          );
+        } catch {
+          lease = null;
+        }
+        return normalizeDoubaoView(tab, { health, lease });
+      })
+    );
+  }
+
+  /**
+   * Open an extra Doubao view through CDP `Target.createTarget` (opt-in
+   * `autoOpenView:true`). A freshly created target counts only once it probes
+   * healthy; otherwise it is closed again and the caller degrades to
+   * `no_free_doubao_view`. Never used unless explicitly requested.
+   */
+  async function openDoubaoView(args = {}) {
+    const url = trimId(args.openViewUrl) || "doubao://doubao-launcher/chat";
+    let created = null;
+    try {
+      created = await cdp.send("Target.createTarget", { url });
+    } catch (err) {
+      return { ok: false, error: `createTarget failed: ${String(err?.message || err)}` };
+    }
+    const targetId = trimId(created?.targetId);
+    if (!targetId) {
+      return { ok: false, error: "createTarget returned no targetId" };
+    }
+    const rawTimeout = Number(args.openViewTimeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(20000, rawTimeout) : 8000;
+    const deadline = now() + timeoutMs;
+    let lastView = null;
+    while (now() < deadline) {
+      try {
+        const tab = (await listTabs()).find((item) => item.targetId === targetId);
+        const health = await probeViewHealth(tab || { targetId }, 6000);
+        lastView = normalizeDoubaoView(tab || { targetId, url }, { health });
+        if (lastView.healthy) {
+          return {
+            ok: true,
+            openView: true,
+            view: lastView,
+            targetId: lastView.targetId,
+            viewId: lastView.viewId || null,
+            url: lastView.url || url,
+            sessionId: lastView.sessionId || null,
+          };
+        }
+      } catch {
+        // Target may still be loading; keep polling until the deadline.
+      }
+      await wait(200);
+    }
+    try {
+      await cdp.send("Target.closeTarget", { targetId });
+    } catch {}
+    return {
+      ok: false,
+      error: "opened_view_not_editable",
+      targetId,
+      view: lastView ? summarizeDoubaoView(lastView) : null,
+    };
+  }
+
+  /**
+   * Pick the view that will serve this dispatch.
+   *
+   * - explicit `targetId` / `viewId` -> that view (precise continue);
+   * - `sessionId` -> the view currently showing that conversation;
+   * - otherwise the next healthy, unleased view (own running jobs included),
+   *   skipping fake views whose editor never mounted (`editorEditable:false`).
+   *
+   * When every healthy view is taken: `autoOpenView:true` opens a fresh view,
+   * else the caller receives a structured `no_free_doubao_view`.
+   */
+  async function resolveViewForDispatch(args = {}, options = {}) {
+    const includeOwnActiveJobs = options.includeOwnActiveJobs !== false;
+    const ignoreLeases = options.ignoreLeases === true;
+    const views = await listViews({ withHealth: true });
+    if (!views.length) {
+      if (options.fallbackToLegacy === true) return { ok: false, reason: "no_doubao_view" };
+      return {
+        ok: false,
+        reason: "no_doubao_view",
+        code: "no_doubao_view",
+        error:
+          "No Doubao chat view target found (only background/launcher/preheat helper pages are open).",
+        views: [],
+      };
+    }
+    const leases = ignoreLeases ? [] : activeLeaseList();
+    const owner = trimId(args.conversationId || args.ownerConversationId);
+    const sessionId =
+      options.routeByConversation === true
+        ? trimId(args.sessionId || args.conversationId)
+        : trimId(args.sessionId);
+    const picked = pickDoubaoView(views, {
+      targetId: args.targetId,
+      urlContains: args.urlContains,
+      sessionId: sessionId || undefined,
+      ownerConversationId: owner,
+      includeOwnActiveJobs,
+      leases,
+      now: now(),
+      occupiedTargetIds: args.occupiedTargetIds,
+      isLeasedByOther: ignoreLeases
+        ? null
+        : (resourceKey, ownerId) => leasedByOther(resourceKey, ownerId),
+    });
+    if (picked.ok) return picked;
+    // Hard kill switch: DOUBAO_AUTO_OPEN_VIEW=0 disables view creation even if
+    // a caller passes autoOpenView:true (Target.createTarget is opt-in and not
+    // exercised against the live client by this integration).
+    const autoOpenDisabled =
+      String((envVars && envVars.DOUBAO_AUTO_OPEN_VIEW) || "").trim() === "0";
+    if (
+      args.autoOpenView === true &&
+      !autoOpenDisabled &&
+      picked.reason === "no_free_doubao_view" &&
+      args.dryRun !== true
+    ) {
+      const opened = await openDoubaoView(args);
+      if (opened.ok) return opened;
+      return {
+        ...picked,
+        autoOpenView: {
+          attempted: true,
+          ok: false,
+          error: String(opened.error || "auto_open_view_failed"),
+        },
+      };
+    }
+    if (args.autoOpenView === true && autoOpenDisabled && picked.reason === "no_free_doubao_view") {
+      return {
+        ...picked,
+        autoOpenView: {
+          attempted: false,
+          ok: false,
+          error: "auto_open_view_disabled_by_env",
+        },
+      };
+    }
+    return picked;
+  }
+
+  /** Structured failure payload for a view-selection dead end. */
+  function viewFailureResult(resolved, extra = {}) {
+    const reason = trimId(resolved?.reason) || "no_free_doubao_view";
+    const error =
+      reason === "no_free_doubao_view"
+        ? "All healthy Doubao views are leased or busy (no_free_doubao_view; includes the caller's own running jobs). Pass autoOpenView:true to open a fresh view."
+        : trimId(resolved?.error) || reason;
+    return {
+      worker: "doubao",
+      ok: false,
+      reason,
+      error,
+      ...(resolved && resolved.targetId ? { targetId: resolved.targetId } : {}),
+      ...(resolved && resolved.sessionId ? { sessionId: resolved.sessionId } : {}),
+      ...(resolved && resolved.busy ? { busy: true } : {}),
+      ...(resolved && Array.isArray(resolved.views) ? { views: resolved.views } : {}),
+      ...(resolved && resolved.autoOpenView ? { autoOpenView: resolved.autoOpenView } : {}),
+      ...extra,
+    };
+  }
+
+  /**
+   * Claim the picked view BEFORE the DOM work, so two concurrent dispatches
+   * from the same supervisor can never both choose the same view. Mirrors
+   * gemini-web's provisional leases; server-side `acquireWebLeases` later
+   * refreshes the same jobKey with targetId+sessionId.
+   */
+  function claimViewLease(view, owner, jobKey) {
+    if (!owner) return null;
+    const keys = doubaoViewLeaseKeys(view.targetId, "");
+    const claimed = [];
+    const rollback = () => {
+      for (const key of claimed) {
+        try {
+          dropLease(key, { conversationId: owner, jobKey });
+        } catch {}
+      }
+    };
+    for (const resourceKey of keys) {
+      let lease = null;
+      try {
+        lease = claimLease({
+          resourceKey,
+          worker: "doubao",
+          conversationId: owner,
+          targetId: trimId(view.targetId),
+          jobKey,
+        });
+      } catch {
+        lease = null;
+      }
+      if (!lease) {
+        rollback();
+        return null;
+      }
+      claimed.push(resourceKey);
+    }
+    return claimed;
   }
 
   async function waitForReady(target, expect = {}, timeoutMs = 8000) {
@@ -733,7 +1818,10 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     ) {
       expect.expectWorkspaceId = String(wsId).trim();
     } else if (action === "open_conversation") {
-      const sid = args?.sessionId || args?.conversationId || data?.sessionId;
+      // `conversationId` is the supervisor identity, NOT a Doubao chat id:
+      // accepting it here pinned the readiness probe to a UUID that can never
+      // match /chat/<digits> and reported `control_not_ready` forever.
+      const sid = args?.sessionId || args?.expectedSessionId || data?.sessionId;
       if (hasNonEmptyId(sid)) expect.expectSessionId = String(sid).trim();
     } else if (action === "new_chat") {
       // A pure new-chat click may stay on /chat/ or immediately redirect to
@@ -847,7 +1935,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     return { ...data, ok: true };
   }
 
-  async function controlInternal(args = {}) {
+  async function controlInternal(args = {}, preTarget = null) {
     const rawAction = String(args.action || "").trim();
     const action = DOUBAO_ACTION_ALIASES[rawAction] || rawAction;
     if (!action) {
@@ -864,12 +1952,26 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       };
     }
     if (action === "tabs") {
-      let tabs = await listTabs();
+      let views = await listViews({ withHealth: args.health !== false });
       const rawLimit = Number(args.limit);
-      if (Number.isFinite(rawLimit) && rawLimit > 0) tabs = tabs.slice(0, Math.floor(rawLimit));
-      return { worker: "doubao", ok: true, tabs, count: tabs.length };
+      if (Number.isFinite(rawLimit) && rawLimit > 0) {
+        views = views.slice(0, Math.floor(rawLimit));
+      }
+      const summary = summarizeDoubaoViews(views);
+      return {
+        worker: "doubao",
+        ok: true,
+        count: summary.length,
+        healthyCount: summary.filter((view) => view.healthy).length,
+        leasedCount: summary.filter((view) => view.leased).length,
+        views: summary,
+        // Backwards-compatible alias for callers that still read `tabs`.
+        tabs: summary,
+      };
     }
-    const target = await resolveTarget({ targetId: args.targetId, urlContains: args.urlContains });
+    const target =
+      preTarget ||
+      (await resolveTarget({ targetId: args.targetId, urlContains: args.urlContains }));
     if (action === "inspect") {
       const status = await evaluate(cdp, target.targetId, `(${read(statusScriptPath)})()`, 10000);
       let workspaceCount = 0;
@@ -945,11 +2047,35 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     if (!action || !DOUBAO_ACTIONS.includes(action) || action === "tabs") {
       return await controlInternal(args);
     }
-    return await runOperationLock("doubao-ui", () => controlInternal(args));
+    // Only actions that MUTATE the view must respect another job's lease; a
+    // read-only listing (workspaces / conversations / inspect) may still run on
+    // a busy view — it just must not serialize behind it.
+    const mutating = DOUBAO_MUTATING_CONTROL_ACTIONS.includes(action);
+    const resolved = await resolveViewForDispatch(args, {
+      includeOwnActiveJobs: false,
+      ignoreLeases: !mutating,
+      routeByConversation: true,
+    });
+    if (!resolved.ok) {
+      // Never hijack a running view: a route change on a fully leased client is
+      // a hard stop with the per-view summary attached.
+      if (mutating && resolved.reason === "no_free_doubao_view") {
+        return viewFailureResult(resolved);
+      }
+      // Otherwise keep the legacy route (explicit targetId / URL rank), which
+      // also preserves the historical hard error for a missing target.
+      return await controlInternal(args);
+    }
+    // Per-view lock: View A control/re-route never serializes behind View B.
+    const target = resolved.view;
+    return await runOperationLock(
+      viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, target.targetId),
+      () => controlInternal(args, target)
+    );
   }
 
-  async function sendInternal(args = {}) {
-    const target = await resolveTarget(args);
+  async function sendInternal(args = {}, preTarget = null) {
+    const target = preTarget || (await resolveTarget(args));
     const prompt = typeof args.prompt === "string" ? args.prompt : "";
     const chatMode =
       args.chatMode === "chat"
@@ -1009,6 +2135,32 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
           workspacePathArg = String(match.workspacePath || (primary && primary.workspace) || "");
         }
       } else if (looksLikeLocalPath(key)) {
+        // P0-2: without folder/workspace bindings on the project list there is
+        // no evidence the path is unbound — creating a project here is exactly
+        // how duplicate projects appeared in the real client. Refuse with the
+        // candidate list so the caller can pick a real workspaceId instead.
+        const hasPathBindings = projects.some((p) => {
+          const folders = Array.isArray(p.folders) ? p.folders : [];
+          if (folders.some((f) => String((f && f.workspace) || "").trim())) return true;
+          return Boolean(String(p.workspacePath || "").trim());
+        });
+        if (projects.length > 0 && !hasPathBindings && args.forceCreate !== true) {
+          return {
+            worker: "doubao",
+            targetId: target.targetId,
+            ok: false,
+            reason: "workspace_path_unavailable",
+            error: "workspace_path_unavailable",
+            workspace: key,
+            projectCount: projects.length,
+            candidates: projects.slice(0, 20).map((p) => ({
+              workspaceId: String(p.projectId ?? p.workspaceId ?? p.id ?? ""),
+              title: String(p.title ?? p.name ?? ""),
+            })),
+            hint:
+              "Project list exposes no folder/workspace bindings, so a path match cannot be proven missing. Pass workspaceId, or set forceCreate:true to create a new project deliberately.",
+          };
+        }
         workspacePathArg = workspacePathArg || key;
       } else {
         return {
@@ -1075,8 +2227,10 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
               targetId: target.targetId,
               ok: false,
               reason: created?.error || "create_workspace_failed",
+              error: created?.error || "create_workspace_failed",
               route,
               control: controlLog,
+              ...pickDoubaoControlDiagnostics(created),
             };
           }
           workspaceId = created.workspaceId || created.projectId || workspaceId;
@@ -1109,8 +2263,10 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
             targetId: target.targetId,
             ok: false,
             reason: opened?.error || "open_workspace_failed",
+            error: opened?.error || "open_workspace_failed",
             route,
             control: controlLog,
+            ...pickDoubaoControlDiagnostics(opened),
           };
         }
         workspaceId = opened.workspaceId || opened.projectId || workspaceId;
@@ -1206,12 +2362,150 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       chatMode,
     };
     const fnSrc = read(sendScriptPath);
-    const data = await evaluate(
-      cdp,
-      target.targetId,
-      `(${fnSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(options)})`,
-      Math.max(12000, options.waitMs + 8000)
-    );
+    const evaluateSend = async (opts) =>
+      await evaluate(
+        cdp,
+        target.targetId,
+        `(${fnSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(opts)})`,
+        Math.max(12000, (Number(opts.waitMs) || 0) + 8000)
+      );
+    const isPlainObject = (value) =>
+      Boolean(value) && typeof value === "object" && !Array.isArray(value);
+    const snapshotAttempt = (d) => ({
+      reason: d?.reason ?? null,
+      editorSelector: d?.editorSelector ?? null,
+      editorEditable: d?.editorEditable ?? null,
+      sendButtonFound: d?.sendButtonFound === true,
+      writeTextLength: d?.writeTextLength ?? 0,
+      clicked: d?.clicked ?? null,
+      signals: d?.signals ?? null,
+    });
+    const escalateOnce = async (kind, payload) => {
+      let res = null;
+      try {
+        res = await inputTransport.escalate(payload);
+      } catch (err) {
+        res = { ok: false, error: String(err?.message || err) };
+      }
+      return {
+        kind,
+        ok: res?.ok === true,
+        inserted: res?.inserted === true,
+        clicked: res?.clicked === true,
+        sendButtonFound: res?.sendButtonFound === true,
+        editorSelector: res?.editorSelector ?? null,
+        mode: res?.mode ?? null,
+        composerFound: res?.composerFound === true,
+        canvasInComposer: res?.canvasInComposer === true,
+        insertVerified: res?.insertVerified ?? null,
+        sendTrigger: res?.sendTrigger ?? null,
+        stage: res?.stage ?? null,
+        error: res?.error ?? null,
+      };
+    };
+
+    let data = null;
+    let cdpEscalation = null;
+    const cdpFirst = args.cdpInput === true && prompt.trim().length > 0;
+    if (cdpFirst) {
+      // Opt-in trusted-input path: type through CDP Input.insertText, then let
+      // the page script only press send and confirm.
+      const typed = await escalateOnce("insert_text_before_send", {
+        targetId: target.targetId,
+        text: prompt,
+        clickSend: false,
+      });
+      cdpEscalation = { attempted: true, mode: "cdp_first", steps: [typed] };
+      data = typed.inserted
+        ? await evaluateSend({ ...options, skipWrite: true })
+        : await evaluateSend(options);
+    }
+    if (!cdpFirst) data = await evaluateSend(options);
+
+    // P0-1 escalation: execCommand-based typing can silently no-op against the
+    // real tiptap surface. Retype through CDP on the focused editable node and
+    // re-run only the send+confirm half of the script.
+    const shouldEscalateWrite =
+      isPlainObject(data) &&
+      data.ok === false &&
+      prompt.trim().length > 0 &&
+      (data.reason === "write_failed" ||
+        (data.reason === "send_not_confirmed" && data.retryWithCdp === true && cdpEscalation === null));
+    if (shouldEscalateWrite) {
+      const firstAttempt = snapshotAttempt(data);
+      const typed = await escalateOnce("insert_text_after_failure", {
+        targetId: target.targetId,
+        text: prompt,
+        clickSend: false,
+      });
+      cdpEscalation = {
+        attempted: true,
+        mode: "cdp_after_failure",
+        firstAttempt,
+        steps: [typed],
+      };
+      if (typed.inserted) {
+        const retryOptions = {
+          ...options,
+          skipWrite: true,
+          waitMs: Math.max(Number(options.waitMs) || 0, 2500),
+          confirmWaitMs: Math.max(2500, Number(options.confirmWaitMs) || 0),
+        };
+        const retry = await evaluateSend(retryOptions);
+        if (isPlainObject(retry)) data = { ...retry, firstAttempt };
+      }
+    }
+
+    // Last resort when the prompt is in the editor but no signal ever confirms:
+    // press the measured send button with a real CDP mouse event, then watch the
+    // status script for response growth / running state.
+    if (isPlainObject(data) && data.ok === false && data.reason === "send_not_confirmed") {
+      const pressed = await escalateOnce("dispatch_mouse_click", {
+        targetId: target.targetId,
+        text: "",
+        clickSend: true,
+        clear: false,
+      });
+      cdpEscalation = cdpEscalation || { attempted: true, mode: "cdp_click", steps: [] };
+      cdpEscalation.steps = Array.isArray(cdpEscalation.steps) ? cdpEscalation.steps : [];
+      cdpEscalation.steps.push(pressed);
+      if (pressed.clicked) {
+        const baselineCount = Number(data.responseCountBefore);
+        const statusSrc = read(statusScriptPath);
+        const startedAt = now();
+        let confirmed = null;
+        while (now() - startedAt < 4000) {
+          let st = null;
+          try {
+            st = await evaluate(cdp, target.targetId, `(${statusSrc})()`, 6000);
+          } catch {
+            st = null;
+          }
+          if (isPlainObject(st)) {
+            const count = Number(st.responseCount);
+            const running = st.state === "running" || st.running === true;
+            if ((Number.isFinite(count) && Number.isFinite(baselineCount) && count > baselineCount) || running) {
+              confirmed = {
+                via: "cdp_mouse_click",
+                responseCount: Number.isFinite(count) ? count : null,
+                state: st.state ?? null,
+              };
+              break;
+            }
+          }
+          await wait(200);
+        }
+        if (confirmed) {
+          data = {
+            ...data,
+            ok: true,
+            sent: true,
+            confirmedBy: "cdp_mouse_click",
+            cdpConfirmed: confirmed,
+          };
+        }
+      }
+    }
     const merged = {
       worker: "doubao",
       targetId: target.targetId,
@@ -1225,21 +2519,93 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       workspaceCreated: data?.workspaceCreated ?? workspaceCreated,
     };
     if (controlLog.length) merged.control = controlLog;
+    if (cdpEscalation) merged.cdpEscalation = cdpEscalation;
     return merged;
   }
 
   async function send(args = {}) {
-    return await runOperationLock("doubao-ui", () => sendInternal(args));
+    const owner = trimId(args.conversationId || args.ownerConversationId);
+    const jobKey =
+      trimId(args.jobKey || args.leaseJobKey) ||
+      `pending:doubao:${owner || "unknown"}:${now()}:${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+    const explicitRoute = Boolean(trimId(args.targetId) || trimId(args.urlContains));
+    const maxAttempts = explicitRoute ? 1 : 3;
+    let resolved = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      resolved = await resolveViewForDispatch(args);
+      if (!resolved.ok) break;
+      const claimed = claimViewLease(resolved.view, owner, jobKey);
+      if (claimed || !owner) {
+        const target = resolved.view;
+        const viewLock = viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, target.targetId);
+        const result = await runOperationLock(viewLock, () => sendInternal(args, target));
+        if (result && typeof result === "object" && !Array.isArray(result)) {
+          if (result.ok === false) {
+            for (const key of claimed || []) {
+              try {
+                dropLease(key, { conversationId: owner, jobKey });
+              } catch {}
+            }
+          }
+          const viewId = trimId(result.viewId) || trimId(target.viewId);
+          return {
+            ...result,
+            ...(viewId ? { viewId } : {}),
+            ...(target.targetId && !result.targetId ? { targetId: target.targetId } : {}),
+          };
+        }
+        return result;
+      }
+      // Another dispatch claimed this view between the probe and the claim;
+      // re-resolve and take the next free view.
+    }
+    if (resolved && !resolved.ok) {
+      if (resolved.reason === "target_not_found") {
+        // Preserve the legacy hard error for an explicitly named missing view.
+        const label = trimId(args.targetId) || trimId(args.urlContains);
+        throw new Error(
+          trimId(args.targetId)
+            ? `Doubao targetId=${label} not found.`
+            : `No Doubao target matching "${label}" found.`
+        );
+      }
+      return viewFailureResult(resolved);
+    }
+    // Exhausted the retry budget (or the explicit route was claimed by an own
+    // running job). Report it precisely instead of a bare busy flag.
+    const views = summarizeDoubaoViews(await listViews({ withHealth: true }));
+    const ownBusy = views.some(
+      (view) => owner && view.leasedBy === owner && view.leased
+    );
+    const failure = viewFailureResult({
+      reason: "no_free_doubao_view",
+      busy: true,
+      views,
+      ...(ownBusy ? { blockedByOwnJob: true } : {}),
+    });
+    if (ownBusy) {
+      failure.error =
+        "This view is still held by your own running Doubao job (blockedByOwnJob). Wait for it to finish, pass a different sessionId/targetId, or set autoOpenView:true.";
+    }
+    return failure;
   }
 
-  async function statusInternal(args = {}) {
-    const target = await resolveTarget(args);
+  async function statusInternal(args = {}, preTarget = null) {
+    const target = preTarget || (await resolveTarget(args));
     const fnSrc = read(statusScriptPath);
     const data = await evaluate(cdp, target.targetId, `(${fnSrc})()`, 10000);
+    // Only `sessionId` may create a session expectation.
+    // `conversationId` is the commander/lease namespace: the server injects it
+    // into every web poll for lease ownership, and using it here made every
+    // `worker_status(worker:"doubao")` compare a UUID against /chat/<digits>
+    // and answer { ok:false, state:"foreign", reason:"foreign_session" }.
+    // That false "foreign" verdict also froze the completion wake monitor.
     const expectedSessionId = hasNonEmptyId(args.sessionId)
       ? String(args.sessionId).trim()
-      : hasNonEmptyId(args.conversationId)
-      ? String(args.conversationId).trim()
+      : hasNonEmptyId(args.expectedSessionId)
+      ? String(args.expectedSessionId).trim()
       : "";
     const expectedWorkspaceId = hasNonEmptyId(args.workspaceId)
       ? String(args.workspaceId).trim()
@@ -1258,7 +2624,11 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       String(data.workspaceId).trim() !== ""
         ? String(data.workspaceId).trim()
         : null;
-    if (expectedSessionId && actualSessionId !== expectedSessionId) {
+    const sessionVerdict = doubaoSessionVerdict(expectedSessionId, actualSessionId, {
+      targetId: target.targetId,
+      boundTargetId: args.targetId,
+    });
+    if (!sessionVerdict.match) {
       return {
         worker: "doubao",
         targetId: target.targetId,
@@ -1270,6 +2640,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
         url: data?.url ?? null,
         sessionId: actualSessionId,
         workspaceId: actualWorkspaceId,
+        sessionVerdict: sessionVerdict.reason,
       };
     }
     if (expectedWorkspaceId && actualWorkspaceId !== expectedWorkspaceId) {
@@ -1286,7 +2657,14 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
         workspaceId: actualWorkspaceId,
       };
     }
-    return { worker: "doubao", targetId: target.targetId, ...data };
+    const snapshot = { worker: "doubao", targetId: target.targetId, ...data };
+    // Diagnostics for the caller (additive, never changes `ok`/`state`).
+    if (expectedSessionId) snapshot.expectedSessionId = expectedSessionId;
+    if (sessionVerdict.reason !== "no_expectation" && sessionVerdict.reason !== "exact") {
+      snapshot.sessionVerdict = sessionVerdict.reason;
+      if (sessionVerdict.provisional) snapshot.sessionProvisional = true;
+    }
+    return snapshot;
   }
 
   return {
@@ -1316,9 +2694,46 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       };
     },
     listTabs,
+    listViews,
     control,
     async status(args = {}) {
-      return await runOperationLock("doubao-ui", () => statusInternal(args));
+      // Probe the SAME view the job was bound to, under that view's lock only.
+      // A long dispatch on this view can hold the lock; a wake poll must never
+      // block forever behind it, so a lock timeout degrades to a lock-free read
+      // instead of throwing (the snapshot still carries url/sessionId markers).
+      let target = null;
+      const autoRoute =
+        !trimId(args.targetId) && !trimId(args.urlContains) && !trimId(args.sessionId);
+      if (autoRoute) {
+        // No explicit view: read the healthiest one (a canvas-only guidance
+        // page reports editorEditable:false and must not win by URL rank).
+        try {
+          const resolved = await resolveViewForDispatch(args, { ignoreLeases: true });
+          if (resolved.ok) target = resolved.view;
+        } catch {
+          target = null;
+        }
+      }
+      if (!target) {
+        try {
+          target = await resolveTarget(args);
+        } catch {
+          target = null;
+        }
+      }
+      if (!target) return await statusInternal(args);
+      const viewLock = viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, target.targetId);
+      try {
+        return await runOperationLock(viewLock, () => statusInternal(args, target), {
+          timeoutMs: 2500,
+          pollMs: 25,
+        });
+      } catch (err) {
+        if (err && err.code === "OPERATION_LOCK_TIMEOUT") {
+          return await statusInternal(args, target);
+        }
+        throw err;
+      }
     },
     send,
     close() {

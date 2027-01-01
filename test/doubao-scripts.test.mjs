@@ -255,6 +255,11 @@ function makeSendEnv({ initialHref, finalHref, messages = ["old answer"] }) {
     },
     click() {
       clicked = true;
+      // The real client drops the draft once the prompt is submitted: model that
+      // so `editor_cleared` is a genuine "draft -> empty" transition instead of
+      // a permanent false positive on an empty composer.
+      editor.innerText = "";
+      editor.textContent = "";
       if (finalHref) location.href = finalHref;
     },
   };
@@ -269,7 +274,11 @@ function makeSendEnv({ initialHref, finalHref, messages = ["old answer"] }) {
       if (sel.includes("receive_message")) return messages.map((t) => ({ innerText: t }));
       return [];
     },
-    execCommand() {
+    execCommand(cmd, _showUi, value) {
+      if (cmd === "insertText") {
+        editor.innerText = String(value ?? "");
+        editor.textContent = editor.innerText;
+      }
       return true;
     },
   };
@@ -384,4 +393,550 @@ test("send_doubao_prompt dryRun reports baseline without clicking send", async (
   assert.equal(res.sendBtnReady, true);
   assert.equal(env.wasClicked(), false);
   assert.equal(env.location.href, "chrome://doubao-chat/chat/111");
+});
+
+// ===========================================================================
+// P0 regression suite — real structural fixtures for the two landed fixes:
+//   1) editable-only composer resolution + execCommand-only write (send)
+//   2) workspace_path_unavailable + async/semantic create trigger (control)
+//   3) editorSelector / editorEditable reporting (status)
+// Fixtures below model the real Doubao DOM nesting:
+//   [data-testid="chat_input"]  >  [data-testid="chat_input_input"]  >  .ProseMirror
+// ===========================================================================
+
+const PROSEMIRROR_IN_COMPOSER = '[data-testid="chat_input"] .ProseMirror';
+
+function stubNode(overrides = {}) {
+  return {
+    tagName: "DIV",
+    textContent: "",
+    innerText: "",
+    hidden: false,
+    isContentEditable: false,
+    getAttribute: () => "",
+    getClientRects: () => [{ width: 12, height: 12 }],
+    dispatchEvent: () => true,
+    focus() {},
+    ...overrides,
+  };
+}
+
+// Variant of runSend that keeps the KeyboardEvent init dict, so the Enter
+// fallback can be asserted on the actual event payload (not just `clicked`).
+async function runSendWithEvents(prompt, options, env) {
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      this.init = init;
+    }
+  }
+  class FakeInputEvent extends FakeEvent {}
+  class FakeKeyboardEvent extends FakeEvent {}
+  const fn = new Function(
+    "document",
+    "location",
+    "Event",
+    "InputEvent",
+    "KeyboardEvent",
+    `return (${sendSrc})(${JSON.stringify(prompt)}, ${JSON.stringify(options)});`
+  );
+  return await fn(env.document, env.location, FakeEvent, FakeInputEvent, FakeKeyboardEvent);
+}
+
+function makeComposerFixture(opts = {}) {
+  const {
+    href = "chrome://doubao-chat/chat/111",
+    editorText = "",
+    editorEditable = true,
+    insertTextOk = true,
+    hasSendButton = true,
+    onSend = null,
+  } = opts;
+
+  const messages = [{ innerText: "old answer" }];
+  const events = [];
+  const location = { href };
+  const state = { clicked: false, insertTextCalls: 0 };
+
+  // Inner surface: the only writable node in the real composer.
+  const inner = stubNode({
+    tagName: "DIV",
+    innerText: editorText,
+    isContentEditable: editorEditable,
+    getAttribute(name) {
+      if (name === "contenteditable") return editorEditable ? "true" : null;
+      if (name === "data-testid") return "chat_input_input";
+      return "";
+    },
+    dispatchEvent(ev) {
+      events.push(ev);
+      return true;
+    },
+  });
+
+  // Outer composer: a plain wrapper that must never receive the text.
+  const container = stubNode({
+    tagName: "SECTION",
+    getAttribute(name) {
+      if (name === "data-testid") return "chat_input";
+      if (name === "contenteditable") return null;
+      return "";
+    },
+  });
+
+  // A second editable ProseMirror further down the page (preview/other panel).
+  // It must never win over the composer-scoped match.
+  const decoy = stubNode({
+    tagName: "DIV",
+    innerText: "",
+    isContentEditable: editorEditable,
+    getAttribute(name) {
+      if (name === "contenteditable") return editorEditable ? "true" : null;
+      if (name === "data-testid") return "preview_editor";
+      return "";
+    },
+  });
+
+  const sendButton = stubNode({
+    tagName: "BUTTON",
+    getAttribute(name) {
+      if (name === "aria-label") return "发送";
+      if (name === "data-testid") return "send";
+      return "";
+    },
+    click() {
+      state.clicked = true;
+      if (typeof onSend === "function") onSend({ messages, inner, location });
+    },
+  });
+
+  container.querySelectorAll = (sel) =>
+    sel === "button" && hasSendButton ? [sendButton] : [];
+
+  const document = {
+    title: "豆包",
+    body: { innerText: "" },
+    querySelector(sel) {
+      if (sel === PROSEMIRROR_IN_COMPOSER) return inner;
+      if (sel === ".ProseMirror") return decoy;
+      if (sel === '[data-testid="chat_input"]') return container;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "button") return hasSendButton ? [sendButton] : [];
+      if (sel.includes("receive_message")) return messages;
+      return [];
+    },
+    execCommand(command, _showUi, value) {
+      if (command === "insertText") {
+        state.insertTextCalls += 1;
+        if (insertTextOk !== true) return false;
+        inner.innerText = String(value);
+        inner.textContent = String(value);
+        return true;
+      }
+      return true;
+    },
+  };
+
+  return { document, location, state, events, messages, inner, container, decoy, sendButton };
+}
+
+test("send_doubao_prompt writes the editable ProseMirror inside a non-editable wrapper and never touches the wrapper", async () => {
+  const prompt = "hello nested editor";
+  const env = makeComposerFixture({
+    editorEditable: true,
+    onSend({ messages }) {
+      messages.push({ innerText: "reply" });
+    },
+  });
+
+  const res = await runSendWithEvents(prompt, { waitMs: 0, confirmWaitMs: 300 }, env);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  // Composer-subtree selector wins over the global `.ProseMirror` fallback.
+  assert.equal(res.editorSelector, PROSEMIRROR_IN_COMPOSER);
+  assert.equal(res.editorEditable, true);
+  assert.equal(res.editorTag, "DIV");
+  // The text landed on the inner editable node only.
+  assert.equal(env.inner.innerText, prompt);
+  // The outer wrapper was never written through.
+  assert.equal(env.container.textContent, "");
+  assert.equal(env.container.innerText, "");
+  // The composer subtree won over the global `.ProseMirror` match: the decoy
+  // editable editor elsewhere on the page stayed untouched.
+  assert.equal(env.decoy.innerText, "");
+  assert.equal(env.decoy.textContent, "");
+  assert.equal(res.writeStrategy, "execCommand_insertText_unfocused");
+  assert.equal(res.writeTextLength, prompt.length);
+  assert.equal(res.clicked, "button");
+  assert.equal(res.sendButtonFound, true);
+  assert.equal(res.confirmedBy, "response_count");
+  assert.equal(res.signals.response_count, true);
+  assert.equal(env.state.clicked, true);
+});
+
+test("send_doubao_prompt refuses a non-editable composer with editor_not_editable and writes nothing", async () => {
+  const env = makeComposerFixture({ editorEditable: false });
+
+  const res = await runSendWithEvents("must not be written", { waitMs: 0, confirmWaitMs: 50 }, env);
+
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "editor_not_editable");
+  assert.equal(res.editorEditable, false);
+  assert.equal(res.editorSelector, null);
+  assert.deepEqual(res.rejectedSelectors, [PROSEMIRROR_IN_COMPOSER, ".ProseMirror"]);
+  assert.equal(res.writeTextLength, 0);
+  assert.equal(res.writeStrategy, "none");
+  assert.equal(res.clicked, "none");
+  assert.equal(res.sendButtonFound, false);
+  // Nothing reached the DOM: no insertText, no button click.
+  assert.equal(env.state.insertTextCalls, 0);
+  assert.equal(env.state.clicked, false);
+  assert.equal(env.inner.innerText, "");
+  assert.equal(env.container.textContent, "");
+  assert.equal(env.events.length, 0);
+});
+
+test("send_doubao_prompt reports write_failed + retryWithCdp and leaves the draft untouched when insertText fails", async () => {
+  const env = makeComposerFixture({ editorEditable: true, editorText: "existing draft", insertTextOk: false });
+
+  const res = await runSendWithEvents("new prompt", { waitMs: 0, confirmWaitMs: 50 }, env);
+
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "write_failed");
+  assert.equal(res.retryWithCdp, true);
+  assert.equal(res.editorSelector, PROSEMIRROR_IN_COMPOSER);
+  assert.equal(res.editorEditable, true);
+  assert.equal(res.writeStrategy, "none");
+  assert.equal(res.writeTextLength, 0);
+  assert.equal(res.clicked, "none");
+  assert.equal(res.sendButtonFound, true);
+  // insertText was attempted exactly once, and no destructive fallback ran.
+  assert.equal(env.state.insertTextCalls, 1);
+  assert.equal(env.inner.innerText, "existing draft");
+  assert.equal(env.container.textContent, "");
+  assert.equal(env.state.clicked, false);
+});
+
+test("send_doubao_prompt reports send_not_confirmed with all four signals measured cold", async () => {
+  const prompt = "diagnostic prompt";
+  // Click triggers nothing: no redirect, no clear, no new message, not running.
+  const env = makeComposerFixture({ editorEditable: true, onSend: null });
+
+  const res = await runSendWithEvents(prompt, { waitMs: 0, confirmWaitMs: 20 }, env);
+
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(res.sendButtonFound, true);
+  assert.equal(res.clicked, "button");
+  assert.equal(res.writeTextLength, prompt.length);
+  assert.equal(res.writeStrategy, "execCommand_insertText_unfocused");
+  assert.equal(res.editorSelector, PROSEMIRROR_IN_COMPOSER);
+  assert.equal(res.editorEditable, true);
+  assert.equal(res.confirmWaitMs, 20);
+  assert.deepEqual(Object.keys(res.signals).sort(), [
+    "editor_cleared",
+    "response_count",
+    "running",
+    "url_changed",
+  ]);
+  assert.equal(res.signals.url_changed, false);
+  assert.equal(res.signals.editor_cleared, false);
+  assert.equal(res.signals.response_count, false);
+  assert.equal(res.signals.running, false);
+  assert.equal(res.url, res.urlBefore);
+  // The button really was clicked even though nothing was confirmed.
+  assert.equal(env.state.clicked, true);
+});
+
+test("send_doubao_prompt falls back to Enter keydown when no send button exists and still reports cold signals", async () => {
+  const prompt = "enter fallback";
+  const env = makeComposerFixture({ editorEditable: true, hasSendButton: false });
+
+  const res = await runSendWithEvents(prompt, { waitMs: 0, confirmWaitMs: 20 }, env);
+
+  assert.equal(res.ok, false);
+  assert.equal(res.sent, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(res.sendButtonFound, false);
+  assert.equal(res.clicked, "enter");
+  assert.equal(res.editorSelector, PROSEMIRROR_IN_COMPOSER);
+  assert.equal(res.writeTextLength, prompt.length);
+  const keydown = env.events.filter((ev) => ev.type === "keydown");
+  assert.equal(keydown.length, 1);
+  assert.equal(keydown[0].init.key, "Enter");
+  assert.equal(keydown[0].init.code, "Enter");
+  assert.equal(keydown[0].bubbles, true);
+  assert.deepEqual(Object.keys(res.signals).sort(), [
+    "editor_cleared",
+    "response_count",
+    "running",
+    "url_changed",
+  ]);
+  assert.equal(res.signals.url_changed, false);
+  assert.equal(res.signals.editor_cleared, false);
+  assert.equal(res.signals.response_count, false);
+  assert.equal(res.signals.running, false);
+  assert.equal(env.state.clicked, false);
+});
+
+// --- doubao_control create_workspace -------------------------------------
+
+function makeCreateFixture(opts = {}) {
+  const {
+    dirPath = "D:\\New",
+    existingWorkspace = "D:\\Other",
+    withFolders = true,
+    semanticOnly = false,
+    triggerDelayCalls = 0,
+  } = opts;
+
+  const project = {
+    projectId: "p1",
+    name: "Alpha",
+    conversationIds: ["c1"],
+  };
+  if (withFolders) {
+    project.folders = [
+      {
+        projectFolderId: "f0",
+        projectId: "p1",
+        folderDeviceId: "dev1",
+        folderDeviceName: "PC",
+        workspace: existingWorkspace,
+        folderName: "Other",
+        isPrimary: true,
+      },
+    ];
+  }
+
+  const sectionFiber = {
+    memoizedProps: { project },
+    child: null,
+    sibling: null,
+    return: null,
+  };
+  const section = { __reactFiber$section: sectionFiber };
+
+  const counts = {
+    menuTrigger: 0,
+    emptyCreate: 0,
+    ariaNewProject: 0,
+    triggerClicks: 0,
+    confirmClicks: 0,
+    foldersPassed: null,
+  };
+
+  const triggerNode = stubNode({
+    tagName: "BUTTON",
+    click() {
+      counts.triggerClicks += 1;
+    },
+  });
+
+  const folderList = stubNode({ tagName: "DIV" });
+  folderList["__reactFiber$folderList"] = {
+    memoizedProps: {
+      onFoldersChange(folders) {
+        counts.foldersPassed = folders;
+      },
+    },
+    memoizedState: undefined,
+    child: null,
+    sibling: null,
+    return: null,
+  };
+
+  const confirmNode = stubNode({
+    tagName: "BUTTON",
+    click() {
+      counts.confirmClicks += 1;
+      // The real client writes the new folder binding into the project list.
+      project.folders = [
+        {
+          projectFolderId: "f1",
+          projectId: "p1",
+          folderDeviceId: "dev1",
+          folderDeviceName: "PC",
+          workspace: dirPath,
+          folderName: "New",
+          isPrimary: true,
+        },
+      ];
+    },
+  });
+
+  const document = {
+    title: "豆包",
+    body: { innerText: "" },
+    querySelector(sel) {
+      if (sel === '[data-testid="conversation-list-v2-project-create-menu-trigger"]') {
+        counts.menuTrigger += 1;
+        if (semanticOnly) return null;
+        return counts.menuTrigger > triggerDelayCalls ? triggerNode : null;
+      }
+      if (sel === '[data-testid="conversation-list-v2-project-empty-create-blank"]') {
+        counts.emptyCreate += 1;
+        return null;
+      }
+      if (sel === '[data-testid="project-grouped-section"] button[aria-label="新建项目"]') {
+        counts.ariaNewProject += 1;
+        return semanticOnly ? triggerNode : null;
+      }
+      if (sel === '[data-testid="project-shared-project-folder-list"]') {
+        return counts.confirmClicks > 0 ? null : folderList;
+      }
+      if (sel === '[data-testid="project-shared-create-project-confirm"]') {
+        return counts.confirmClicks > 0 ? null : confirmNode;
+      }
+      if (sel === '[data-testid="project-grouped-section"]') return section;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'section[data-testid="project-grouped-section"]') return [section];
+      return [];
+    },
+  };
+
+  const location = { href: "chrome://doubao-chat/chat/", pathname: "/chat/", origin: "" };
+  return { document, location, counts, project, triggerNode, confirmNode, folderList };
+}
+
+test("doubao_control create_workspace refuses to create when projects expose no folder bindings", async () => {
+  const env = makeCreateFixture({ dirPath: "D:\\NoFolders", withFolders: false });
+
+  const res = await runControl("create_workspace", { path: "D:\\NoFolders" }, env);
+
+  assert.equal(res.ok, false);
+  assert.equal(res.error, "workspace_path_unavailable");
+  assert.equal(res.workspace, "D:\\NoFolders");
+  assert.equal(res.projectCount, 1);
+  assert.ok(Array.isArray(res.candidates));
+  assert.equal(res.candidates.length, 1);
+  for (const c of res.candidates) {
+    assert.equal(typeof c.workspaceId, "string");
+    assert.equal(typeof c.title, "string");
+    assert.ok(c.workspaceId.length > 0);
+  }
+  assert.equal(res.candidates[0].workspaceId, "p1");
+  assert.equal(res.candidates[0].projectId, "p1");
+  assert.equal(res.candidates[0].title, "Alpha");
+  assert.equal(res.url, "chrome://doubao-chat/chat/");
+  assert.equal(res.sidebarVisible, true);
+  assert.equal(typeof res.hint, "string");
+  // The create trigger was never even probed, let alone clicked.
+  assert.equal(env.counts.triggerClicks, 0);
+  assert.equal(env.counts.menuTrigger, 0);
+  assert.equal(env.counts.confirmClicks, 0);
+});
+
+test("doubao_control create_workspace polls for a late-mounting create trigger and completes the flow", async () => {
+  const env = makeCreateFixture({ dirPath: "D:\\New", triggerDelayCalls: 2 });
+
+  const res = await runControl("create_workspace", { path: "D:\\New" }, env);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.existed, false);
+  assert.equal(res.workspace, "D:\\New");
+  assert.equal(res.workspaceId, "p1");
+  assert.equal(res.projectId, "p1");
+  // Polling really happened: the trigger selector was queried more than once
+  // (null, null, then the node on the third pass), and the post-wait re-read in
+  // createWorkspace probes it one more time -> 3 polling probes + 1 re-read.
+  assert.ok(env.counts.menuTrigger > 1, `expected >1 trigger probes, got ${env.counts.menuTrigger}`);
+  assert.equal(env.counts.menuTrigger, 4);
+  assert.ok(env.counts.menuTrigger > 2, "trigger must be probed past the delayed-mount threshold");
+  assert.equal(env.counts.triggerClicks, 1);
+  assert.equal(env.counts.confirmClicks, 1);
+  // The folder payload handed to the React handler carries the target path.
+  assert.ok(Array.isArray(env.counts.foldersPassed));
+  assert.equal(env.counts.foldersPassed.length, 1);
+  assert.equal(env.counts.foldersPassed[0].workspace, "D:\\New");
+  assert.equal(env.counts.foldersPassed[0].folderName, "New");
+});
+
+test("doubao_control create_workspace falls back to the semantic aria-label create trigger", async () => {
+  const env = makeCreateFixture({ dirPath: "D:\\Sem", semanticOnly: true });
+
+  const res = await runControl("create_workspace", { path: "D:\\Sem" }, env);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.existed, false);
+  assert.equal(res.workspaceId, "p1");
+  // Both testid selectors missed every time; only the aria-label node matched.
+  assert.ok(env.counts.menuTrigger > 0);
+  assert.ok(env.counts.ariaNewProject > 0);
+  assert.equal(env.counts.triggerClicks, 1);
+  assert.equal(env.counts.confirmClicks, 1);
+  assert.equal(env.counts.foldersPassed[0].workspace, "D:\\Sem");
+});
+
+// --- check_doubao_status editor identification ----------------------------
+
+function runStatusWithDocument(document, href = "chrome://doubao-chat/chat/321") {
+  const fn = new Function("document", "location", `return (${statusSrc})();`);
+  return fn(document, { href, pathname: "/chat/321", origin: "" });
+}
+
+test("check_doubao_status reports editorEditable/editorSelector and ignores non-editable wrappers", () => {
+  const wrapper = stubNode({
+    tagName: "DIV",
+    innerText: "",
+    isContentEditable: false,
+    getAttribute(name) {
+      if (name === "contenteditable") return null;
+      if (name === "data-testid") return "chat_input_input";
+      return "";
+    },
+  });
+  const wrapperDoc = {
+    title: "豆包",
+    body: { innerText: "" },
+    querySelector(sel) {
+      if (sel === PROSEMIRROR_IN_COMPOSER) return wrapper;
+      if (sel === ".ProseMirror") return wrapper;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const notReady = runStatusWithDocument(wrapperDoc);
+  assert.equal(notReady.textboxReady, false);
+  assert.equal(notReady.editorEditable, false);
+  assert.equal(notReady.editorSelector, null);
+  assert.equal(notReady.hasDraft, false);
+
+  const editable = stubNode({
+    tagName: "DIV",
+    innerText: "typed draft",
+    isContentEditable: true,
+    getAttribute(name) {
+      if (name === "contenteditable") return "true";
+      return "";
+    },
+  });
+  const readyDoc = {
+    title: "豆包",
+    body: { innerText: "" },
+    querySelector(sel) {
+      if (sel === PROSEMIRROR_IN_COMPOSER) return editable;
+      if (sel === ".ProseMirror") return editable;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const ready = runStatusWithDocument(readyDoc);
+  assert.equal(ready.textboxReady, true);
+  assert.equal(ready.editorEditable, true);
+  assert.equal(ready.editorSelector, PROSEMIRROR_IN_COMPOSER);
+  assert.equal(ready.hasDraft, true);
 });

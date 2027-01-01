@@ -8,10 +8,24 @@ import {
   compactDoubaoConversations,
   compactDoubaoWorkspaces,
   createDoubaoAdapter,
+  DOUBAO_VIEW_LOCK_NAMESPACE,
+  doubaoSessionVerdict,
+  doubaoViewHealth,
+  isDoubaoChatViewUrl,
+  isDoubaoProvisionalSessionId,
+  parseDoubaoViewId,
+  pickDoubaoView,
   pickDoubaoTarget,
   resolveDoubaoWsUrl,
   restartDoubaoWithCdp,
 } from "../adapters/doubao.mjs";
+import {
+  acquireLease,
+  doubaoViewLeaseKeys,
+  findDoubaoViewLease,
+  listActiveLeases,
+  viewOperationLockName,
+} from "../adapters/commander-leases.mjs";
 import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../adapters/commander-config.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,6 +33,25 @@ const scriptsDir = path.join(root, "scripts");
 const controlScriptSrc = fs.readFileSync(path.join(scriptsDir, "doubao_control.js"), "utf8");
 const statusScriptSrc = fs.readFileSync(path.join(scriptsDir, "check_doubao_status.js"), "utf8");
 const sendScriptSrc = fs.readFileSync(path.join(scriptsDir, "send_doubao_prompt.js"), "utf8");
+
+/**
+ * Hermetic lease store: points AGENT_COMMANDER_LEASES at a throwaway file so a
+ * multi-view test can write/inspect REAL lease and lock files without touching
+ * the developer's own ~/.antigravity-commander state.
+ */
+function withTempLeaseEnv(prefix, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const leasesFile = path.join(dir, "leases.json");
+  const saved = process.env.AGENT_COMMANDER_LEASES;
+  process.env.AGENT_COMMANDER_LEASES = leasesFile;
+  return Promise.resolve()
+    .then(() => fn({ dir, leasesFile }))
+    .finally(() => {
+      if (saved === undefined) delete process.env.AGENT_COMMANDER_LEASES;
+      else process.env.AGENT_COMMANDER_LEASES = saved;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
 
 const makeProject = (id, title, dir, convIds = []) => ({
   projectId: String(id),
@@ -42,6 +75,7 @@ const makeProject = (id, title, dir, convIds = []) => ({
 
 function createHarness(overrides = {}) {
   const calls = [];
+  const cdpCalls = [];
   const tabs = overrides.tabs || [
     { type: "page", targetId: "bg", url: "doubao://doubao-background/", title: "bg" },
     { type: "page", targetId: "launcher", url: "doubao://doubao-launcher/home", title: "launcher" },
@@ -57,8 +91,41 @@ function createHarness(overrides = {}) {
     },
   ];
   const cdp = {
-    async send(method) {
+    async send(method, params = {}) {
+      cdpCalls.push({ method, params });
       if (method === "Target.getTargets") return { targetInfos: tabs };
+      if (method === "Target.createTarget") {
+        const custom = overrides.createTarget;
+        let targetId = "";
+        if (typeof custom === "function") {
+          const created = await custom(params, cdpCalls);
+          targetId = String((created && created.targetId) || "");
+        } else if (custom && typeof custom === "object") {
+          targetId = String(custom.targetId || "");
+        } else if (typeof custom === "string") {
+          targetId = custom;
+        }
+        if (custom !== undefined && custom !== null && !targetId) {
+          throw new Error("createTarget produced no targetId");
+        }
+        if (!targetId) targetId = `auto-${cdpCalls.length}`;
+        tabs.push({
+          type: "page",
+          targetId,
+          url: String((params && params.url) || ""),
+          title: "新视图",
+        });
+        return { targetId };
+      }
+      if (method === "Target.closeTarget") {
+        if (typeof overrides.closeTarget === "function") {
+          await overrides.closeTarget(params, cdpCalls);
+        }
+        const closedId = String((params && params.targetId) || "");
+        const index = tabs.findIndex((tab) => tab.targetId === closedId);
+        if (index >= 0) tabs.splice(index, 1);
+        return { success: true };
+      }
       throw new Error(`unexpected CDP method ${method}`);
     },
     close() {},
@@ -93,6 +160,20 @@ function createHarness(overrides = {}) {
     chatMode: options.chatMode || null,
     url: "chrome://doubao-chat/chat/999",
   });
+
+  // Per-target status/health: `statusByTarget` wins, then a functional
+  // `statusResponse(targetId)`, then the shared `statusResponse` value (the
+  // historical behaviour) and finally `defaultStatus`.
+  const statusFor = (targetId) => {
+    const byTarget = overrides.statusByTarget;
+    if (byTarget && typeof byTarget === "object" && targetId in byTarget) {
+      const hit = byTarget[targetId];
+      return typeof hit === "function" ? hit(targetId, calls) : hit;
+    }
+    const shared = overrides.statusResponse;
+    if (typeof shared === "function") return shared(targetId, calls);
+    return shared || defaultStatus;
+  };
 
   const controlResponses = {
     workspaces: (args) =>
@@ -211,7 +292,7 @@ function createHarness(overrides = {}) {
       },
       () => {
         calls.push({ kind: "status", targetId });
-        return overrides.statusResponse || defaultStatus;
+        return statusFor(targetId);
       }
     );
   };
@@ -224,7 +305,7 @@ function createHarness(overrides = {}) {
       ? overrides.adapterDeps
       : {}),
   });
-  return { adapter, calls };
+  return { adapter, calls, cdpCalls, tabs };
 }
 
 test("pickDoubaoTarget excludes helper pages and prefers doubao-chat / doubao.com chat pages", () => {
@@ -286,22 +367,29 @@ test("doubao_control workspaces alias is compact, supports verbose/limit, and re
     makeProject("1", "Proj", "D:\\Proj", ["a", "b", "c"]),
     makeProject("2", "Two", "D:\\Two", []),
   ];
-  const h = createHarness({ workspaces: { ok: true, workspaces: projects, projects } });
-  const def = await h.adapter.control({ action: "projects" });
-  assert.equal(h.calls[0].action, "workspaces");
-  assert.equal(def.ok, true);
-  assert.deepEqual(def.workspaces, [
-    { id: "1", title: "Proj", path: "D:\\Proj", count: 3 },
-    { id: "2", title: "Two", path: "D:\\Two", count: 0 },
-  ]);
-  const verbose = await h.adapter.control({ action: "workspaces", verbose: true });
-  assert.deepEqual(verbose.workspaces[0].conversationIds, ["a", "b", "c"]);
-  const limited = await h.adapter.control({ action: "workspaces", limit: 1 });
-  assert.equal(limited.workspaces.length, 1);
+  await withTempLeaseEnv("acm-doubao-ws-", async () => {
+    const h = createHarness({ workspaces: { ok: true, workspaces: projects, projects } });
+    const def = await h.adapter.control({ action: "projects" });
+    // Control now first probes/locks a specific VIEW, so the workspaces DOM call
+    // is no longer the very first recorded call: it is the first control call.
+    const controlCalls = h.calls.filter((call) => call.kind === "control");
+    assert.equal(controlCalls[0].action, "workspaces");
+    assert.equal(controlCalls[0].targetId, "chat");
+    assert.equal(def.ok, true);
+    assert.equal(def.targetId, "chat");
+    assert.deepEqual(def.workspaces, [
+      { id: "1", title: "Proj", path: "D:\\Proj", count: 3 },
+      { id: "2", title: "Two", path: "D:\\Two", count: 0 },
+    ]);
+    const verbose = await h.adapter.control({ action: "workspaces", verbose: true });
+    assert.deepEqual(verbose.workspaces[0].conversationIds, ["a", "b", "c"]);
+    const limited = await h.adapter.control({ action: "workspaces", limit: 1 });
+    assert.equal(limited.workspaces.length, 1);
 
-  const unknown = await h.adapter.control({ action: "wat" });
-  assert.equal(unknown.ok, false);
-  assert.equal(unknown.error, "unknown_action");
+    const unknown = await h.adapter.control({ action: "wat" });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.error, "unknown_action");
+  });
 });
 
 test("doubao_control conversations default limit 8, optional limit/verbose, and inspect summary", async () => {
@@ -550,11 +638,34 @@ test("doubao send workspace shortcut rejects an unknown non-path name", async ()
 });
 
 test("doubao control tabs and inspect never require helper pages", async () => {
-  const h = createHarness();
-  const tabs = await h.adapter.control({ action: "tabs", limit: 2 });
-  assert.equal(tabs.ok, true);
-  assert.equal(tabs.tabs.length, 2);
-  assert.equal(tabs.count, 2);
+  await withTempLeaseEnv("acm-doubao-tabs-", async () => {
+    const h = createHarness();
+    const tabs = await h.adapter.control({ action: "tabs", limit: 2 });
+    assert.equal(tabs.ok, true);
+    // Background / launcher home / preheat / drive-iframe / devtools / about:blank
+    // are helper pages; exactly one real chat view remains.
+    assert.equal(tabs.count, 1);
+    assert.equal(tabs.tabs.length, 1);
+    assert.equal(tabs.healthyCount, 1);
+    assert.equal(tabs.leasedCount, 0);
+    assert.deepEqual(tabs.tabs, tabs.views);
+    assert.equal(tabs.views[0].targetId, "chat");
+    assert.equal(tabs.views[0].healthy, true);
+    assert.equal(tabs.views[0].textboxReady, true);
+    assert.equal(tabs.views[0].leased, false);
+    assert.equal(
+      h.calls.filter((call) => call.kind === "status").length >= 1,
+      true,
+      "tabs must probe view health through the status script"
+    );
+
+    const inspected = await h.adapter.control({ action: "inspect" });
+    assert.equal(inspected.sessionId, "123");
+    assert.equal(inspected.state, "idle");
+    assert.equal(inspected.textboxReady, true);
+    assert.equal(inspected.workspaceCount, 0);
+    assert.equal(inspected.recentCount, 0);
+  });
 });
 
 test("doubao hot-links unified config defaultNewChat/defaultChatMode/cdpPort/autoLaunch", async () => {
@@ -1410,7 +1521,7 @@ test("P1-6 single-flight failure is cleaned up and lock re-probes before killing
   assert.equal(restarts, 0);
 });
 
-test("P1-7 status rejects empty or mismatched bound session/workspace as foreign", async () => {
+test("P1-7 status: an unreadable bound session is pending, a conflicting one is foreign", async () => {
   const lock = { withOperationLock: async (_name, fn) => await fn() };
   const emptyPageStatus = {
     ok: true,
@@ -1425,16 +1536,40 @@ test("P1-7 status rejects empty or mismatched bound session/workspace as foreign
     lastResponseTail: "",
   };
   const h = createHarness({ adapterDeps: lock, statusResponse: emptyPageStatus });
+  // Bug 1 contract: an EMPTY/unreadable chat id (the SPA is mid-navigation on
+  // /chat) is unknown, never evidence of a different conversation. A
+  // conflicting CONCRETE id is still foreign and is asserted right below with
+  // full strength, so nothing here is relaxed.
   const sess = await h.adapter.status({ sessionId: "123" });
-  assert.equal(sess.ok, false);
-  assert.equal(sess.state, "foreign");
-  assert.equal(sess.foreign, true);
-  assert.equal(sess.reason, "foreign_session");
+  assert.notEqual(sess.ok, false);
+  assert.notEqual(sess.state, "foreign");
+  assert.equal(sess.foreign, undefined);
+  assert.notEqual(sess.reason, "foreign_session");
+  assert.equal(sess.sessionVerdict, "session_pending");
+  assert.equal(sess.sessionProvisional, true);
+  assert.equal(sess.expectedSessionId, "123");
   assert.equal(sess.url, "chrome://doubao-chat/chat/");
   assert.equal(sess.sessionId, null);
   assert.equal(sess.workspaceId, null);
-  assert.equal("lastResponseTail" in sess, false);
-  assert.equal("responseCount" in sess, false);
+
+  // A bound session that conflicts with a settled id is genuinely foreign.
+  const hMismatch = createHarness({
+    adapterDeps: lock,
+    statusResponse: {
+      ...emptyPageStatus,
+      url: "chrome://doubao-chat/chat/456",
+      sessionId: "456",
+    },
+  });
+  const mismatch = await hMismatch.adapter.status({ sessionId: "123" });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.state, "foreign");
+  assert.equal(mismatch.foreign, true);
+  assert.equal(mismatch.reason, "foreign_session");
+  assert.equal(mismatch.expectedSessionId, "123");
+  assert.equal(mismatch.sessionId, "456");
+  assert.equal("lastResponseTail" in mismatch, false);
+  assert.equal("responseCount" in mismatch, false);
 
   const ws = await h.adapter.status({ workspaceId: "777" });
   assert.equal(ws.ok, false);
@@ -1752,4 +1887,1406 @@ test("P2-4 create_workspace returns ok:true only when a valid projectId is found
   assert.equal(res.ok, true);
   assert.equal(res.workspaceId, "p-new");
   assert.equal(res.projectId, "p-new");
+});
+
+// ---------------------------------------------------------------------------
+// Adapter-layer regressions for the Doubao P0 defects
+// Audit: P0-1 (silent write_failed / send_not_confirmed) and P0-2 (workspace
+// path guard + control diagnostics that used to collapse into a bare reason).
+// Script-layer coverage lives in test/doubao-scripts.test.mjs on purpose.
+// ---------------------------------------------------------------------------
+
+/**
+ * Project entries with no `folders` and no `workspacePath`: exactly what the
+ * real client returns for workspaces whose folder bindings are not exposed.
+ * A local path cannot be proven missing from this list, so the adapter must
+ * refuse instead of creating a duplicate project.
+ */
+const makeUnboundProject = (id, title) => ({
+  projectId: String(id),
+  workspaceId: String(id),
+  title,
+});
+
+function makeEscalationStub(handler) {
+  const calls = [];
+  return {
+    calls,
+    transport: {
+      async escalate(payload) {
+        calls.push(payload);
+        const value = handler(payload, calls.length - 1, calls);
+        if (value instanceof Error) throw value;
+        return value;
+      },
+    },
+  };
+}
+
+const WRITE_FAILED_SIGNALS = {
+  url_changed: false,
+  editor_cleared: false,
+  response_count: false,
+  running: false,
+};
+
+const EDITOR_SELECTOR_STRICT = '[data-testid="chat_input"] .ProseMirror';
+
+test("P0-2 workspace shortcut refuses an unbound local path with candidates instead of creating a duplicate project", async () => {
+  const projects = [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p2", "Beta")];
+  const h = createHarness({ workspaces: { ok: true, workspaces: projects, projects } });
+  const res = await h.adapter.send({ prompt: "task", workspace: "D:\\Missing" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "workspace_path_unavailable");
+  assert.equal(res.error, "workspace_path_unavailable");
+  assert.equal(res.workspace, "D:\\Missing");
+  assert.equal(res.projectCount, 2);
+  assert.deepEqual(res.candidates, [
+    { workspaceId: "p1", title: "Alpha" },
+    { workspaceId: "p2", title: "Beta" },
+  ]);
+  assert.match(res.hint, /forceCreate:true/);
+  // the guard must fail before any control navigation or prompt write
+  assert.equal(h.calls.some((c) => c.kind === "control" && c.action === "create_workspace"), false);
+  assert.equal(h.calls.some((c) => c.kind === "control" && c.action === "open_workspace"), false);
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-2 forceCreate:true bypasses the workspace path guard and creates the project deliberately", async () => {
+  const projects = [makeUnboundProject("p1", "Alpha")];
+  const h = createHarness({
+    workspaces: { ok: true, workspaces: projects, projects },
+    createWorkspace: (args) => ({
+      ok: true,
+      existed: false,
+      workspace: args.path,
+      workspaceId: "p-new",
+      projectId: "p-new",
+      title: "Missing",
+    }),
+    openWorkspace: (args) => ({
+      ok: true,
+      workspaceId: args.workspaceId,
+      projectId: args.workspaceId,
+      title: "Missing",
+      workspacePath: "D:\\Missing",
+      editorReady: true,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "task", workspace: "D:\\Missing", forceCreate: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.route, "workspace");
+  assert.equal(res.workspaceId, "p-new");
+  assert.equal(res.workspaceCreated, true);
+  const createCall = h.calls.find((c) => c.kind === "control" && c.action === "create_workspace");
+  assert.equal(createCall.args.path, "D:\\Missing");
+  assert.equal(createCall.args.forceCreate, true);
+  const sendCall = h.calls.find((c) => c.kind === "send");
+  assert.equal(sendCall.options.workspaceId, "p-new");
+});
+
+test("P0-2 empty project list keeps auto-creating the requested workspace path", async () => {
+  const h = createHarness({
+    workspaces: { ok: true, workspaces: [], projects: [] },
+    createWorkspace: (args) => ({
+      ok: true,
+      existed: false,
+      workspace: args.path,
+      workspaceId: "p9",
+      projectId: "p9",
+      title: "Auto",
+    }),
+    openWorkspace: (args) => ({
+      ok: true,
+      workspaceId: args.workspaceId,
+      projectId: args.workspaceId,
+      title: "Auto",
+      workspacePath: "D:\\Auto",
+      editorReady: true,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "task", workspace: "D:\\Auto" });
+  assert.equal(res.ok, true);
+  assert.equal(res.workspaceId, "p9");
+  assert.equal(res.workspaceCreated, true);
+  const createCall = h.calls.find((c) => c.kind === "control" && c.action === "create_workspace");
+  assert.equal(createCall.args.path, "D:\\Auto");
+  assert.equal(createCall.args.forceCreate, undefined);
+  assert.ok(h.calls.some((c) => c.kind === "send"));
+});
+
+test("P0-2 create_workspace create_trigger_not_found keeps selector hits and sidebar state in the send result", async () => {
+  const selectorHits = { menuTrigger: 0, emptyCreate: 0, ariaNewProject: 0 };
+  const triggerSelectors = [
+    '[data-testid="project-create-menu-trigger"]',
+    '[aria-label="新建项目"]',
+  ];
+  const candidates = [{ workspaceId: "p1", title: "Alpha" }];
+  const h = createHarness({
+    createWorkspace: () => ({
+      ok: false,
+      error: "create_trigger_not_found",
+      selectorHits,
+      triggerSelectors,
+      sidebarVisible: false,
+      url: "chrome://doubao-chat/chat/",
+      waitedMs: 7000,
+      candidates,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "task", workspacePath: "D:\\NewProj" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "create_trigger_not_found");
+  assert.equal(res.route, "workspace");
+  // diagnostics must stay at the top level, not be collapsed into `reason`
+  assert.deepEqual(res.selectorHits, selectorHits);
+  assert.deepEqual(res.triggerSelectors, triggerSelectors);
+  assert.equal(res.sidebarVisible, false);
+  assert.equal(res.url, "chrome://doubao-chat/chat/");
+  assert.equal(res.waitedMs, 7000);
+  assert.deepEqual(res.candidates, candidates);
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-2 open_workspace failure keeps control diagnostics instead of collapsing to a bare reason", async () => {
+  const selectorHits = { projectRow: 0, sidebarEntry: 0, menuTrigger: 1 };
+  const candidates = [{ workspaceId: "777", title: "Proj" }];
+  const h = createHarness({
+    openWorkspace: () => ({
+      ok: false,
+      error: "workspace_open_timeout",
+      selectorHits,
+      triggerSelectors: ['[data-testid="project-row"]'],
+      sidebarVisible: true,
+      url: "chrome://doubao-chat/chat/workspace/777",
+      waitedMs: 8000,
+      candidates,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "task", workspaceId: "777" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "workspace_open_timeout");
+  assert.deepEqual(res.selectorHits, selectorHits);
+  assert.equal(res.sidebarVisible, true);
+  assert.equal(res.url, "chrome://doubao-chat/chat/workspace/777");
+  assert.equal(res.waitedMs, 8000);
+  assert.deepEqual(res.candidates, candidates);
+  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+});
+
+test("P0-1 write_failed escalates to CDP insert and retries only the send half", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const prompt = "写一份周报";
+  let sendCount = 0;
+  const escalations = makeEscalationStub(() => ({
+    ok: true,
+    inserted: true,
+    sendButtonFound: true,
+    editorSelector: EDITOR_SELECTOR_STRICT,
+    stage: "done",
+  }));
+  const h = createHarness({
+    adapterDeps: { ...deps, doubaoInputTransport: escalations.transport },
+    sendResponse: () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        return {
+          ok: false,
+          sent: false,
+          reason: "write_failed",
+          retryWithCdp: true,
+          editorSelector: EDITOR_SELECTOR_STRICT,
+          editorEditable: true,
+          sendButtonFound: true,
+          writeTextLength: 0,
+          signals: { ...WRITE_FAILED_SIGNALS },
+        };
+      }
+      return {
+        ok: true,
+        sent: true,
+        confirmedBy: "response_count",
+        signals: { ...WRITE_FAILED_SIGNALS, editor_cleared: true, response_count: true },
+      };
+    },
+  });
+  const res = await h.adapter.send({ prompt });
+  assert.equal(escalations.calls.length, 1);
+  assert.equal(escalations.calls[0].targetId, "chat");
+  assert.equal(escalations.calls[0].text, prompt);
+  assert.equal(escalations.calls[0].clickSend, false);
+  const sends = h.calls.filter((c) => c.kind === "send");
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].options.skipWrite, undefined);
+  assert.equal(sends[1].options.skipWrite, true);
+  assert.ok((sends[1].options.waitMs || 0) >= 2500, "retry must widen the confirm window");
+  assert.equal(res.ok, true);
+  assert.equal(res.cdpEscalation.attempted, true);
+  assert.equal(res.cdpEscalation.mode, "cdp_after_failure");
+  assert.equal(res.cdpEscalation.steps.length, 1);
+  assert.equal(res.cdpEscalation.steps[0].kind, "insert_text_after_failure");
+  assert.equal(res.cdpEscalation.steps[0].inserted, true);
+  assert.equal(res.cdpEscalation.firstAttempt.reason, "write_failed");
+});
+
+test("P0-1 failed CDP escalation keeps write_failed and never re-runs the script a second time", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const escalations = makeEscalationStub(() => ({
+    ok: false,
+    inserted: false,
+    error: "attachToTarget returned no sessionId",
+  }));
+  const h = createHarness({
+    adapterDeps: { ...deps, doubaoInputTransport: escalations.transport },
+    sendResponse: () => ({
+      ok: false,
+      sent: false,
+      reason: "write_failed",
+      retryWithCdp: true,
+      editorSelector: EDITOR_SELECTOR_STRICT,
+      editorEditable: true,
+      sendButtonFound: true,
+      writeTextLength: 0,
+      signals: { ...WRITE_FAILED_SIGNALS },
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "hello" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "write_failed");
+  assert.equal(res.cdpEscalation.attempted, true);
+  assert.equal(res.cdpEscalation.mode, "cdp_after_failure");
+  assert.equal(res.cdpEscalation.steps[0].ok, false);
+  assert.equal(res.cdpEscalation.steps[0].inserted, false);
+  assert.match(String(res.cdpEscalation.steps[0].error), /no sessionId/);
+  // a failed escalation must not trigger a second scripted write
+  assert.equal(h.calls.filter((c) => c.kind === "send").length, 1);
+});
+
+test("P0-1 cdpInput:true types through CDP first and skips the scripted write", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const escalations = makeEscalationStub(() => ({
+    ok: true,
+    inserted: true,
+    sendButtonFound: true,
+    editorSelector: EDITOR_SELECTOR_STRICT,
+    stage: "done",
+  }));
+  const h = createHarness({
+    adapterDeps: { ...deps, doubaoInputTransport: escalations.transport },
+    sendResponse: () => ({
+      ok: true,
+      sent: true,
+      confirmedBy: "response_count",
+      signals: { ...WRITE_FAILED_SIGNALS, editor_cleared: true, response_count: true },
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "hello", cdpInput: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.cdpEscalation.attempted, true);
+  assert.equal(res.cdpEscalation.mode, "cdp_first");
+  assert.equal(escalations.calls.length, 1);
+  assert.equal(escalations.calls[0].targetId, "chat");
+  assert.equal(escalations.calls[0].text, "hello");
+  assert.equal(escalations.calls[0].clickSend, false);
+  const sends = h.calls.filter((c) => c.kind === "send");
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].options.skipWrite, true);
+});
+
+test("P0-1 send_not_confirmed clicks the measured send button via CDP mouse without clearing the draft", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const escalations = makeEscalationStub(() => ({
+    ok: true,
+    inserted: false,
+    clicked: true,
+    sendButtonFound: true,
+    stage: "click",
+  }));
+  const h = createHarness({
+    adapterDeps: { ...deps, doubaoInputTransport: escalations.transport },
+    sendResponse: () => ({
+      ok: false,
+      sent: false,
+      reason: "send_not_confirmed",
+      retryWithCdp: false,
+      sendButtonFound: true,
+      responseCountBefore: 2,
+      editorSelector: EDITOR_SELECTOR_STRICT,
+      editorEditable: true,
+      writeTextLength: 5,
+      signals: { ...WRITE_FAILED_SIGNALS },
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "hello" });
+  assert.equal(escalations.calls.length, 1);
+  assert.equal(escalations.calls[0].clickSend, true);
+  // never wipe a draft that is already sitting in the composer
+  assert.equal(escalations.calls[0].clear, false);
+  const steps = res.cdpEscalation.steps;
+  assert.ok(Array.isArray(steps));
+  assert.equal(steps[steps.length - 1].kind, "dispatch_mouse_click");
+  assert.equal(steps[steps.length - 1].clicked, true);
+  assert.ok(h.calls.some((c) => c.kind === "status"), "response growth must be polled");
+  assert.equal(res.ok, true);
+  assert.equal(res.confirmedBy, "cdp_mouse_click");
+  assert.equal(res.cdpConfirmed.responseCount, 3);
+});
+
+test("P0-1 send_not_confirmed keeps editor diagnostics and all four signal keys in the result", async () => {
+  const { deps } = makeInstantAdapterDeps();
+  const signals = { ...WRITE_FAILED_SIGNALS };
+  const escalations = makeEscalationStub(() => ({
+    ok: false,
+    inserted: false,
+    clicked: false,
+    error: "send button not measurable",
+  }));
+  const h = createHarness({
+    adapterDeps: { ...deps, doubaoInputTransport: escalations.transport },
+    sendResponse: () => ({
+      ok: false,
+      sent: false,
+      reason: "send_not_confirmed",
+      retryWithCdp: false,
+      editorSelector: EDITOR_SELECTOR_STRICT,
+      editorEditable: true,
+      sendButtonFound: false,
+      writeTextLength: 0,
+      signals,
+    }),
+  });
+  const res = await h.adapter.send({ prompt: "hello" });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "send_not_confirmed");
+  assert.equal(res.editorSelector, EDITOR_SELECTOR_STRICT);
+  assert.equal(res.editorEditable, true);
+  assert.equal(res.sendButtonFound, false);
+  assert.equal(res.writeTextLength, 0);
+  assert.deepEqual(res.signals, signals);
+  assert.deepEqual(Object.keys(res.signals).sort(), [
+    "editor_cleared",
+    "response_count",
+    "running",
+    "url_changed",
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// Doubao multi-View in-page concurrency: view discovery, health gating,
+// per-view leases and per-view operation locks.
+// ---------------------------------------------------------------------------
+
+/** One CDP status payload for a single view (`?viewId=<viewId>`). */
+function makeViewStatus(viewId, extra = {}) {
+  return {
+    ok: true,
+    state: "idle",
+    title: `豆包 ${viewId}`,
+    url: `doubao://doubao-launcher/chat?viewId=${viewId}`,
+    // Real conversation ids are numeric: the ready/expect matcher parses
+    // `/chat/(\d+)` out of the reported url.
+    sessionId: `9${viewId}`,
+    workspaceId: null,
+    inWorkspace: false,
+    textboxReady: true,
+    editorEditable: true,
+    responseCount: 1,
+    lastResponseTail: "",
+    ...extra,
+  };
+}
+
+/** Launcher `/chat?viewId=` targets, i.e. real editable Doubao views. */
+function makeViewTabs(viewIds) {
+  return viewIds.map((viewId) => ({
+    type: "page",
+    targetId: `V${viewId}`,
+    url: `doubao://doubao-launcher/chat?viewId=${viewId}`,
+    title: `豆包 ${viewId}`,
+  }));
+}
+
+function makeTwoViewHarness(extra = {}) {
+  return createHarness({
+    tabs: makeViewTabs(["101", "102"]),
+    statusByTarget: {
+      V101: makeViewStatus("101"),
+      V102: makeViewStatus("102"),
+    },
+    ...extra,
+  });
+}
+
+/**
+ * Fake monotonic clock for adapter polling loops: `sleep(ms)` advances time
+ * instead of waiting, so `openViewTimeoutMs` deadlines resolve instantly.
+ */
+function makeInstantViewDeps() {
+  const clock = { now: Date.now() };
+  return {
+    clock,
+    deps: {
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += Math.max(1, Number(ms) || 1);
+      },
+      withOperationLock: async (_name, fn) => await fn(),
+    },
+  };
+}
+
+test("doubao view helpers: viewId parsing, launcher /chat is a real view, health reasons, picker reasons", () => {
+  assert.equal(parseDoubaoViewId("doubao://doubao-launcher/chat?viewId=101"), "101");
+  assert.equal(parseDoubaoViewId("https://doubao.example/chat?a=1&viewId=202"), "202");
+  assert.equal(parseDoubaoViewId("chrome://doubao-chat/chat/123"), "");
+
+  // Launcher pages hosting a real chat surface are views, not helpers.
+  assert.equal(isDoubaoChatViewUrl("doubao://doubao-launcher/chat?viewId=101"), true);
+  assert.equal(isDoubaoChatViewUrl("chrome://doubao-launcher/chat"), true);
+  assert.equal(isDoubaoChatViewUrl("doubao://doubao-launcher/home"), false);
+  assert.equal(isDoubaoChatViewUrl("doubao://doubao-background/"), false);
+  assert.equal(isDoubaoChatViewUrl("chrome://drive-iframe/x"), false);
+  assert.equal(isDoubaoChatViewUrl("devtools://devtools/bundled/inspector.html"), false);
+  assert.equal(isDoubaoChatViewUrl("about:blank"), false);
+  assert.equal(isDoubaoChatViewUrl("https://preheat.local/"), false);
+
+  assert.deepEqual(doubaoViewHealth({ editorEditable: false }), {
+    ok: false,
+    reason: "editor_not_editable",
+  });
+  assert.deepEqual(doubaoViewHealth({ textboxReady: false }), {
+    ok: false,
+    reason: "textbox_missing",
+  });
+  assert.deepEqual(doubaoViewHealth({ state: "foreign" }), {
+    ok: false,
+    reason: "foreign_session",
+  });
+  assert.deepEqual(
+    doubaoViewHealth({ healthProbed: true, textboxReady: null, editorEditable: null }),
+    { ok: false, reason: "editor_not_ready" }
+  );
+  assert.deepEqual(doubaoViewHealth({ healthProbed: true, textboxReady: true }), {
+    ok: true,
+    reason: null,
+  });
+  assert.deepEqual(doubaoViewHealth(null), { ok: false, reason: "invalid_view" });
+
+  assert.deepEqual(doubaoViewLeaseKeys("V1", "9101"), [
+    "doubao:target:V1",
+    "doubao:session:9101",
+  ]);
+  assert.deepEqual(doubaoViewLeaseKeys("V1", ""), ["doubao:target:V1"]);
+  assert.deepEqual(doubaoViewLeaseKeys("", "9101"), ["doubao:session:9101"]);
+  assert.deepEqual(doubaoViewLeaseKeys("", ""), []);
+  assert.equal(viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "V1"), "doubao-view:V1");
+  assert.equal(viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "101"), "doubao-view:101");
+
+  const views = [
+    {
+      targetId: "fake",
+      viewId: "100",
+      url: "doubao://doubao-launcher/chat?viewId=100",
+      title: "",
+      state: "idle",
+      editorEditable: false,
+      textboxReady: true,
+      sessionId: "9100",
+      leased: false,
+      healthy: false,
+      healthReason: "editor_not_editable",
+    },
+    {
+      targetId: "V1",
+      viewId: "101",
+      url: "doubao://doubao-launcher/chat?viewId=101",
+      title: "",
+      state: "running",
+      editorEditable: true,
+      textboxReady: true,
+      sessionId: "9101",
+      leased: false,
+      healthy: true,
+    },
+    {
+      targetId: "V2",
+      viewId: "102",
+      url: "doubao://doubao-launcher/chat?viewId=102",
+      title: "",
+      state: "idle",
+      editorEditable: true,
+      textboxReady: true,
+      sessionId: "9102",
+      leased: false,
+      healthy: true,
+    },
+  ];
+  const auto = pickDoubaoView(views);
+  assert.equal(auto.ok, true);
+  assert.equal(auto.targetId, "V2"); // fake skipped, idle wins over running
+  assert.equal(auto.viewId, "102");
+  assert.equal(pickDoubaoView(views, { targetId: "101" }).targetId, "V1"); // viewId value hits
+  assert.equal(pickDoubaoView(views, { sessionId: "9101" }).targetId, "V1");
+  assert.equal(pickDoubaoView(views, { targetId: "nope" }).reason, "target_not_found");
+  assert.equal(pickDoubaoView(views, { targetId: "fake" }).reason, "view_not_editable");
+  assert.equal(pickDoubaoView(views, { sessionId: "nope" }).reason, "session_not_open");
+
+  const ownLease = {
+    resourceKey: "doubao:target:V2",
+    conversationId: "conv-A",
+    jobKey: "job-1",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  assert.equal(findDoubaoViewLease({ targetId: "V2" }, { leases: [ownLease] }), ownLease);
+  assert.equal(findDoubaoViewLease({ targetId: "V1" }, { leases: [ownLease] }), null);
+  // Automatic mode also skips the caller's own running job...
+  assert.equal(
+    pickDoubaoView(views, { owner: "conv-A", leases: [ownLease] }).targetId,
+    "V1"
+  );
+  // ...but an explicit target still continues its own conversation.
+  assert.equal(
+    pickDoubaoView(views, { targetId: "V2", owner: "conv-A", leases: [ownLease] }).targetId,
+    "V2"
+  );
+  const bothLeased = [
+    ownLease,
+    {
+      resourceKey: "doubao:target:V1",
+      conversationId: "conv-B",
+      jobKey: "job-b",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    },
+  ];
+  const busy = pickDoubaoView(views, { owner: "conv-A", leases: bothLeased });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.reason, "no_free_doubao_view");
+  assert.equal(busy.busy, true);
+  assert.equal(busy.views.length, 3);
+});
+
+test("doubao multi-view: control tabs/views list every chat view with health and lease fields", async () => {
+  await withTempLeaseEnv("acm-doubao-views-", async () => {
+    const h = createHarness({
+      tabs: [
+        ...makeViewTabs(["101", "102", "103"]),
+        { type: "page", targetId: "bg", url: "doubao://doubao-background/", title: "bg" },
+        { type: "page", targetId: "blank", url: "about:blank", title: "" },
+      ],
+      statusByTarget: {
+        V101: makeViewStatus("101"),
+        V102: makeViewStatus("102"),
+        // Fake view: the input node exists but nothing is contenteditable.
+        V103: makeViewStatus("103", { editorEditable: false }),
+      },
+    });
+    const res = await h.adapter.control({ action: "tabs" });
+    assert.equal(res.ok, true);
+    assert.equal(res.count, 3);
+    assert.equal(res.healthyCount, 2);
+    assert.equal(res.leasedCount, 0);
+    assert.deepEqual(
+      res.views.map((view) => view.targetId),
+      ["V101", "V102", "V103"]
+    );
+    assert.deepEqual(Object.keys(res.views[0]).sort(), [
+      "editorEditable",
+      "healthy",
+      "leased",
+      "sessionId",
+      "state",
+      "targetId",
+      "textboxReady",
+      "title",
+      "url",
+      "viewId",
+    ]);
+    assert.deepEqual(res.views[0], {
+      targetId: "V101",
+      viewId: "101",
+      url: "doubao://doubao-launcher/chat?viewId=101",
+      title: "豆包 101",
+      state: "idle",
+      editorEditable: true,
+      textboxReady: true,
+      sessionId: "9101",
+      leased: false,
+      healthy: true,
+    });
+    assert.deepEqual(
+      res.views[2],
+      {
+        targetId: "V103",
+        viewId: "103",
+        url: "doubao://doubao-launcher/chat?viewId=103",
+        title: "豆包 103",
+        state: "idle",
+        editorEditable: false,
+        textboxReady: true,
+        sessionId: "9103",
+        leased: false,
+        healthy: false,
+        healthReason: "editor_not_editable",
+      },
+      "the fake view must be reported unhealthy with its reason"
+    );
+    // `tabs` and `views` are the same projection, both directions.
+    assert.deepEqual(res.tabs, res.views);
+    const alias = await h.adapter.control({ action: "views" });
+    assert.equal(alias.ok, true);
+    assert.equal(alias.count, 3);
+    assert.deepEqual(alias.views, res.views);
+    assert.deepEqual(alias.tabs, res.tabs);
+
+    const limited = await h.adapter.control({ action: "tabs", limit: 2 });
+    assert.equal(limited.count, 2);
+    assert.deepEqual(
+      limited.views.map((view) => view.targetId),
+      ["V101", "V102"]
+    );
+    assert.equal(limited.healthyCount, 2);
+  });
+});
+
+test("doubao multi-view: automatic send skips the fake view even when it is listed first", async () => {
+  await withTempLeaseEnv("acm-doubao-skipfake-", async () => {
+    const h = createHarness({
+      tabs: [
+        {
+          type: "page",
+          targetId: "fake",
+          url: "doubao://doubao-launcher/chat?viewId=100",
+          title: "假视图",
+        },
+        ...makeViewTabs(["101"]),
+      ],
+      statusByTarget: {
+        fake: makeViewStatus("100", { editorEditable: false }),
+        V101: makeViewStatus("101"),
+      },
+    });
+    const res = await h.adapter.send({ prompt: "hello" });
+    assert.equal(res.ok, true);
+    assert.equal(res.targetId, "V101");
+    assert.equal(res.viewId, "101");
+    const sendCalls = h.calls.filter((call) => call.kind === "send");
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].targetId, "V101");
+    assert.equal(
+      h.calls.some((call) => call.kind === "send" && call.targetId === "fake"),
+      false,
+      "a fake view must never receive a dispatch"
+    );
+  });
+});
+
+test("doubao multi-view: one supervisor's two jobs split across View1/View2 without stealing", async () => {
+  await withTempLeaseEnv("acm-doubao-split-", async () => {
+    const h = makeTwoViewHarness();
+    const first = await h.adapter.send({
+      prompt: "task one",
+      conversationId: "conv-A",
+      jobKey: "job-1",
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.targetId, "V101");
+    assert.equal(first.viewId, "101");
+
+    let leases = listActiveLeases();
+    const view1Lease = leases.find((lease) => lease.resourceKey === "doubao:target:V101");
+    assert.ok(view1Lease, "the dispatch must claim doubao:target:V101");
+    assert.equal(view1Lease.conversationId, "conv-A");
+    assert.equal(view1Lease.jobKey, "job-1");
+
+    // A forged/foreign lease can never take job-1's view while it is running.
+    assert.equal(
+      acquireLease({
+        resourceKey: "doubao:target:V101",
+        worker: "doubao",
+        targetId: "V101",
+        sessionId: "9101",
+        conversationId: "conv-B",
+        jobKey: "job-x",
+      }),
+      null
+    );
+
+    // Same supervisor, next job: the live job-1 lease forces a different view.
+    const second = await h.adapter.send({
+      prompt: "task two",
+      conversationId: "conv-A",
+      jobKey: "job-2",
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.targetId, "V102");
+    assert.notEqual(second.targetId, first.targetId);
+
+    leases = listActiveLeases();
+    const targetLeases = Object.fromEntries(
+      leases
+        .filter((lease) => String(lease.resourceKey || "").startsWith("doubao:target:"))
+        .map((lease) => [lease.resourceKey, lease.jobKey])
+    );
+    assert.deepEqual(targetLeases, {
+      "doubao:target:V101": "job-1",
+      "doubao:target:V102": "job-2",
+    });
+    // No cross-talk: each view received exactly one dispatch, in order.
+    assert.deepEqual(
+      h.calls
+        .filter((call) => call.kind === "send")
+        .map((call) => `${call.targetId}:${call.prompt}`),
+      ["V101:task one", "V102:task two"]
+    );
+  });
+});
+
+test("doubao multi-view: all healthy views leased elsewhere returns no_free_doubao_view and sends nothing", async () => {
+  await withTempLeaseEnv("acm-doubao-busy-", async () => {
+    acquireLease({
+      resourceKey: "doubao:target:V101",
+      worker: "doubao",
+      targetId: "V101",
+      sessionId: "9101",
+      conversationId: "conv-B",
+      jobKey: "job-b1",
+    });
+    acquireLease({
+      resourceKey: "doubao:target:V102",
+      worker: "doubao",
+      targetId: "V102",
+      sessionId: "9102",
+      conversationId: "conv-B",
+      jobKey: "job-b2",
+    });
+    const h = makeTwoViewHarness();
+    const res = await h.adapter.send({
+      prompt: "hello",
+      conversationId: "conv-A",
+      jobKey: "job-a",
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_free_doubao_view");
+    assert.equal(res.busy, true);
+    assert.equal(res.views.length, 2);
+    assert.deepEqual(
+      res.views.map((view) => view.targetId),
+      ["V101", "V102"]
+    );
+    assert.ok(res.views.every((view) => view.leased === true && view.leasedBy === "conv-B"));
+    assert.match(String(res.error), /no_free_doubao_view/);
+
+    // The running jobs are untouched: nothing typed, no lease stolen/added.
+    assert.equal(h.calls.some((call) => call.kind === "send"), false);
+    assert.equal(h.calls.some((call) => call.kind === "control"), false);
+    const leases = listActiveLeases();
+    assert.equal(leases.length, 2);
+    assert.ok(leases.every((lease) => lease.conversationId === "conv-B"));
+  });
+});
+
+test("doubao multi-view: sessionId and explicit targetId route precisely, unknown session is structured", async () => {
+  await withTempLeaseEnv("acm-doubao-route-", async () => {
+    const h = makeTwoViewHarness();
+    const bySession = await h.adapter.send({ prompt: "follow up", sessionId: "9102" });
+    assert.equal(bySession.ok, true);
+    assert.equal(bySession.targetId, "V102");
+    assert.equal(bySession.route, "session");
+    assert.equal(h.calls.filter((call) => call.kind === "send")[0].targetId, "V102");
+
+    // Explicit targetId wins even when the caller already holds that view.
+    assert.ok(
+      acquireLease({
+        resourceKey: "doubao:target:V101",
+        worker: "doubao",
+        targetId: "V101",
+        sessionId: "9101",
+        conversationId: "conv-A",
+        jobKey: "job-1",
+      })
+    );
+    const ownedLease = listActiveLeases().find(
+      (lease) => lease.resourceKey === "doubao:target:V101"
+    );
+    assert.ok(ownedLease, "V101 must really be leased by the caller before this send");
+    assert.equal(ownedLease.conversationId, "conv-A");
+    assert.equal(ownedLease.jobKey, "job-1");
+    const byTarget = await h.adapter.send({
+      prompt: "continue here",
+      targetId: "V101",
+      conversationId: "conv-A",
+      jobKey: "job-1",
+      newChat: false,
+    });
+    assert.equal(byTarget.ok, true);
+    assert.equal(byTarget.targetId, "V101");
+    assert.equal(byTarget.viewId, "101");
+    // The own lease is refreshed in place, never duplicated.
+    assert.equal(
+      listActiveLeases().filter((lease) => lease.resourceKey === "doubao:target:V101").length,
+      1
+    );
+    const lastSend = h.calls.filter((call) => call.kind === "send").at(-1);
+    assert.equal(lastSend.targetId, "V101");
+    assert.equal(lastSend.prompt, "continue here");
+
+    const missing = await h.adapter.send({ prompt: "hi", sessionId: "nope" });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "session_not_open");
+    assert.equal(missing.busy, undefined);
+    assert.equal(
+      h.calls.filter((call) => call.kind === "send").length,
+      2,
+      "an unroutable session must not type into any view"
+    );
+  });
+});
+
+test("doubao multi-view: autoOpenView degrades when createTarget fails or the new view is not editable", async () => {
+  await withTempLeaseEnv("acm-doubao-autoview-", async () => {
+    acquireLease({
+      resourceKey: "doubao:target:V101",
+      worker: "doubao",
+      targetId: "V101",
+      sessionId: "9101",
+      conversationId: "conv-B",
+      jobKey: "job-b1",
+    });
+    acquireLease({
+      resourceKey: "doubao:target:V102",
+      worker: "doubao",
+      targetId: "V102",
+      sessionId: "9102",
+      conversationId: "conv-B",
+      jobKey: "job-b2",
+    });
+
+    // (1) CDP refuses to create a target at all.
+    const failing = createHarness({
+      tabs: makeViewTabs(["101", "102"]),
+      statusByTarget: { V101: makeViewStatus("101"), V102: makeViewStatus("102") },
+      createTarget: () => {
+        throw new Error("target creation blocked");
+      },
+    });
+    const res1 = await failing.adapter.send({
+      prompt: "hello",
+      conversationId: "conv-A",
+      jobKey: "job-a",
+      autoOpenView: true,
+    });
+    assert.equal(res1.ok, false);
+    assert.equal(res1.reason, "no_free_doubao_view");
+    assert.equal(res1.busy, true);
+    assert.equal(res1.views.length, 2);
+    assert.equal(res1.autoOpenView.attempted, true);
+    assert.equal(res1.autoOpenView.ok, false);
+    assert.match(res1.autoOpenView.error, /createTarget failed/);
+    assert.equal(failing.calls.some((call) => call.kind === "send"), false);
+    assert.equal(
+      failing.cdpCalls.some((call) => call.method === "Target.closeTarget"),
+      false
+    );
+
+    // (2) Target is created but never becomes editable -> it is closed again.
+    const failedOpen = makeInstantViewDeps();
+    const opened = createHarness({
+      tabs: makeViewTabs(["101", "102"]),
+      statusByTarget: {
+        V101: makeViewStatus("101"),
+        V102: makeViewStatus("102"),
+        "auto-1": makeViewStatus("103", { editorEditable: false }),
+      },
+      createTarget: () => ({ targetId: "auto-1" }),
+      adapterDeps: failedOpen.deps,
+    });
+    const res2 = await opened.adapter.send({
+      prompt: "hello",
+      conversationId: "conv-A",
+      jobKey: "job-a",
+      autoOpenView: true,
+      openViewTimeoutMs: 1200,
+    });
+    assert.equal(
+      opened.cdpCalls.some(
+        (call) =>
+          call.method === "Target.createTarget" &&
+          call.params.url === "doubao://doubao-launcher/chat"
+      ),
+      true,
+      "autoOpenView must ask CDP for the default launcher chat url"
+    );
+    assert.equal(res2.ok, false);
+    assert.equal(res2.reason, "no_free_doubao_view");
+    assert.equal(res2.autoOpenView.attempted, true);
+    assert.equal(res2.autoOpenView.ok, false);
+    assert.equal(res2.autoOpenView.error, "opened_view_not_editable");
+    const closed = opened.cdpCalls.filter((call) => call.method === "Target.closeTarget");
+    assert.equal(closed.length, 1);
+    assert.equal(closed[0].params.targetId, "auto-1");
+    assert.equal(opened.tabs.some((tab) => tab.targetId === "auto-1"), false);
+    assert.equal(opened.calls.some((call) => call.kind === "send"), false);
+
+    // (3) A fresh HEALTHY view is used and never closed.
+    const healthyOpen = makeInstantViewDeps();
+    const grown = createHarness({
+      tabs: makeViewTabs(["101", "102"]),
+      statusByTarget: {
+        V101: makeViewStatus("101"),
+        V102: makeViewStatus("102"),
+        "auto-2": makeViewStatus("104"),
+      },
+      createTarget: () => ({ targetId: "auto-2" }),
+      adapterDeps: healthyOpen.deps,
+    });
+    const res3 = await grown.adapter.send({
+      prompt: "hello",
+      conversationId: "conv-A",
+      jobKey: "job-a",
+      autoOpenView: true,
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.targetId, "auto-2");
+    assert.equal(res3.viewId, "104");
+    assert.equal(
+      grown.cdpCalls.some((call) => call.method === "Target.closeTarget"),
+      false
+    );
+    assert.equal(grown.calls.filter((call) => call.kind === "send")[0].targetId, "auto-2");
+  });
+});
+
+test("doubao multi-view: DOUBAO_AUTO_OPEN_VIEW=0 hard-disables view creation even when autoOpenView:true", async () => {
+  await withTempLeaseEnv("acm-doubao-autoview-kill-", async () => {
+    acquireLease({
+      resourceKey: "doubao:target:V101",
+      worker: "doubao",
+      targetId: "V101",
+      sessionId: "9101",
+      conversationId: "conv-B",
+      jobKey: "job-b1",
+    });
+    acquireLease({
+      resourceKey: "doubao:target:V102",
+      worker: "doubao",
+      targetId: "V102",
+      sessionId: "9102",
+      conversationId: "conv-B",
+      jobKey: "job-b2",
+    });
+    const h = createHarness({
+      tabs: makeViewTabs(["101", "102"]),
+      statusByTarget: { V101: makeViewStatus("101"), V102: makeViewStatus("102") },
+      createTarget: () => ({ targetId: "auto-9" }),
+      adapterDeps: { ...makeInstantViewDeps().deps, env: { DOUBAO_AUTO_OPEN_VIEW: "0" } },
+    });
+    const res = await h.adapter.send({
+      prompt: "hello",
+      conversationId: "conv-A",
+      jobKey: "job-a",
+      autoOpenView: true,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_free_doubao_view");
+    assert.equal(res.autoOpenView.attempted, false);
+    assert.equal(res.autoOpenView.error, "auto_open_view_disabled_by_env");
+    // Nothing was created, nothing was typed, running jobs untouched.
+    assert.equal(
+      h.cdpCalls.some((call) => call.method === "Target.createTarget"),
+      false,
+      "env kill switch must not ask CDP for a new view"
+    );
+    assert.equal(h.calls.some((call) => call.kind === "send"), false);
+    assert.equal(listActiveLeases().length, 2);
+  });
+});
+
+test("doubao multi-view: dispatch locks are per view (doubao-view:<targetId>), never doubao-ui", async () => {
+  await withTempLeaseEnv("acm-doubao-locks-", async () => {
+    const lockNames = [];
+    const h = makeTwoViewHarness({
+      adapterDeps: {
+        withOperationLock: async (name, fn) => {
+          lockNames.push(String(name));
+          return await fn();
+        },
+      },
+    });
+    const first = await h.adapter.send({ prompt: "one", targetId: "V101" });
+    const second = await h.adapter.send({ prompt: "two", targetId: "V102" });
+    assert.equal(first.ok, true);
+    assert.equal(first.targetId, "V101");
+    assert.equal(second.ok, true);
+    assert.equal(second.targetId, "V102");
+    assert.deepEqual(lockNames, [
+      viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "V101"),
+      viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "V102"),
+    ]);
+    assert.deepEqual(lockNames, ["doubao-view:V101", "doubao-view:V102"]);
+    assert.equal(lockNames.includes("doubao-ui"), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Bug 1 regression: a commander `conversationId` (UUID) must never become a
+// Doubao session expectation, and a provisional / unreadable chat id must
+// never be reported as a foreign session.
+//
+// Real-machine failure this locks down:
+//   worker_send(worker:"doubao", newChat:true, chatMode:"chat")  -> viewId=101
+//     ?viewId=101  ->  /chat/local_...  ->  /chat/38463238109075714
+//   worker_status(worker:"doubao", targetId:"8B2609B1...")   (no sessionId)
+//     -> { ok:false, state:"foreign", reason:"foreign_session",
+//          expectedSessionId:"31a4e3b9-9b0b-4c7a-a361-61f4f42531c9" }
+// The UUID above is the supervisor conversationId, not a Doubao chat id, and
+// the same false verdict froze the completion wake monitor.
+// ---------------------------------------------------------------------------
+
+const BUG1_CONVERSATION_ID = "31a4e3b9-9b0b-4c7a-a361-61f4f42531c9";
+const BUG1_CHAT_ID = "38463238109075714";
+const BUG1_OTHER_CHAT_ID = "51234567890123456";
+
+/** Fake `check_doubao_status.js` payload for a settled Doubao chat view. */
+function makeBug1Status(extra = {}) {
+  return {
+    ok: true,
+    state: "idle",
+    title: "豆包",
+    url: `https://www.doubao.com/chat/${BUG1_CHAT_ID}`,
+    sessionId: BUG1_CHAT_ID,
+    workspaceId: null,
+    inWorkspace: false,
+    textboxReady: true,
+    editorEditable: true,
+    responseCount: 2,
+    lastResponseTail: "done",
+    ...extra,
+  };
+}
+
+/**
+ * One real editable Doubao view (`V1`) reporting a settled numeric chat id.
+ * `statusExtra` overrides single status fields, which is how these tests
+ * simulate "the id has not settled yet" and "this is another conversation".
+ */
+function makeBug1Harness(statusExtra = {}) {
+  const { deps } = makeInstantAdapterDeps();
+  return createHarness({
+    tabs: [
+      { type: "page", targetId: "BG", url: "doubao://doubao-background/", title: "bg" },
+      {
+        type: "page",
+        targetId: "V1",
+        url: `https://www.doubao.com/chat/${BUG1_CHAT_ID}`,
+        title: "豆包",
+      },
+    ],
+    statusByTarget: { V1: makeBug1Status(statusExtra) },
+    adapterDeps: deps,
+  });
+}
+
+test("Bug 1: isDoubaoProvisionalSessionId is true only for well-known provisional prefixes", () => {
+  for (const id of ["local_8f2c", "local:abc", "tmp_x", "TEMP_1", "pending-x"]) {
+    assert.equal(isDoubaoProvisionalSessionId(id), true, `${id} must be provisional`);
+  }
+  for (const id of [BUG1_CHAT_ID, "", null, undefined, BUG1_CONVERSATION_ID, "work-123"]) {
+    assert.equal(
+      isDoubaoProvisionalSessionId(id),
+      false,
+      `${String(id)} must NOT be provisional`
+    );
+  }
+  // The exact regression: a supervisor UUID is an ordinary non-numeric string.
+  assert.equal(isDoubaoProvisionalSessionId(BUG1_CONVERSATION_ID), false);
+  // A settled numeric chat id is never provisional, whatever its length.
+  assert.equal(isDoubaoProvisionalSessionId("0"), false);
+});
+
+test("Bug 1: doubaoSessionVerdict covers every reason and never treats a UUID as provisional", () => {
+  // No expectation at all (the `worker_status` call that used to go foreign).
+  assert.deepEqual(doubaoSessionVerdict("", BUG1_CHAT_ID), {
+    match: true,
+    foreign: false,
+    provisional: false,
+    reason: "no_expectation",
+  });
+  assert.deepEqual(doubaoSessionVerdict("", ""), {
+    match: true,
+    foreign: false,
+    provisional: true,
+    reason: "no_expectation_pending",
+  });
+  assert.equal(doubaoSessionVerdict(undefined, null).reason, "no_expectation_pending");
+  assert.equal(doubaoSessionVerdict(null, null).foreign, false);
+
+  // Unreadable actual id: unknown is never a different conversation.
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CHAT_ID, null), {
+    match: true,
+    foreign: false,
+    provisional: true,
+    reason: "session_pending",
+  });
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CHAT_ID, ""), {
+    match: true,
+    foreign: false,
+    provisional: true,
+    reason: "session_pending",
+  });
+
+  // Same id.
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CHAT_ID, BUG1_CHAT_ID), {
+    match: true,
+    foreign: false,
+    provisional: false,
+    reason: "exact",
+  });
+
+  // THE reported bug: UUID expectation vs the real numeric chat id. The UUID
+  // must not be rescued as provisional.
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CONVERSATION_ID, BUG1_CHAT_ID), {
+    match: false,
+    foreign: true,
+    provisional: false,
+    reason: "different_conversation",
+  });
+
+  // Two concrete but different conversations.
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CHAT_ID, BUG1_OTHER_CHAT_ID), {
+    match: false,
+    foreign: true,
+    provisional: false,
+    reason: "different_conversation",
+  });
+
+  // Two UI artifacts: indistinguishable before promotion.
+  assert.deepEqual(doubaoSessionVerdict("local_abc", "local_7a1b"), {
+    match: true,
+    foreign: false,
+    provisional: true,
+    reason: "both_provisional",
+  });
+
+  // A new chat promoted to its settled id on the SAME view.
+  assert.deepEqual(
+    doubaoSessionVerdict("local_abc", BUG1_CHAT_ID, { targetId: "A", boundTargetId: "A" }),
+    { match: true, foreign: false, provisional: false, reason: "promoted_from_local" }
+  );
+  // The same promotion observed on ANOTHER view is a different session.
+  assert.deepEqual(
+    doubaoSessionVerdict("local_abc", BUG1_CHAT_ID, { targetId: "A", boundTargetId: "B" }),
+    { match: false, foreign: true, provisional: false, reason: "promoted_on_other_view" }
+  );
+
+  // A settled id is bound and the SPA momentarily shows a fresh local_*.
+  assert.deepEqual(doubaoSessionVerdict(BUG1_CHAT_ID, "local_8f2c"), {
+    match: true,
+    foreign: false,
+    provisional: true,
+    reason: "local_settling",
+  });
+});
+
+test("Bug 1: status ignores conversationId and never reports a false foreign_session", async () => {
+  const h = makeBug1Harness();
+  // The exact shape the server polls with: targetId + the supervisor
+  // conversationId (a UUID), NO sessionId.
+  const withConv = await h.adapter.status({
+    targetId: "V1",
+    conversationId: BUG1_CONVERSATION_ID,
+    jobKey: "job-1",
+  });
+  assert.notEqual(withConv.ok, false);
+  assert.notEqual(withConv.state, "foreign");
+  assert.notEqual(withConv.reason, "foreign_session");
+  assert.equal(withConv.foreign, undefined);
+  assert.equal(withConv.sessionId, BUG1_CHAT_ID);
+  assert.equal(withConv.url, `https://www.doubao.com/chat/${BUG1_CHAT_ID}`);
+  // No expectation was created at all, so there is nothing to label.
+  assert.equal(withConv.expectedSessionId, undefined);
+  assert.equal(withConv.sessionVerdict, undefined);
+
+  const withoutConv = await h.adapter.status({ targetId: "V1" });
+  assert.notEqual(withoutConv.ok, false);
+  assert.notEqual(withoutConv.state, "foreign");
+  assert.notEqual(withoutConv.reason, "foreign_session");
+  assert.equal(withoutConv.sessionId, BUG1_CHAT_ID);
+  assert.deepEqual(
+    { ok: withoutConv.ok, state: withoutConv.state, sessionId: withoutConv.sessionId },
+    { ok: withConv.ok, state: withConv.state, sessionId: withConv.sessionId }
+  );
+});
+
+test("Bug 1: status still reports foreign_session for a genuinely different concrete chat", async () => {
+  const h = makeBug1Harness({
+    sessionId: BUG1_OTHER_CHAT_ID,
+    url: `https://www.doubao.com/chat/${BUG1_OTHER_CHAT_ID}`,
+  });
+  const res = await h.adapter.status({ targetId: "V1", sessionId: BUG1_CHAT_ID });
+  assert.equal(res.ok, false);
+  assert.equal(res.state, "foreign");
+  assert.equal(res.foreign, true);
+  assert.equal(res.reason, "foreign_session");
+  assert.equal(res.expectedSessionId, BUG1_CHAT_ID);
+  assert.equal(res.sessionId, BUG1_OTHER_CHAT_ID);
+  assert.equal(res.sessionVerdict, "different_conversation");
+  // A foreign verdict is a diagnostic payload, not a chat snapshot.
+  assert.equal("lastResponseTail" in res, false);
+  assert.equal("responseCount" in res, false);
+
+  // Same verdict when the expectation arrives as `expectedSessionId`.
+  const viaExpected = await h.adapter.status({
+    targetId: "V1",
+    expectedSessionId: BUG1_CHAT_ID,
+  });
+  assert.equal(viaExpected.ok, false);
+  assert.equal(viaExpected.reason, "foreign_session");
+  assert.equal(viaExpected.expectedSessionId, BUG1_CHAT_ID);
+
+  // A UUID passed *deliberately* as sessionId is still an unknown id, not a
+  // provisional one: the fix must not blanket-accept every non-numeric id.
+  const uuidAsSession = await h.adapter.status({
+    targetId: "V1",
+    sessionId: BUG1_CONVERSATION_ID,
+  });
+  assert.equal(uuidAsSession.ok, false);
+  assert.equal(uuidAsSession.reason, "foreign_session");
+  assert.equal(uuidAsSession.expectedSessionId, BUG1_CONVERSATION_ID);
+});
+
+test("Bug 1: status treats local_* -> settled id on the same view as promoted, not foreign", async () => {
+  const h = makeBug1Harness();
+  const promoted = await h.adapter.status({ targetId: "V1", sessionId: "local_8f2c" });
+  assert.notEqual(promoted.ok, false);
+  assert.notEqual(promoted.state, "foreign");
+  assert.notEqual(promoted.reason, "foreign_session");
+  assert.equal(promoted.sessionVerdict, "promoted_from_local");
+  assert.equal(promoted.expectedSessionId, "local_8f2c");
+  assert.equal(promoted.sessionId, BUG1_CHAT_ID);
+  // Promotion is a settled id: nothing provisional to flag.
+  assert.equal(promoted.sessionProvisional, undefined);
+
+  // local_* vs a different local_* is still the same conversation-to-be.
+  const hLocal = makeBug1Harness({
+    sessionId: "local_7a1b",
+    url: "https://www.doubao.com/chat/local_7a1b",
+  });
+  const bothLocal = await hLocal.adapter.status({ targetId: "V1", sessionId: "local_8f2c" });
+  assert.notEqual(bothLocal.ok, false);
+  assert.notEqual(bothLocal.state, "foreign");
+  assert.equal(bothLocal.sessionVerdict, "both_provisional");
+  assert.equal(bothLocal.sessionProvisional, true);
+  assert.equal(bothLocal.sessionId, "local_7a1b");
+});
+
+test("Bug 1: an unreadable chat id is pending, never foreign", async () => {
+  const h = makeBug1Harness({
+    sessionId: null,
+    url: "https://www.doubao.com/chat/local_8f2c",
+  });
+  const bySession = await h.adapter.status({ targetId: "V1", sessionId: BUG1_CHAT_ID });
+  assert.notEqual(bySession.ok, false);
+  assert.notEqual(bySession.state, "foreign");
+  assert.notEqual(bySession.reason, "foreign_session");
+  assert.equal(bySession.sessionVerdict, "session_pending");
+  assert.equal(bySession.sessionProvisional, true);
+  assert.equal(bySession.expectedSessionId, BUG1_CHAT_ID);
+  assert.equal(bySession.sessionId, null);
+
+  const byExpected = await h.adapter.status({
+    targetId: "V1",
+    expectedSessionId: BUG1_CHAT_ID,
+  });
+  assert.notEqual(byExpected.ok, false);
+  assert.notEqual(byExpected.state, "foreign");
+  assert.equal(byExpected.sessionVerdict, "session_pending");
+  assert.equal(byExpected.sessionProvisional, true);
+});
+
+test("Bug 1: open_conversation readiness never pins the supervisor conversationId", async () => {
+  await withTempLeaseEnv("acm-doubao-bug1-ready-", async () => {
+    const { deps } = makeInstantAdapterDeps();
+    const build = () =>
+      createHarness({
+        tabs: [
+          { type: "page", targetId: "BG", url: "doubao://doubao-background/", title: "bg" },
+          {
+            type: "page",
+            targetId: "V1",
+            url: `https://www.doubao.com/chat/${BUG1_CHAT_ID}`,
+            title: "豆包",
+          },
+        ],
+        statusByTarget: { V1: makeBug1Status() },
+        adapterDeps: deps,
+        control: {
+          // Navigating to a fresh chat: the control script has no id to report
+          // yet, exactly like the real /chat/<id> redirect in flight.
+          open_conversation: () => ({
+            ok: true,
+            method: "navigate",
+            sessionId: null,
+            url: "https://www.doubao.com/chat/",
+            navigating: true,
+            switched: true,
+          }),
+        },
+        readyResponse: () => ({
+          ok: true,
+          ready: true,
+          editorReady: true,
+          url: `https://www.doubao.com/chat/${BUG1_CHAT_ID}`,
+          sessionId: BUG1_CHAT_ID,
+          workspaceId: null,
+          inWorkspace: false,
+          plainChat: false,
+        }),
+      });
+    const readyCallsOf = (h) => h.calls.filter((call) => call.kind === "ready");
+
+    // Only `conversationId` (the value the server injects on every web poll):
+    // the readiness probe must stay unpinned and the id must never travel into
+    // it as `expectSessionId`.
+    const hConv = build();
+    const convOnly = await hConv.adapter.control({
+      action: "open_conversation",
+      targetId: "V1",
+      conversationId: BUG1_CONVERSATION_ID,
+      jobKey: "job-1",
+    });
+    assert.notEqual(convOnly.ok, false);
+    const convReady = readyCallsOf(hConv);
+    assert.ok(convReady.length >= 1, "open_conversation must wait for readiness");
+    for (const call of convReady) {
+      assert.equal(call.args.expectSessionId, undefined);
+      assert.equal(
+        Object.values(call.args).some((value) => String(value) === BUG1_CONVERSATION_ID),
+        false,
+        "the conversationId must never reach the readiness probe"
+      );
+    }
+
+    // With a real Doubao sessionId the probe IS pinned to it.
+    const hSession = build();
+    const withSession = await hSession.adapter.control({
+      action: "open_conversation",
+      targetId: "V1",
+      sessionId: BUG1_CHAT_ID,
+      conversationId: BUG1_CONVERSATION_ID,
+    });
+    assert.notEqual(withSession.ok, false);
+    const sessionReady = readyCallsOf(hSession);
+    assert.ok(sessionReady.length >= 1);
+    assert.equal(sessionReady[0].args.expectSessionId, BUG1_CHAT_ID);
+  });
+});
+
+test("Bug 1: the session-verdict helpers are public named exports", async () => {
+  const mod = await import("../adapters/doubao.mjs");
+  assert.equal(typeof mod.isDoubaoProvisionalSessionId, "function");
+  assert.equal(typeof mod.doubaoSessionVerdict, "function");
+  assert.equal(typeof mod.createDoubaoAdapter, "function");
+  // The imported bindings must be the very same functions.
+  assert.equal(mod.isDoubaoProvisionalSessionId, isDoubaoProvisionalSessionId);
+  assert.equal(mod.doubaoSessionVerdict, doubaoSessionVerdict);
 });

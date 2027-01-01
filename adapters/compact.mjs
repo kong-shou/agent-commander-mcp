@@ -116,6 +116,10 @@ export function compactWorkerStatus(workerName, snapshot, verbose = false) {
 
   const tailLimit = verbose ? outputCfg.verboseTailLimit : outputCfg.tailLimit;
   if (typeof out.stdoutTail === "string") out.stdoutTail = truncateTail(out.stdoutTail, tailLimit);
+  if (typeof out.reply === "string") out.reply = truncateTail(out.reply, tailLimit);
+  if (!verbose && Array.isArray(out.tools) && out.tools.length > 20) {
+    out.tools = out.tools.slice(0, 20);
+  }
   if (typeof out.lastReply === "string") out.lastReply = truncateTail(out.lastReply, tailLimit);
   if (out.lastReply && typeof out.lastReply === "object" && typeof out.lastReply.text === "string") {
     out.lastReply = {

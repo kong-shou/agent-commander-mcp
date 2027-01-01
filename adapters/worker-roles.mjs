@@ -30,6 +30,16 @@ export const WORKER_PROFILES = {
     role: "通用编码 + 重构兜底",
     duties: ["通用功能实现、修 bug、重构", "命令行与工程杂项", "以上专长不匹配或不可用时兜底"],
   },
+  opencode: {
+    label: "OpenCode CLI",
+    short: "OpenCode",
+    role: "轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析",
+    duties: [
+      "多跳只读侦察与代码定位",
+      "小改动实现与快速验证",
+      "本地代码分析（轻量、低成本任务）",
+    ],
+  },
 };
 
 export function workerProfile(name) {
@@ -49,4 +59,9 @@ export const ROUTING_TABLE = [
   { worker: "deepseek", label: "DeepSeek (dsh)", role: "写后端代码 + 全量测试" },
   { worker: "gemini-web", label: "Gemini（网页版）", role: "前端设计与前端实现 + 代码审核" },
   { worker: "codex", label: "Codex", role: "通用编码、重构、命令行杂项（兜底）" },
+  {
+    worker: "opencode",
+    label: "OpenCode CLI",
+    role: "轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析",
+  },
 ];

@@ -647,6 +647,65 @@ export function isLeasedByOther(resourceKey, ownerConversationId, opts = {}) {
 }
 
 /**
+ * Per-view Doubao lease resource keys, ordered target-first.
+ *
+ * Multi-view concurrency (several `viewId` chat surfaces inside one Doubao
+ * desktop client) is leased per `targetId`, with the live conversation
+ * `sessionId` as a secondary pin so "continue that conversation" still routes
+ * to a view even when the launcher recycles its target.
+ */
+export function doubaoViewLeaseKeys(targetId, sessionId) {
+  const keys = [];
+  const target = String(targetId || "").trim();
+  const session = String(sessionId || "").trim();
+  if (target) keys.push(`doubao:target:${target}`);
+  if (session) keys.push(`doubao:session:${session}`);
+  return keys;
+}
+
+/**
+ * Operation-lock name scoped to one view/target, so dispatch and status
+ * probing on View A never serialize behind View B:
+ *   `viewOperationLockName("doubao-view", targetId)` -> "doubao-view:<targetId>"
+ */
+export function viewOperationLockName(namespace, targetId) {
+  const ns =
+    String(namespace || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, "_") || "view";
+  // Keep the id verbatim (`doubao-view:<targetId>`): withOperationLock already
+  // sanitizes the lock FILENAME, so the in-memory name stays greppable.
+  const id = String(targetId || "").trim() || "default";
+  return `${ns}:${id}`;
+}
+
+/**
+ * First active lease that pins the given Doubao view, matched by resourceKey
+ * (`doubao:target:*` / `doubao:session:*`) or by the lease's targetId/sessionId
+ * markers. Returns `null` when the view is free.
+ */
+export function findDoubaoViewLease(view, opts = {}) {
+  const now = nowMsFrom(opts);
+  const leases =
+    opts && Array.isArray(opts.leases)
+      ? opts.leases.filter((lease) => isActiveLease(lease, now))
+      : listActiveLeases({ ...opts, now });
+  const targetId = String((view && view.targetId) || "").trim();
+  const sessionId = String((view && view.sessionId) || "").trim();
+  if (!targetId && !sessionId) return null;
+  const wanted = new Set(doubaoViewLeaseKeys(targetId, sessionId));
+  for (const lease of leases) {
+    if (!lease || typeof lease !== "object") continue;
+    if (wanted.has(String(lease.resourceKey || ""))) return lease;
+    const leaseTarget = String(lease.targetId || "").trim();
+    const leaseSession = String(lease.sessionId || "").trim();
+    if (targetId && leaseTarget === targetId) return lease;
+    if (sessionId && leaseSession === sessionId) return lease;
+  }
+  return null;
+}
+
+/**
  * Cross-process short mutual exclusion lock (e.g. Doubao SPA route switching
  * / DOM operations). Runs fn (sync or async) while holding a lock file next to
  * leases.json and releases it in finally.

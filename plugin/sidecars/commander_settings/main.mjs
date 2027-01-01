@@ -8,22 +8,31 @@
  *   GET  /api/config       -> { ok, configPath, config: masked, envStatus: { envName, hasEnvKey } }
  *   POST /api/config       -> { config, clearApiKey? } -> { ok, config: masked, savedAt }
  *   POST /api/test-api     -> { baseUrl?, model?, apiKey?, apiKeyEnv? } -> testConnection result
- *   GET  /api/status       -> { ok, version, bridge, doubao, geminiWeb, api }
+ *   GET  /api/status       -> { ok, version, bridge, doubao, geminiWeb, opencode, workers:{opencode}, api }
  *   GET  /api/flow/snapshot      -> { ok, version, updatedAt, counts, flows, activeLeases, recentEvents, archive }
  *   GET  /api/flow/stream        -> SSE snapshot stream (standalone node:http only)
  *   POST /api/flow/release-lease -> { jobKey?, resourceKey? } -> { ok, released }
  *   GET  /api/archive            -> { ok, items, tree, count, archivableCount }
  *   POST /api/archive            -> { keys? , sessions?, autoEligible?, reason? } -> { ok, archivedCount, items, tree, count, archivableCount }
  *   POST /api/archive/restore    -> { key } -> { ok, restored, key, items, tree, count, archivableCount }
+ *   GET  /api/board              -> { ok, generatedAt, boards, tasks, claims, handoff, protectedFiles, revertAlerts, messages, counts }
+ *   POST /api/board/message      -> { repoRoot?, cwd?, from?, to?, kind?, text } -> { ok, message, board }
+ *   POST /api/board/restore      -> { repoRoot?, path?, all? } -> { ok, restored, failed, repos, board }
+ *   POST /api/board/prune        -> { repoRoot?, keepDone?, maxAgeDays? } -> { ok, prunedTasks, prunedProtected, prunedAlerts, removedBackups, board }
  *
  * Managed mode: when ANTIGRAVITY_SIDECAR_WEB_PORT is set (and not --dev),
  * dynamic import('sidecar_sdk') + new SidecarApp(). Standalone mode:
  * --dev or no sidecar env -> node:http on 127.0.0.1:4789.
+ *
+ * Both modes are generated from ROUTE_TABLE (below), which is the single
+ * source of truth for the HTTP surface. Never hand-register a route in one
+ * mode only: add it to ROUTE_TABLE and both modes pick it up.
  */
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -43,12 +52,23 @@ import {
   traceReadRecent,
   unarchiveSession,
 } from "../../lib/commander-trace.mjs";
+import {
+  aggregateBoards,
+  listTrackedRepos,
+  postMessage,
+  pruneBoard,
+  restoreAllReverted,
+  restoreProtectedFile,
+} from "../../lib/commander-board.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WEB_DIR = path.join(__dirname, "web");
 const DEFAULT_PORT = 4789;
 const DEFAULT_HOST = "127.0.0.1";
 const VERSION = "1.7.1";
+const DEFAULT_OPENCODE_MODEL = "opencode-go/deepseek-v4.1-flash";
+const DEFAULT_OPENCODE_BIN_WIN = "D:\\Tools\\opencode\\opencode.cmd";
+const DEFAULT_OPENCODE_TIMEOUT_MS = 600000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const FLOW_DEFAULT_LIMIT = 80;
 const SSE_DEFAULT_DEBOUNCE_MS = 150;
@@ -209,6 +229,192 @@ function toSdkResponse(ResponseCtor, result) {
   };
 }
 
+/**
+ * SINGLE SOURCE OF TRUTH for the sidecar's HTTP surface.
+ *
+ * Both serving modes are generated from this table:
+ *   - createSettingsController().dispatch(...)  -> standalone node:http server
+ *   - startManagedSidecar(...)                  -> Antigravity SidecarApp
+ *
+ * This table exists because of a real drift bug: the managed registration kept
+ * its own hand-written list of app.api() calls, the four /api/board* routes
+ * were only ever added to the standalone dispatcher, and every board request on
+ * a real install 404'd (real installs run in managed mode). Adding a route here
+ * now registers it in BOTH modes; test/settings-sidecar.test.mjs compares the
+ * two modes' route sets so this cannot regress silently.
+ *
+ *   method   "GET" | "POST"
+ *   path     exact pathname
+ *   kind     "page" (html) | "api" (json) | "stream" (raw req/res SSE)
+ *   arg      "none" | "body" (request payload) | "query" (URL query object) | "raw"
+ *   handler  method name on the controller returned by createSettingsController
+ *   managed  false => cannot be registered on SidecarApp (needs the raw socket)
+ */
+const ROUTE_TABLE = [
+  { method: "GET", path: "/", kind: "page", arg: "none", handler: "handleIndex" },
+  { method: "GET", path: "/index.html", kind: "page", arg: "none", handler: "handleIndex" },
+  { method: "GET", path: "/api/config", kind: "api", arg: "none", handler: "handleGetConfig" },
+  { method: "POST", path: "/api/config", kind: "api", arg: "body", handler: "handlePostConfig" },
+  { method: "POST", path: "/api/test-api", kind: "api", arg: "body", handler: "handleTestApi" },
+  { method: "GET", path: "/api/status", kind: "api", arg: "none", handler: "handleStatus" },
+  {
+    method: "GET",
+    path: "/api/flow/snapshot",
+    kind: "api",
+    arg: "query",
+    handler: "handleFlowSnapshot",
+  },
+  {
+    method: "GET",
+    path: "/api/flow/stream",
+    kind: "stream",
+    arg: "raw",
+    handler: "handleFlowStream",
+    managed: false,
+  },
+  {
+    method: "POST",
+    path: "/api/flow/release-lease",
+    kind: "api",
+    arg: "body",
+    handler: "handleReleaseLease",
+  },
+  { method: "GET", path: "/api/archive", kind: "api", arg: "none", handler: "handleGetArchive" },
+  { method: "POST", path: "/api/archive", kind: "api", arg: "body", handler: "handlePostArchive" },
+  {
+    method: "POST",
+    path: "/api/archive/restore",
+    kind: "api",
+    arg: "body",
+    handler: "handleRestoreArchive",
+  },
+  { method: "GET", path: "/api/board", kind: "api", arg: "query", handler: "handleGetBoard" },
+  {
+    method: "POST",
+    path: "/api/board/message",
+    kind: "api",
+    arg: "body",
+    handler: "handleBoardMessage",
+  },
+  {
+    method: "POST",
+    path: "/api/board/restore",
+    kind: "api",
+    arg: "body",
+    handler: "handleBoardRestore",
+  },
+  {
+    method: "POST",
+    path: "/api/board/prune",
+    kind: "api",
+    arg: "body",
+    handler: "handleBoardPrune",
+  },
+];
+
+/**
+ * Public, side-effect-free view of ROUTE_TABLE (used by the drift-guard test
+ * that compares standalone dispatch against managed app.api() registration).
+ */
+export function listSidecarRoutes() {
+  return ROUTE_TABLE.map((route) => ({
+    method: route.method,
+    path: route.path,
+    kind: route.kind,
+    arg: route.arg,
+    managed: route.managed !== false,
+  }));
+}
+
+function routeKey(method, pathname) {
+  return `${String(method || "GET").toUpperCase()} ${String(pathname || "/")}`;
+}
+
+/** Finds the table entry for a method+path, ignoring raw-socket routes. */
+function findRoute(method, pathname) {
+  const wanted = routeKey(method, pathname);
+  for (const route of ROUTE_TABLE) {
+    if (route.kind === "stream") continue;
+    if (routeKey(route.method, route.path) === wanted) return route;
+  }
+  return null;
+}
+
+/**
+ * Calls one table entry on a controller. `handlers` is the controller object
+ * (or createSettingsController's internal handler map) — the same lookup in
+ * both modes, which is what keeps them from drifting apart.
+ */
+function invokeRoute(route, handlers, input = {}) {
+  if (route?.arg === "raw") {
+    // SSE routes write to the raw res and are owned by createStandaloneServer.
+    throw new Error(`route_needs_raw_socket:${route?.path}`);
+  }
+  const fn = handlers?.[route?.handler];
+  if (typeof fn !== "function") {
+    throw new Error(`unknown_route_handler:${route?.handler}`);
+  }
+  if (route.arg === "query") {
+    return fn(isPlainObject(input.query) ? input.query : queryOf(input.query ?? input.body));
+  }
+  if (route.arg === "body") return fn(input.body);
+  return fn();
+}
+
+function searchParamsToObject(params) {
+  const out = {};
+  if (!params || typeof params.entries !== "function") return out;
+  for (const [key, value] of params.entries()) out[key] = value;
+  return out;
+}
+
+function queryFromUrlString(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return {};
+  try {
+    if (text.includes("?")) {
+      return searchParamsToObject(new URL(text, "http://127.0.0.1").searchParams);
+    }
+    // A bare "a=1&b=2" would parse as a *path*, so read it as params directly.
+    if (!text.includes("/") && text.includes("=")) {
+      return searchParamsToObject(new URLSearchParams(text));
+    }
+    return searchParamsToObject(new URL(text, "http://127.0.0.1").searchParams);
+  } catch {
+    return {};
+  }
+}
+
+function scalarQueryEntries(value) {
+  const out = {};
+  for (const [key, entry] of Object.entries(value || {})) {
+    if (typeof entry === "string" || typeof entry === "number" || typeof entry === "boolean") {
+      out[key] = entry;
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalizes whatever a managed GET handler receives into a plain query object.
+ * Observed/possible SDK shapes: nothing, the URL string ("/p?a=1"), a bare
+ * "a=1&b=2" string, a URLSearchParams, { query }, a Request-like object with a
+ * url property, or a bare object of scalars.
+ */
+function queryOf(data) {
+  if (data === undefined || data === null) return {};
+  if (typeof data === "string") return queryFromUrlString(data);
+  if (typeof URLSearchParams !== "undefined" && data instanceof URLSearchParams) {
+    return searchParamsToObject(data);
+  }
+  if (isPlainObject(data)) {
+    if (data.query !== undefined && data.query !== null) return queryOf(data.query);
+    if (typeof data.url === "string") return queryFromUrlString(data.url);
+    return scalarQueryEntries(data);
+  }
+  return {};
+}
+
 export function createSettingsController(options = {}) {
   const env = options.env || process.env;
   const loadConfigFn =
@@ -239,10 +445,21 @@ export function createSettingsController(options = {}) {
     typeof options.unarchiveSession === "function" ? options.unarchiveSession : unarchiveSession;
   const webDir = options.webDir || DEFAULT_WEB_DIR;
   const webIndexPath = path.join(webDir, "index.html");
+  const boardRegistryPath =
+    typeof options.boardRegistryPath === "string" && options.boardRegistryPath.trim()
+      ? options.boardRegistryPath.trim()
+      : "";
+  // Every board call receives the controller's env so tests (and deployed
+  // sidecars) can redirect COMMANDER_BOARD_REGISTRY without touching $HOME.
+  const boardCallOpts = () => ({
+    env,
+    ...(boardRegistryPath ? { registryPath: boardRegistryPath } : {}),
+  });
   const probeTimeoutMs = Math.min(
     1200,
     Math.max(20, Number(options.probeTimeoutMs) || 1000)
   );
+  const spawnImpl = typeof options.spawnImpl === "function" ? options.spawnImpl : spawn;
   const bridgeBaseUrl = String(
     options.bridgeUrl || env.AGENT_COMMANDER_DSH_BRIDGE_URL || "http://127.0.0.1:8788"
   ).replace(/\/+$/, "");
@@ -274,6 +491,48 @@ export function createSettingsController(options = {}) {
     }
   }
 
+  // Normalizes the settings UI opencode payload: keeps the UI-facing fields
+  // (model/agent/format/enabled/role) and the canonical adapter fields
+  // (defaultModel/defaultAgent/defaultFormat, policy.workers.opencode.*) in
+  // sync before saveConfig performs strict validation.
+  function prepareOpencodeConfigPatch(patch) {
+    if (!isPlainObject(patch)) return patch;
+    const workersIn = isPlainObject(patch.workers) ? patch.workers : null;
+    const ocIn = workersIn && isPlainObject(workersIn.opencode) ? workersIn.opencode : null;
+    const policyIn = isPlainObject(patch.policy) ? patch.policy : null;
+    const policyWorkersIn = policyIn && isPlainObject(policyIn.workers) ? policyIn.workers : null;
+    const pOcIn =
+      policyWorkersIn && isPlainObject(policyWorkersIn.opencode) ? policyWorkersIn.opencode : null;
+    if (!ocIn && !pOcIn) return patch;
+
+    const oc = ocIn ? { ...ocIn } : {};
+    const pOc = pOcIn ? { ...pOcIn } : {};
+
+    if (typeof oc.model === "string" && oc.defaultModel === undefined) oc.defaultModel = oc.model;
+    if (typeof oc.defaultModel === "string" && oc.model === undefined) oc.model = oc.defaultModel;
+    if (typeof oc.agent === "string" && oc.defaultAgent === undefined) oc.defaultAgent = oc.agent;
+    if (typeof oc.defaultAgent === "string" && oc.agent === undefined) oc.agent = oc.defaultAgent;
+    if (typeof oc.format === "string" && oc.defaultFormat === undefined) oc.defaultFormat = oc.format;
+    if (typeof oc.defaultFormat === "string" && oc.format === undefined) oc.format = oc.defaultFormat;
+
+    // workers.opencode.enabled/role <-> policy.workers.opencode.enabled/role.
+    if (typeof oc.enabled === "boolean" && typeof pOc.enabled !== "boolean") pOc.enabled = oc.enabled;
+    if (typeof oc.role === "string" && typeof pOc.role !== "string") pOc.role = oc.role;
+    if (typeof pOc.enabled === "boolean" && typeof oc.enabled !== "boolean") oc.enabled = pOc.enabled;
+    if (typeof pOc.role === "string" && typeof oc.role !== "string") oc.role = pOc.role;
+
+    const next = { ...patch };
+    if (ocIn || Object.keys(oc).length > 0) {
+      next.workers = { ...(workersIn || {}), opencode: oc };
+    }
+    if (pOcIn || Object.keys(pOc).length > 0) {
+      const policy = { ...(policyIn || {}) };
+      policy.workers = { ...(policyWorkersIn || {}), opencode: pOc };
+      next.policy = policy;
+    }
+    return next;
+  }
+
   async function handleGetConfig() {
     try {
       const cfg = await Promise.resolve(loadConfigFn());
@@ -295,7 +554,8 @@ export function createSettingsController(options = {}) {
       return jsonResult({ ok: false, error: "missing_config" }, 400);
     }
     const clearApiKey = body.clearApiKey === true;
-    const patch = { ...body.config, ...(clearApiKey ? { clearApiKey: true } : {}) };
+    const prepared = prepareOpencodeConfigPatch(body.config);
+    const patch = { ...prepared, ...(clearApiKey ? { clearApiKey: true } : {}) };
     try {
       const saved = await Promise.resolve(saveConfigFn(patch, { clearApiKey }));
       return jsonResult({
@@ -542,16 +802,177 @@ export function createSettingsController(options = {}) {
     };
   }
 
+  function resolveOpencodeBin(cfg) {
+    const envBin = typeof env.OPENCODE_BIN === "string" ? env.OPENCODE_BIN.trim() : "";
+    if (envBin) return envBin;
+    const cfgBin =
+      typeof cfg?.workers?.opencode?.bin === "string" ? cfg.workers.opencode.bin.trim() : "";
+    if (cfgBin) return cfgBin;
+    if (process.platform === "win32") {
+      try {
+        if (fs.existsSync(DEFAULT_OPENCODE_BIN_WIN)) return DEFAULT_OPENCODE_BIN_WIN;
+      } catch {}
+    }
+    const pathBin = String(env.PATH || env.Path || "")
+      .split(path.delimiter)
+      .map((dir) => dir.trim())
+      .filter(Boolean)
+      .map((dir) => path.join(dir, process.platform === "win32" ? "opencode.cmd" : "opencode"))
+      .find((candidate) => {
+        try {
+          return fs.existsSync(candidate);
+        } catch {
+          return false;
+        }
+      });
+    return pathBin || "opencode";
+  }
+
+  function probeOpencodeVersion(bin, timeoutMs) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let stdout = "";
+      let stderr = "";
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(result);
+      };
+      let child = null;
+      try {
+        const isShim = /\.(cmd|bat)$/i.test(bin);
+        if (process.platform === "win32" && (isShim || !/[\\/]/.test(bin))) {
+          const comSpec = env.ComSpec || env.COMSPEC || "cmd.exe";
+          child = spawnImpl(comSpec, ["/d", "/s", "/c", `""${bin}" --version"`], {
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            env,
+          });
+        } else {
+          child = spawnImpl(bin, ["--version"], {
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+            env,
+          });
+        }
+      } catch (err) {
+        finish({ ok: false, version: null, error: String(err?.message || err) });
+        return;
+      }
+      if (child && child.stdout && typeof child.stdout.on === "function") {
+        child.stdout.on("data", (chunk) => {
+          if (stdout.length < 4000) stdout += String(chunk);
+        });
+      }
+      if (child && child.stderr && typeof child.stderr.on === "function") {
+        child.stderr.on("data", (chunk) => {
+          if (stderr.length < 2000) stderr += String(chunk);
+        });
+      }
+      if (child && typeof child.on === "function") {
+        child.on("error", (err) => {
+          finish({ ok: false, version: null, error: String(err?.code || err?.message || err) });
+        });
+        child.on("close", (code) => {
+          if (code === 0) {
+            const version =
+              stdout
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter(Boolean)[0] || null;
+            finish({ ok: true, version });
+          } else {
+            finish({
+              ok: false,
+              version: null,
+              error: stderr.trim().slice(0, 300) || `exit_${code}`,
+            });
+          }
+        });
+      } else {
+        finish({ ok: false, version: null, error: "spawn_unavailable" });
+        return;
+      }
+      timer = setTimeout(() => {
+        try {
+          if (child && typeof child.kill === "function") child.kill();
+        } catch {}
+        finish({ ok: false, version: null, error: "timeout" });
+      }, timeoutMs);
+      if (timer && typeof timer.unref === "function") timer.unref();
+    });
+  }
+
+  async function probeOpencode(cfg) {
+    const oc = isPlainObject(cfg?.workers?.opencode) ? cfg.workers.opencode : {};
+    const policyOc = isPlainObject(cfg?.policy?.workers?.opencode)
+      ? cfg.policy.workers.opencode
+      : {};
+    const model =
+      [oc.model, oc.defaultModel].map((v) => (typeof v === "string" ? v.trim() : "")).find(Boolean) ||
+      DEFAULT_OPENCODE_MODEL;
+    const agent =
+      [oc.agent, oc.defaultAgent].map((v) => (typeof v === "string" ? v.trim() : "")).find(Boolean) ||
+      "";
+    const format =
+      [oc.format, oc.defaultFormat].map((v) => (typeof v === "string" ? v.trim() : "")).find(Boolean) ||
+      "json";
+    const variant =
+      [oc.variant, oc.reasoningEffort].map((v) => (typeof v === "string" ? v.trim() : "")).find(Boolean) ||
+      "";
+    const rawTimeout = Number(oc.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout >= 1000 ? Math.floor(rawTimeout) : DEFAULT_OPENCODE_TIMEOUT_MS;
+    const enabled = oc.enabled !== false && policyOc.enabled !== false;
+    const role =
+      (typeof policyOc.role === "string" && policyOc.role.trim()) ||
+      (typeof oc.role === "string" && oc.role.trim()) ||
+      "轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析";
+    const bin = resolveOpencodeBin(cfg);
+    const base = {
+      available: false,
+      ok: false,
+      bin: null,
+      version: null,
+      model,
+      agent,
+      format,
+      variant,
+      reasoningEffort: typeof oc.reasoningEffort === "string" ? oc.reasoningEffort.trim() : "",
+      timeoutMs,
+      enabled,
+      role,
+    };
+    if (!bin) return { ...base, error: "opencode_not_found" };
+    const probe = await probeOpencodeVersion(bin, probeTimeoutMs);
+    if (probe.ok) {
+      return { ...base, available: true, ok: true, bin, version: probe.version };
+    }
+    const notFound = /^(ENOENT|not_found)$/i.test(String(probe.error || ""));
+    return {
+      ...base,
+      available: false,
+      ok: false,
+      bin: notFound ? null : bin,
+      version: null,
+      error: notFound ? "opencode_not_found" : probe.error,
+    };
+  }
+
   async function handleStatus() {
     const cfg = await Promise.resolve()
       .then(() => loadConfigFn())
       .catch(() => ({}));
     const masked = maskConfigFn(cfg || {});
     const envStatus = envStatusFor(cfg || {});
-    const [bridge, doubao, geminiWeb, apiDesc] = await Promise.all([
+    const [bridge, doubao, geminiWeb, opencode, apiDesc] = await Promise.all([
       probeBridge(),
       probeDoubao(cfg || {}),
       probeGeminiWeb(),
+      probeOpencode(cfg || {}),
       Promise.resolve()
         .then(() => apiWorker.describe())
         .catch(() => null),
@@ -575,6 +996,8 @@ export function createSettingsController(options = {}) {
       bridge,
       doubao,
       geminiWeb,
+      opencode,
+      workers: { opencode },
       api,
     });
   }
@@ -1019,6 +1442,203 @@ export function createSettingsController(options = {}) {
     }
   }
 
+  /**
+   * GET /api/board — aggregate every tracked repo's shared battle board.
+   * Never fails on "no data": empty arrays + zero counts are returned instead.
+   */
+  async function handleGetBoard(query = {}) {
+    try {
+      const verbose = query?.verbose === true || query?.verbose === "true" || query?.verbose === "1";
+      return jsonResult(aggregateBoards({ ...boardCallOpts(), includeMarkdown: verbose }));
+    } catch (err) {
+      return jsonResult({
+        ok: true,
+        generatedAt: new Date().toISOString(),
+        boards: [],
+        tasks: [],
+        claims: [],
+        handoff: [],
+        protectedFiles: [],
+        revertAlerts: [],
+        messages: [],
+        counts: { repos: 0, running: 0, done: 0, failed: 0, protected: 0, revertAlerts: 0, messages: 0 },
+        warning: errorText(err),
+      });
+    }
+  }
+
+  /**
+   * POST /api/board/message — append an inter-agent message to one repo board.
+   * Body: { repoRoot?, cwd?, from?, to?, kind?, text }.
+   * Without a target, the single tracked repo is used; multiple tracked repos
+   * require an explicit repoRoot/cwd. text is required.
+   */
+  async function handleBoardMessage(input) {
+    try {
+      const body = normalizeBodyInput(input);
+      const target = queryText(body.repoRoot || body.cwd || body.repo);
+      const text = queryText(body.text);
+      if (!text) return jsonResult({ ok: false, error: "text_required" }, 400);
+      let repoRoot = target;
+      if (!repoRoot) {
+        const repos = listTrackedRepos(boardCallOpts());
+        if (repos.length === 0) return jsonResult({ ok: false, error: "repo_not_found" }, 400);
+        if (repos.length > 1) return jsonResult({ ok: false, error: "repoRoot_required" }, 400);
+        repoRoot = repos[0];
+      }
+      const res = postMessage({
+        ...boardCallOpts(),
+        repoRoot,
+        from: queryText(body.from) || "commander",
+        to: queryText(body.to) || "*",
+        kind: queryText(body.kind) || "note",
+        text,
+      });
+      if (!res.ok) {
+        return jsonResult({ ok: false, error: res.reason || "post_failed" }, 400);
+      }
+      return jsonResult({
+        ok: true,
+        message: res.message,
+        board: aggregateBoards({ ...boardCallOpts(), includeMarkdown: false }),
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
+  /**
+   * POST /api/board/restore — lossless restore from .commander/backups/.
+   * Body: {} (restore every reverted file in every tracked repo),
+   *       { path } (that path in every repo that protects it),
+   *       { repoRoot|cwd, path }, { repoRoot|cwd, all:true }.
+   */
+  async function handleBoardRestore(input) {
+    try {
+      const body = normalizeBodyInput(input);
+      const target = queryText(body.repoRoot || body.cwd || body.repo);
+      const relPath = queryText(body.path || body.file);
+      if (body.all === false && !relPath) {
+        return jsonResult({ ok: false, error: "path_required" }, 400);
+      }
+      const all = body.all === true || (!relPath && body.all !== false);
+      const restored = [];
+      const failed = [];
+      const repos = [];
+      const targets = target ? [target] : listTrackedRepos(boardCallOpts());
+      for (const root of targets) {
+        try {
+          if (target || all) {
+            if (!all && relPath) {
+              const res = restoreProtectedFile({ ...boardCallOpts(), repoRoot: root, path: relPath });
+              if (!target && res.reason === "not_protected") continue;
+              repos.push({ repoRoot: root, ...res });
+              if (res.ok) restored.push({ repoRoot: root, path: res.path });
+              else {
+                failed.push({
+                  repoRoot: root,
+                  path: res.path || relPath,
+                  reason: res.reason || "restore_failed",
+                });
+              }
+              continue;
+            }
+            const res = restoreAllReverted({ ...boardCallOpts(), repoRoot: root, all: body.all === true });
+            if (res.reason === "not_git_repo") {
+              if (target) {
+                repos.push({ repoRoot: root, ...res });
+                failed.push({ repoRoot: root, path: relPath || null, reason: "not_git_repo" });
+              }
+              continue;
+            }
+            repos.push({
+              repoRoot: root,
+              ok: res.ok,
+              restored: res.restored,
+              failed: res.failed,
+              remainingAlerts: res.remainingAlerts,
+            });
+            for (const p of res.restored) restored.push({ repoRoot: root, path: p });
+            for (const f of res.failed) failed.push({ repoRoot: root, ...f });
+            continue;
+          }
+          // Cross-repo single path: skip repos that do not protect it.
+          const res = restoreProtectedFile({ ...boardCallOpts(), repoRoot: root, path: relPath });
+          if (res.reason === "not_protected") continue;
+          repos.push({ repoRoot: root, ...res });
+          if (res.ok) restored.push({ repoRoot: root, path: res.path });
+          else {
+            failed.push({
+              repoRoot: root,
+              path: res.path || relPath,
+              reason: res.reason || "restore_failed",
+            });
+          }
+        } catch (err) {
+          failed.push({ repoRoot: root, path: relPath || null, reason: errorText(err) });
+        }
+      }
+      return jsonResult({
+        ok: failed.length === 0,
+        restored,
+        failed,
+        repos,
+        board: aggregateBoards({ ...boardCallOpts(), includeMarkdown: false }),
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err), restored: [], failed: [] }, 500);
+    }
+  }
+
+  /** POST /api/board/prune — drop old finished tasks/alerts/backups. */
+  async function handleBoardPrune(input) {
+    try {
+      const body = normalizeBodyInput(input);
+      const target = queryText(body.repoRoot || body.cwd || body.repo);
+      const keepDone =
+        Number.isFinite(Number(body.keepDone)) && Number(body.keepDone) >= 0
+          ? Math.floor(Number(body.keepDone))
+          : undefined;
+      const maxAgeDays =
+        Number.isFinite(Number(body.maxAgeDays)) && Number(body.maxAgeDays) >= 0
+          ? Number(body.maxAgeDays)
+          : undefined;
+      const pruneOpts = {
+        ...boardCallOpts(),
+        ...(keepDone !== undefined ? { keepDone } : {}),
+        ...(maxAgeDays !== undefined ? { maxAgeDays } : {}),
+      };
+      const totals = {
+        prunedTasks: 0,
+        prunedProtected: 0,
+        prunedAlerts: 0,
+        removedBackups: 0,
+      };
+      const repos = [];
+      const targets = target ? [target] : listTrackedRepos(boardCallOpts());
+      for (const root of targets) {
+        const res = pruneBoard(root, pruneOpts);
+        if (res.ok === false) {
+          if (target) return jsonResult({ ok: false, error: res.reason || "prune_failed" }, 400);
+          continue;
+        }
+        totals.prunedTasks += res.prunedTasks || 0;
+        totals.prunedProtected += res.prunedProtected || 0;
+        totals.prunedAlerts += res.prunedAlerts || 0;
+        totals.removedBackups += res.removedBackups || 0;
+        repos.push({ repoRoot: root, ...res, board: undefined });
+      }
+      return jsonResult({
+        ok: true,
+        ...totals,
+        repos,
+        board: aggregateBoards({ ...boardCallOpts(), includeMarkdown: false }),
+      });
+    } catch (err) {
+      return jsonResult({ ok: false, error: errorText(err) }, 500);
+    }
+  }
+
   function handleFlowStream(req, res, query = {}) {
     const snapshotQuery = isPlainObject(query) ? { ...query } : {};
     const debounceMs =
@@ -1145,6 +1765,27 @@ export function createSettingsController(options = {}) {
     return cleanup;
   }
 
+  // Handler map keyed by the names ROUTE_TABLE uses. It is the standalone
+  // mode's half of the shared dispatch (the managed mode passes the controller
+  // object instead), so both modes call exactly the same functions.
+  const routeHandlers = {
+    handleIndex,
+    handleGetConfig,
+    handlePostConfig,
+    handleTestApi,
+    handleStatus,
+    handleFlowSnapshot,
+    handleFlowStream,
+    handleReleaseLease,
+    handleGetArchive,
+    handlePostArchive,
+    handleRestoreArchive,
+    handleGetBoard,
+    handleBoardMessage,
+    handleBoardRestore,
+    handleBoardPrune,
+  };
+
   async function dispatch(arg1 = {}, arg2, arg3) {
     let method = "GET";
     let pathname = "/";
@@ -1174,37 +1815,9 @@ export function createSettingsController(options = {}) {
     if (httpMethod === "OPTIONS") {
       return jsonResult({ ok: false, error: "method_not_allowed" }, 405);
     }
-    if (httpMethod === "GET" && (routePath === "/" || routePath === "/index.html")) {
-      return handleIndex();
-    }
-    if (httpMethod === "GET" && routePath === "/api/config") {
-      return await handleGetConfig();
-    }
-    if (httpMethod === "POST" && routePath === "/api/config") {
-      return await handlePostConfig(body);
-    }
-    if (httpMethod === "POST" && routePath === "/api/test-api") {
-      return await handleTestApi(body);
-    }
-    if (httpMethod === "GET" && routePath === "/api/status") {
-      return await handleStatus();
-    }
-    if (httpMethod === "GET" && routePath === "/api/flow/snapshot") {
-      return await handleFlowSnapshot(query);
-    }
-    if (httpMethod === "POST" && routePath === "/api/flow/release-lease") {
-      return await handleReleaseLease(body);
-    }
-    if (httpMethod === "GET" && routePath === "/api/archive") {
-      return await handleGetArchive();
-    }
-    if (httpMethod === "POST" && routePath === "/api/archive") {
-      return await handlePostArchive(body);
-    }
-    if (httpMethod === "POST" && routePath === "/api/archive/restore") {
-      return await handleRestoreArchive(body);
-    }
-    return jsonResult({ ok: false, error: "not_found" }, 404);
+    const route = findRoute(httpMethod, routePath);
+    if (!route) return jsonResult({ ok: false, error: "not_found" }, 404);
+    return await invokeRoute(route, routeHandlers, { body, query });
   }
 
   return {
@@ -1219,6 +1832,10 @@ export function createSettingsController(options = {}) {
     handleGetArchive,
     handlePostArchive,
     handleRestoreArchive,
+    handleGetBoard,
+    handleBoardMessage,
+    handleBoardRestore,
+    handleBoardPrune,
     dispatch,
     get webIndexPath() {
       return webIndexPath;
@@ -1404,78 +2021,38 @@ export async function startManagedSidecar(options = {}) {
       : globalThis.Response;
   const app = new SidecarApp();
   const send = (result) => toSdkResponse(ResponseCtor, result);
-  const queryOf = (data) => {
-    if (!data) return {};
-    if (isPlainObject(data) && isPlainObject(data.query)) return data.query;
-    if (typeof data === "string" && data.includes("?")) {
-      try {
-        const parsed = new URL(data, "http://127.0.0.1");
-        return Object.fromEntries(parsed.searchParams.entries());
-      } catch {
-        return {};
-      }
+  // One wrapper for every managed route: the SDK passes an opaque payload, so
+  // the route's own `arg` decides whether it becomes the query object or the
+  // request body (handlePostX/handleBoardX run normalizeBodyInput on it). Any
+  // throw is converted into a JSON 5xx instead of escaping into the SDK, so a
+  // malformed/empty body can never crash a route or answer with HTML.
+  const managedHandler = (route) => async (data) => {
+    try {
+      const result = await invokeRoute(route, controller, {
+        body: data,
+        query: queryOf(data),
+      });
+      return send(result);
+    } catch (err) {
+      return send(jsonResult({ ok: false, error: errorText(err) }, 500));
     }
-    if (isPlainObject(data)) {
-      const out = {};
-      for (const [key, value] of Object.entries(data)) {
-        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-          out[key] = value;
-        }
-      }
-      return out;
-    }
-    return {};
   };
+  // Both registration loops below walk ROUTE_TABLE, so a route added there is
+  // served by the managed sidecar automatically (Bug 3: /api/board* used to be
+  // standalone-only because this list was hand-maintained and drifted).
   if (typeof app.page === "function") {
-    app.page("/", () => send(controller.handleIndex()));
-    app.page("/index.html", () => send(controller.handleIndex()));
+    for (const route of ROUTE_TABLE) {
+      if (route.kind !== "page") continue;
+      app.page(route.path, managedHandler(route));
+    }
   }
   if (typeof app.api === "function") {
-    app.api(
-      "/api/config",
-      async () => send(await controller.handleGetConfig()),
-      "GET"
-    );
-    app.api(
-      "/api/config",
-      async (data) => send(await controller.handlePostConfig(data)),
-      "POST"
-    );
-    app.api(
-      "/api/test-api",
-      async (data) => send(await controller.handleTestApi(data)),
-      "POST"
-    );
-    app.api(
-      "/api/status",
-      async () => send(await controller.handleStatus()),
-      "GET"
-    );
-    app.api(
-      "/api/flow/snapshot",
-      async (data) => send(await controller.handleFlowSnapshot(queryOf(data))),
-      "GET"
-    );
-    app.api(
-      "/api/flow/release-lease",
-      async (data) => send(await controller.handleReleaseLease(data)),
-      "POST"
-    );
-    app.api(
-      "/api/archive",
-      async () => send(await controller.handleGetArchive()),
-      "GET"
-    );
-    app.api(
-      "/api/archive",
-      async (data) => send(await controller.handlePostArchive(data)),
-      "POST"
-    );
-    app.api(
-      "/api/archive/restore",
-      async (data) => send(await controller.handleRestoreArchive(data)),
-      "POST"
-    );
+    for (const route of ROUTE_TABLE) {
+      if (route.kind === "page") continue;
+      // SSE needs the raw req/res stream; SidecarApp handlers return Responses.
+      if (route.managed === false) continue;
+      app.api(route.path, managedHandler(route), route.method);
+    }
   }
   const ready = typeof app.run === "function" ? app.run() : undefined;
   if (ready && typeof ready.then === "function") await ready;

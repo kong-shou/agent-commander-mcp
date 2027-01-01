@@ -9,6 +9,7 @@
  *   - doubao     : Doubao desktop CDP adapter (workspaces/projects, sessions, Tiptap)
  *   - deepseek   : DeepSeek Harness desktop bridge (dsh-commander-bridge), `dsh headless` fallback
  *   - codex      : Codex CLI (`codex exec`) auto-detected background runner
+ *   - opencode   : OpenCode CLI (`opencode run --format json`) local all-round runner
  */
 
 import path from "node:path";
@@ -19,9 +20,11 @@ import { createGeminiWebAdapter } from "./adapters/gemini-web.mjs";
 import { createDoubaoAdapter } from "./adapters/doubao.mjs";
 import { createDeepSeekAdapter } from "./adapters/deepseek.mjs";
 import { createCodexAdapter } from "./adapters/codex.mjs";
+import { createOpencodeAdapter } from "./adapters/opencode.mjs";
 import {
   createWakeManager,
   isForeignSessionSnapshot,
+  isProvisionalSessionId,
   isPermissionPromptText,
   isTransientWebState,
   resolvePostSendBaseline,
@@ -53,6 +56,8 @@ import {
   compactWorkerStatus,
 } from "./adapters/compact.mjs";
 import { traceAppend } from "./adapters/commander-trace.mjs";
+import * as commanderBoard from "./adapters/commander-board.mjs";
+import { buildGuardedEnv } from "./adapters/git-guard.mjs";
 
 export { compactValue, compactWake, compactWorkerStatus };
 
@@ -76,10 +81,11 @@ export const INSTRUCTIONS = [
   "2c. 极简一步到位：worker_send 对 deepseek 和 doubao 都支持统一的 workspace 参数——可直接传已有工作区名（忽略大小写）、工作区 ID 或本地目录路径；按 ID → 标题 → 规范化路径匹配，路径不存在则自动创建并进入。deepseek 的 model 支持 'provider/model' 简写（省略 provider）。",
   "2d. 豆包（doubao）默认新开工作任务，不再污染当前聊天：worker_send(worker='doubao') 默认 newChat=true（chatMode='task'；chatMode='chat' 普通新对话）；续聊用 sessionId，进已有项目发新任务用 workspaceId / workspace（会占用项目主页编辑器新建会话）；newChat:false 才留在当前会话。豆包工作区/会话管理用 doubao_control（workspaces/projects、create_workspace/create_project、open_workspace/open_project、new_chat、conversations、open_conversation、inspect、tabs）。",
   "2e. 工具输出默认已精简（去 null/空字段、截断尾部长文本、省略诊断噪声）；需要完整目录/全量 sessionIds/href 等细节时传 verbose:true，查询列表可用 limit 控制条数。",
-  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时默认自动避开运行期租约占用的标签页/chatId（包括其他主管和自己名下正在跑的活跃任务）并挑空闲页，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。新开会话默认自动点击 Gemini-Bridge 悬浮岛授权并发送会话票据（autoAuthorizeBridge，默认开启；传 false 跳过，配置 workers.geminiWeb.autoAuthorizeBridge 默认 true）。",
+  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时默认自动避开运行期租约占用的标签页/chatId（包括其他主管和自己名下正在跑的活跃任务）并挑空闲页，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。新开会话默认自动点击 Gemini-Bridge 悬浮岛授权并发送会话票据（autoAuthorizeBridge，默认开启；传 false 跳过，配置 workers.geminiWeb.autoAuthorizeBridge 默认 true）。gemini-web 同时支持原生 mode=\"steer\"（走 Gemini-Bridge fork CLI：会话正在 running 或标签页被租约占满时同样可用，不需要窗口焦点、不占租约、不注册看板任务、也不挂完工唤醒，返回 wake.armed=false 与 reason=steer_does_not_arm_wake），中途纠偏/追加指令用 worker_send(worker=\"gemini-web\", mode=\"steer\", prompt=...)，可选 sessionId / sessionPath / cid / scope 精确定位会话。",
   "2g. 总指挥防越位/省 Token 铁律：① 禁亲啃大源码：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，不要自己反复 read_file / 命令行 grep——先调用 api_agent(role=\"scout\", ...)（走便宜极速 opencode-go/deepseek-v4.1-flash 拿 ≤350 字精准坐标卡）或派 doubao 分析代码，总指挥只看精简卡片拍板。② 禁亲包大施工与大验收：后端与测试派 deepseek，前端与页面派 gemini-web，画图与代码分析派 doubao，代码审校派 api_agent(role=\"reviewer\")，完工核验派 api_agent(role=\"judge\")；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。③ 默认精简省 Token：MCP 查询默认精简（无必要不传 verbose:true）；worker_send 返回 wake.armed=true 立即停手等自动唤醒，禁止原地轮询。",
   "2h. api_agent 是统一低 Token API 微代理入口（role: scout/judge/reviewer/ask/status/test；默认 opencode-go/deepseek-v4.1-flash，Key 不落日志），无需新增多个工具；统一配置在 ~/.gemini/antigravity-commander/config.json（或 AGENT_COMMANDER_CONFIG），也可在 Antigravity 插件设置页修改并热生效。",
-  "2i. 同平台并发多会话用法（可同时派发多个任务，全部完工通知都会送达本会话）：① deepseek：天然全并发，每次 worker_send 自动新建独立 sessionId 并同时接收全部完工通知；续聊旧会话传 sessionId。② gemini-web：支持同一主管并发开多个会话并同时接收全部完工通知；默认不传 sessionId/newChat/targetId 时自动避开正忙标签页（包括自己名下正在跑的活跃任务）挑空闲页，newChat: true 强制新开 /app 对话，autoOpenTab: true 在现有标签页全忙时自动新开，续聊或切换指定会话传永久 sessionId（URL /app/<chatId>）；完工后租约自动释放，可随时复用或切换。③ doubao：支持多会话并发派发（操作锁防抢路由），但受单窗口 SPA 限制，同时只有一个前台会话的 DOM 可实时读取完工，后台会话需切回前台时检测。",
+  "2i. 同平台并发多会话用法（可同时派发多个任务，全部完工通知都会送达本会话）：① deepseek：天然全并发，每次 worker_send 自动新建独立 sessionId 并同时接收全部完工通知；续聊旧会话传 sessionId。② gemini-web：支持同一主管并发开多个会话并同时接收全部完工通知；默认不传 sessionId/newChat/targetId 时自动避开正忙标签页（包括自己名下正在跑的活跃任务）挑空闲页，newChat: true 强制新开 /app 对话，autoOpenTab: true 在现有标签页全忙时自动新开，续聊或切换指定会话传永久 sessionId（URL /app/<chatId>）；完工后租约自动释放，可随时复用或切换。③ doubao：支持同一主管多视图（多 view/target）页内真并发，各视图独立完工唤醒（多视图共用同一豆包客户端，用 doubao_control(action='tabs'/'views') 看视图清单与 leased/editorEditable）；默认不传 sessionId/targetId 时自动避开正忙或已被租用（含自己名下正在跑的活跃任务）的视图，优选编辑器可用的健康视图并跳过未挂载编辑器的假视图；续聊传 sessionId（或 targetId）精准路由到对应视图；全部健康视图忙时返回 no_free_doubao_view（绝不强占在跑会话），可选 autoOpenView:true 尝试新开视图；每任务绑定自己的 targetId+sessionId 独立检测完工，完工后释放该视图租约可立即复用。",
+  "2j. OpenCode CLI（opencode）是轻量本地全能 Agent（cli-exec，默认模型 opencode-go/deepseek-v4.1-flash）：适合多跳只读侦察、小改验证、本地代码分析。worker_send(worker='opencode', prompt, cwd/workspace/workspacePath, model='provider/model' 或 provider+model, variant/reasoningEffort, agent/agentPreset, sessionId 续聊, continueLast, fork, title, files, format='json'|'raw', timeoutMs, dryRun, goal, noWake, conversationId, verbose)。模型/代理/会话/导出/中止用 opencode_control（action: health/models/agents/sessions/session_export(inspect_session)/abort；默认精简，verbose/limit 可调）。",
   "3. worker_send 返回 wake.armed=true 时：完工通知会自动送达本会话（插件 Hook 直接注入上下文；若会话已空闲则由后台把会话唤醒）。不要设置闹钟、定时器或定时任务，也不要原地反复轮询；先结束本回合或去做别的，通知里带结果预览，收到后用 worker_status(worker, jobId) 读完整输出并验收汇总。",
   "4. wake.armed=false 时（reason 说明原因）：短任务用 worker_wait（单次最多 150 秒，done=false 可再调），或 worker_status 轮询到 state 不再是 running，再读 stdoutTail（CLI）或 lastResponseTail（网页/桌面）汇总。",
   "5. 若已用 worker_wait / worker_status 取走完工结果，通知会自动取消，不会重复打扰；网页/桌面助手忙、等待授权或报错时如实告诉用户，不要盲目重发。",
@@ -91,9 +97,27 @@ const workers = new Map([
   ["doubao", createDoubaoAdapter(SCRIPTS_DIR)],
   ["deepseek", createDeepSeekAdapter()],
   ["codex", createCodexAdapter()],
+  ["opencode", createOpencodeAdapter()],
 ]);
 const apiWorker = createApiWorker();
 const wakeManager = createWakeManager({
+  revertCheck: async (rec, snapshot) => {
+    try {
+      const res = commanderBoard.completeWorkerTask({
+        worker: rec.worker,
+        jobId: rec.adapterJobId || rec.jobId || null,
+        adapterJobId: rec.adapterJobId || null,
+        key: rec.key || null,
+        sessionId: rec.sessionId || null,
+        cwd: rec.cwd || null,
+        status: boardTaskStatus(snapshot),
+        snapshot,
+      });
+      return { alerts: res?.alerts || [], banner: res?.banner || "" };
+    } catch {
+      return null;
+    }
+  },
   autoGate: async (ctx) => {
     return await apiWorker.run({
       role: "judge",
@@ -117,7 +141,8 @@ const wakeManager = createWakeManager({
 
 function getWorker(name) {
   const key = String(name || "").trim().toLowerCase();
-  const alias = key === "gemini" ? "gemini-web" : key === "dsh" ? "deepseek" : key;
+  const alias =
+    key === "gemini" ? "gemini-web" : key === "dsh" ? "deepseek" : key === "oc" ? "opencode" : key;
   const worker = workers.get(alias);
   if (!worker) {
     throw new Error(`Unknown worker "${name}". Available workers: ${Array.from(workers.keys()).join(", ")}.`);
@@ -125,11 +150,430 @@ function getWorker(name) {
   return worker;
 }
 
+const BOARD_ACTIONS = [
+  "read",
+  "claim",
+  "handoff",
+  "check_reverts",
+  "restore",
+  "rebaseline",
+  "prune",
+  "post",
+  "messages",
+];
+const NATIVE_BOARD_INJECTION_WORKERS = new Set(["deepseek", "opencode"]);
+
+function boardTaskStatus(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const state = String(snapshot.state || "").trim().toLowerCase();
+  if (["error", "failed", "timeout", "aborted", "cancelled", "canceled"].includes(state)) return "failed";
+  if (state === "running") return null;
+  if (typeof snapshot.exitCode === "number" && snapshot.exitCode !== 0) return "failed";
+  if (["idle", "done", "complete", "completed", "ok", "success"].includes(state)) return "done";
+  if (snapshot.done === true && typeof snapshot.exitCode !== "number") return "done";
+  return null;
+}
+
+function boardRuntimeOptions(cfg = {}) {
+  const board = cfg && typeof cfg === "object" && cfg.board && typeof cfg.board === "object" ? cfg.board : {};
+  const opts = {};
+  if (typeof board.registryPath === "string" && board.registryPath.trim()) {
+    opts.registryPath = board.registryPath.trim();
+  }
+  const days = Number(board.backupRetentionDays);
+  if (Number.isFinite(days) && days >= 0) opts.maxAgeDays = days;
+  const maxBackups = Number(board.maxBackups);
+  if (Number.isFinite(maxBackups) && maxBackups >= 0) opts.maxBackups = Math.floor(maxBackups);
+  return opts;
+}
+
+function resolveBoardCwd(args = {}) {
+  const direct = firstNonEmpty(args.cwd, args.workspacePath);
+  if (direct) return direct;
+  const ws = firstNonEmpty(args.workspace);
+  if (ws && (path.isAbsolute(ws) || ws.includes("/") || ws.includes("\\"))) return ws;
+  // No explicit workspace hint: the adapter's implicit process.cwd() is NOT
+  // treated as a shared repo, so plain dispatches keep their prompt verbatim
+  // and never snapshot the directory the MCP server happens to run in.
+  return "";
+}
+
+/** Attach [REVERT_DETECTED] alerts to a finished worker snapshot. */
+function attachBoardReverts(workerName, snapshot, requestArgs = {}, cfg = {}) {
+  if (!snapshot || typeof snapshot !== "object" || snapshot.ok === false) return snapshot;
+  // worker_wait timeout results carry { done:false, timedOut:true, state:"running" }:
+  // the task is still running and must not be marked done/failed.
+  if (snapshot.done !== true && (String(snapshot.state || "").toLowerCase() === "running" || snapshot.timedOut === true)) {
+    return snapshot;
+  }
+  const status = boardTaskStatus(snapshot);
+  if (!status) return snapshot;
+  try {
+    const res = commanderBoard.completeWorkerTask({
+      worker: workerName,
+      jobId: snapshot.jobId || requestArgs.jobId || null,
+      adapterJobId: snapshot.jobId || requestArgs.jobId || null,
+      sessionId: snapshot.sessionId || requestArgs.sessionId || null,
+      key: requestArgs.jobKey || requestArgs.key || null,
+      cwd: snapshot.cwd || requestArgs.cwd || null,
+      status,
+      snapshot,
+      ...boardRuntimeOptions(cfg),
+    });
+    if (res && Array.isArray(res.alerts) && res.alerts.length > 0) {
+      return {
+        ...snapshot,
+        revertAlerts: res.alerts.map((a) => ({
+          repoRoot: a.repoRoot,
+          path: a.path,
+          kind: a.kind,
+          expectedSha256: a.expectedSha256,
+          actualSha256: a.actualSha256,
+          backupPath: a.backupPath,
+        })),
+        revertWarning: res.banner || "",
+      };
+    }
+  } catch {}
+  return snapshot;
+}
+
+function compactBoardTask(task) {
+  if (!task || typeof task !== "object") return task;
+  return {
+    taskId: task.taskId,
+    worker: task.worker,
+    jobId: task.jobId,
+    adapterJobId: task.adapterJobId,
+    sessionId: task.sessionId,
+    title: task.title,
+    status: task.status,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+    claims: task.claims || [],
+    handoff: task.handoff || "",
+    ...(task.repoRoot ? { repoRoot: task.repoRoot } : {}),
+  };
+}
+
+/**
+ * MCP tool `commander_board` — read/claim/handoff/check_reverts/restore/prune.
+ */
+/**
+ * `restore` source selection: the current backup (default) or a displaced
+ * slot that holds the previously accepted bytes of a self-healed file.
+ */
+function restoreSourceArgs(args = {}) {
+  const out = {};
+  const from = String(args.restoreFrom || "").trim();
+  if (from === "displaced" || from === "current") out.from = from;
+  const idx = Number(args.displacedIndex);
+  if (Number.isInteger(idx)) out.displacedIndex = idx;
+  return out;
+}
+
+export async function handleCommanderBoard(args = {}) {
+  const action = String(args.action || "").trim();
+  const verbose = args.verbose === true;
+  const target = firstNonEmpty(args.repoRoot, args.cwd);
+  if (!BOARD_ACTIONS.includes(action)) {
+    return { ok: false, reason: "unknown_action", action, actions: BOARD_ACTIONS.slice() };
+  }
+
+  if (action === "read") {
+    if (target) {
+      const view = commanderBoard.boardView(target, { includeMarkdown: true });
+      if (!view.ok) {
+        return {
+          ok: false,
+          reason: view.reason || "not_git_repo",
+          repoRoot: null,
+          tasks: [],
+          protectedFiles: [],
+          revertAlerts: [],
+        };
+      }
+      const out = {
+        ok: true,
+        repoRoot: view.repoRoot,
+        boardPath: view.boardPath,
+        markdownPath: view.markdownPath,
+        updatedAt: view.updatedAt,
+        tasks: view.tasks.map(compactBoardTask),
+        protectedFiles: view.protectedFiles,
+        revertAlerts: view.revertAlerts,
+        messages: view.messages || [],
+        markdown: view.markdown,
+      };
+      if (verbose) out.counts = {
+        tasks: view.tasks.length,
+        running: view.tasks.filter((t) => t.status === "running").length,
+        protected: view.protectedFiles.length,
+        revertAlerts: view.revertAlerts.length,
+      };
+      return out;
+    }
+    const boards = [];
+    for (const root of commanderBoard.listTrackedRepos()) {
+      const view = commanderBoard.boardView(root, { includeMarkdown: verbose });
+      boards.push({
+        repoRoot: view.repoRoot,
+        updatedAt: view.updatedAt,
+        tasks: view.tasks.map(compactBoardTask),
+        protectedFiles: view.protectedFiles,
+        revertAlerts: view.revertAlerts,
+        messages: view.messages || [],
+        ...(verbose ? { markdown: view.markdown } : {}),
+      });
+    }
+    return {
+      ok: true,
+      count: boards.length,
+      boards,
+      ...(verbose
+        ? {
+            counts: {
+              repos: boards.length,
+              running: boards.reduce((n, b) => n + b.tasks.filter((t) => t.status === "running").length, 0),
+              protected: boards.reduce((n, b) => n + b.protectedFiles.length, 0),
+              revertAlerts: boards.reduce((n, b) => n + b.revertAlerts.length, 0),
+              messages: boards.reduce((n, b) => n + (b.messages || []).length, 0),
+            },
+          }
+        : {}),
+    };
+  }
+
+  if (action === "post") {
+    if (!target) return { ok: false, reason: "cwd_or_repoRoot_required", action };
+    if (typeof args.text !== "string" || !args.text.trim()) {
+      return { ok: false, reason: "text_required", action };
+    }
+    const res = commanderBoard.postMessage({
+      repoRoot: target,
+      from: typeof args.from === "string" && args.from.trim() ? args.from : "commander",
+      to: args.to,
+      kind: args.kind,
+      text: args.text,
+    });
+    if (!res.ok) return { ...res, action };
+    return {
+      ok: true,
+      action,
+      repoRoot: res.repoRoot,
+      message: res.message,
+      updatedAt: res.board?.updatedAt || null,
+    };
+  }
+
+  if (action === "messages") {
+    const reader =
+      typeof args.worker === "string" && args.worker.trim()
+        ? args.worker.trim()
+        : typeof args.markReadFor === "string" && args.markReadFor.trim()
+        ? args.markReadFor.trim()
+        : "commander";
+    const res = commanderBoard.listMessages({
+      ...(target ? { repoRoot: target } : {}),
+      reader,
+      unreadOnly: args.unreadOnly !== false,
+      markReadFor: args.markReadFor === true ? true : args.markReadFor,
+      kind: args.kind,
+      limit: args.limit,
+    });
+    if (!res.ok) return { ...res, action };
+    return { ok: true, action, ...res };
+  }
+
+  if (action === "claim" || action === "handoff") {
+    if (!target) return { ok: false, reason: "cwd_or_repoRoot_required", action };
+    if (action === "handoff" && typeof args.handoff !== "string") {
+      return { ok: false, reason: "handoff_required", action };
+    }
+    if (action === "claim" && !Array.isArray(args.claims)) {
+      return { ok: false, reason: "claims_required", action };
+    }
+    const payload = {
+      cwd: target,
+      taskId: args.taskId,
+      worker: args.worker,
+      jobId: args.jobId,
+      sessionId: args.sessionId,
+      title: args.title,
+      claims: args.claims,
+      handoff: args.handoff,
+    };
+    let res = commanderBoard.updateTask(payload);
+    if (!res.ok && res.reason === "task_not_found") {
+      res = commanderBoard.upsertTask({
+        cwd: target,
+        taskId: args.taskId,
+        worker: args.worker || "commander",
+        jobId: args.jobId,
+        sessionId: args.sessionId,
+        title: args.title,
+        claims: Array.isArray(args.claims) ? args.claims : [],
+        handoff: typeof args.handoff === "string" ? args.handoff : "",
+      });
+    }
+    if (!res.ok) return { ...res, action };
+    return {
+      ok: true,
+      action,
+      repoRoot: res.repoRoot,
+      task: compactBoardTask(res.task),
+      updatedAt: res.board?.updatedAt || null,
+    };
+  }
+
+  if (action === "check_reverts") {
+    if (target) {
+      const res = commanderBoard.checkReverts(target, {});
+      return {
+        ok: res.ok !== false,
+        action,
+        repoRoot: res.repoRoot || null,
+        reverted: Boolean(res.reverted),
+        count: (res.alerts || []).length,
+        alerts: res.alerts || [],
+        newAlerts: res.newAlerts || [],
+        rebaselined: res.rebaselined || [],
+        rebaselinedCount: res.rebaselinedCount || 0,
+        banner: res.banner || "",
+        ...(res.reason ? { reason: res.reason } : {}),
+      };
+    }
+    const alerts = [];
+    const repos = [];
+    const rebaselined = [];
+    const rebaselinedSeen = new Set();
+    for (const root of commanderBoard.listTrackedRepos()) {
+      const res = commanderBoard.checkReverts(root, {});
+      if (res.ok === false) continue;
+      repos.push({ repoRoot: root, alerts: res.alerts || [], banner: res.banner || "" });
+      alerts.push(...(res.alerts || []).map((a) => ({ ...a, repoRoot: root })));
+      for (const entry of res.rebaselined || []) {
+        const key = `${root}|${entry.path}`;
+        if (rebaselinedSeen.has(key)) continue;
+        rebaselinedSeen.add(key);
+        rebaselined.push({ ...entry, repoRoot: root });
+      }
+    }
+    return {
+      ok: true,
+      action,
+      reverted: alerts.length > 0,
+      count: alerts.length,
+      alerts,
+      rebaselined,
+      rebaselinedCount: rebaselined.length,
+      banner: repos
+        .map((r) => r.banner)
+        .filter(Boolean)
+        .join("\n"),
+      ...(verbose ? { repos } : {}),
+    };
+  }
+
+  if (action === "restore") {
+    if (target) {
+      if (args.all === true || !(typeof args.path === "string" && args.path.trim())) {
+        const res = commanderBoard.restoreAllReverted({ repoRoot: target, all: args.all === true });
+        return { ...res, action };
+      }
+      const res = commanderBoard.restoreProtectedFile({
+        repoRoot: target,
+        path: args.path,
+        ...restoreSourceArgs(args),
+      });
+      return { ...res, action };
+    }
+    const repos = [];
+    const restored = [];
+    const failed = [];
+    for (const root of commanderBoard.listTrackedRepos()) {
+      if (args.all === true || !(typeof args.path === "string" && args.path.trim())) {
+        const res = commanderBoard.restoreAllReverted({ repoRoot: root, all: args.all === true });
+        if (res.reason) continue;
+        repos.push({ repoRoot: root, restored: res.restored, failed: res.failed });
+        for (const p of res.restored) restored.push({ repoRoot: root, path: p });
+        for (const f of res.failed) failed.push({ repoRoot: root, ...f });
+      } else {
+        const res = commanderBoard.restoreProtectedFile({
+          repoRoot: root,
+          path: args.path,
+          ...restoreSourceArgs(args),
+        });
+        if (res.reason === "not_protected") continue;
+        repos.push({ repoRoot: root, ...res });
+        if (res.ok) restored.push({ repoRoot: root, path: res.path });
+        else failed.push({ repoRoot: root, path: res.path || args.path, reason: res.reason });
+      }
+    }
+    return { ok: failed.length === 0, action, restored, failed, repos };
+  }
+
+  // rebaseline: accept the CURRENT bytes of a protected file as the new
+  // baseline. This is the explicit escape hatch for "the owner legitimately
+  // edited a protected file further"; the previous accepted bytes are parked in
+  // the displaced-backup slot so nothing is destroyed.
+  if (action === "rebaseline") {
+    if (!(typeof args.path === "string" && args.path.trim())) {
+      return { ok: false, reason: "path_required", action };
+    }
+    if (typeof commanderBoard.rebaselineProtectedFile !== "function") {
+      return { ok: false, reason: "rebaseline_unavailable", action };
+    }
+    const opts = { displaced: args.displaced !== false };
+    if (target) {
+      const res = commanderBoard.rebaselineProtectedFile(target, args.path, opts);
+      return { ...res, action };
+    }
+    for (const root of commanderBoard.listTrackedRepos()) {
+      const res = commanderBoard.rebaselineProtectedFile(root, args.path, opts);
+      if (res.reason === "not_protected" || res.reason === "file_missing") continue;
+      return { ...res, action };
+    }
+    return { ok: false, reason: "not_protected", action, path: args.path };
+  }
+
+  // prune
+  const pruneOpts = {
+    keepDone: args.keepDone,
+    maxAgeDays: args.maxAgeDays,
+  };
+  if (target) {
+    const res = commanderBoard.pruneBoard(target, pruneOpts);
+    return {
+      ok: res.ok !== false,
+      action,
+      repoRoot: res.repoRoot || null,
+      prunedTasks: res.prunedTasks || 0,
+      prunedProtected: res.prunedProtected || 0,
+      prunedAlerts: res.prunedAlerts || 0,
+      removedBackups: res.removedBackups || 0,
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+  const totals = { prunedTasks: 0, prunedProtected: 0, prunedAlerts: 0, removedBackups: 0 };
+  const repos = [];
+  for (const root of commanderBoard.listTrackedRepos()) {
+    const res = commanderBoard.pruneBoard(root, pruneOpts);
+    if (res.ok === false) continue;
+    totals.prunedTasks += res.prunedTasks || 0;
+    totals.prunedProtected += res.prunedProtected || 0;
+    totals.prunedAlerts += res.prunedAlerts || 0;
+    totals.removedBackups += res.removedBackups || 0;
+    repos.push({ repoRoot: root, ...res, board: undefined });
+  }
+  return { ok: true, action, ...totals, ...(verbose ? { repos } : { count: repos.length }) };
+}
+
 export const TOOLS = [
   {
     name: "worker_list",
     description:
-      "Commander step 1: list all configured AI harness workers (gemini-web, doubao, deepseek, codex) with availability, mode, and specialty role, plus a masked apiAgent brief status (configured/keySource/provider/model/enabledRoles). Defaults to a compact list; pass verbose:true for full descriptors and the routing table. Call this first on every new task.",
+      "Commander step 1: list all configured AI harness workers (gemini-web, doubao, deepseek, codex, opencode) with availability, mode, default model, and specialty role, plus a masked apiAgent brief status (configured/keySource/provider/model/enabledRoles). Defaults to a compact list; pass verbose:true for full descriptors and the routing table. Call this first on every new task.",
     inputSchema: {
       type: "object",
       properties: {
@@ -179,20 +623,25 @@ export const TOOLS = [
   {
     name: "worker_status",
     description:
-      "Read compact status JSON from a specific worker (gemini-web, doubao, deepseek, or codex) without dumping full DOM trees. CLI workers report state/jobId/stdoutTail; web/desktop workers report state/lastResponseTail. Prefer worker_wait for waiting.",
+      "Read compact status JSON from a specific worker (gemini-web, doubao, deepseek, codex, or opencode) without dumping full DOM trees. CLI workers report state/jobId/stdoutTail (opencode also reports sessionId, reply/lastReply.text, usage, cost, tools); web/desktop workers report state/lastResponseTail. Prefer worker_wait for waiting.",
     inputSchema: {
       type: "object",
       properties: {
         worker: {
           type: "string",
-          enum: ["gemini-web", "doubao", "deepseek", "codex"],
+          enum: ["gemini-web", "doubao", "deepseek", "codex", "opencode"],
           description: "Target worker ID.",
         },
         targetId: { type: "string", description: "Optional CDP targetId (gemini-web/doubao)." },
         urlContains: { type: "string", description: "Optional URL/title filter (gemini-web/doubao)." },
         includeQuota: { type: "boolean", description: "Fetch official quota on gemini-web (default true)." },
-        jobId: { type: "string", description: "Optional background job ID (deepseek/codex)." },
-        sessionId: { type: "string", description: "DSH session id (compatible alias for jobId on deepseek); gemini-web: permanent chat id from /app/<chatId> (opens https://gemini.google.com/app/<sessionId> if no matching tab is open); doubao: conversation id." },
+        autoLaunchChrome: {
+          type: "boolean",
+          description:
+            "gemini-web only: when true, allow an on-demand off-screen cold launch of the dedicated Chrome on port 9333 (bridge CLI launch-chrome); default only probes the CDP port and never launches a browser.",
+        },
+        jobId: { type: "string", description: "Optional background job ID (deepseek/codex/opencode)." },
+        sessionId: { type: "string", description: "DSH session id (compatible alias for jobId on deepseek); opencode: OpenCode session id (matches the running/finished background job that produced it); gemini-web: permanent chat id from /app/<chatId> (opens https://gemini.google.com/app/<sessionId> if no matching tab is open); doubao: conversation id." },
         newChat: { type: "boolean", description: "gemini-web: force-open a fresh https://gemini.google.com/app tab (new chatId) instead of reusing an existing session tab." },
         autoOpenTab: { type: "boolean", description: "gemini-web: when all existing Gemini tabs/chatIds are actively leased (including the caller's own running jobs; no_free_gemini_tab), auto-open a fresh /app tab." },
         conversationId: { type: "string", description: "Optional supervisor conversation id used for lease ownership checks (defaults to ANTIGRAVITY_CONVERSATION_ID, else auto-detected)." },
@@ -205,17 +654,17 @@ export const TOOLS = [
   {
     name: "worker_send",
     description:
-      "Dispatch a task prompt to a worker (gemini-web, doubao, deepseek, or codex). Hard specialty gate / 严禁串岗: 前端/UI/HTML/CSS/组件/排版/布局/对齐/滚动条/配色/双主题/视觉修复必须派 gemini-web（严禁派给 deepseek，严禁总指挥自己包办；仅 gemini-web 明确离线/报错/被 paused_by_policy 禁用或用户点名时才允许降级）；后端/API/CLI/脚本/数据层/构建报错修复/全量单元测试必须派 deepseek；画图/配图/图像处理/视觉素材/读代码出分析清单必须派 doubao；大源码侦察先调 api_agent(role='scout')；并行派活划清文件边界，严禁两个助手同时改同一文件/同一 UI 目录。Default action for any delegable task — do it without waiting for the user to ask. deepseek drives your regular DeepSeek Harness desktop app (visible DSH session): optional sessionId continues an existing DSH session, workspace (name/ID/local path — one-step match or auto-create) or workspaceId/workspacePath picks/creates a workspace, model supports 'provider/model' shorthand (+reasoningEffort), mode='steer' interrupts mid-run, prompt starting with '/name' runs a DSH slash command; new sessions default to permission 'danger-full-access' (override with permission: read-only/workspace-write/auto/full; 'default' preserves DSH default; continuing a session only switches when permission is explicitly passed). doubao defaults to starting a NEW task chat (newChat=true, chatMode='task'|'chat') so the user's open chat is not polluted; use sessionId to continue a conversation, workspaceId/workspace to send a new task inside an existing/new project (workspacePath+workspaceTitle works too), newChat:false to stay in the current conversation. For gemini-web, prefer single-line or semicolon-joined prompts and avoid bare newlines (multiline text is injected as Quill paragraphs to prevent Enter-triggered truncation, but single-line is most reliable). gemini-web also supports sessionId (permanent chat id from /app/<chatId>; auto-opens https://gemini.google.com/app/<sessionId> via CDP Target.createTarget when no tab matches), newChat:true (force-open a fresh https://gemini.google.com/app tab for a brand-new chatId, never reuse old sessions), and autoOpenTab:true (when every existing Gemini tab/chatId is leased by other commanders, open a fresh /app tab instead of returning no_free_gemini_tab; default selection automatically avoids leased tabs). Browser/desktop workers refuse while busy; CLI/bridge workers return a jobId and run asynchronously. Returns wake:{armed} (armed=false adds reason): when armed=true completion is delivered to THIS conversation automatically (plugin hook injection, or idle wake) — do not set alarms; just wait for the notice. When armed=false, poll with worker_wait/worker_status. Pass verbose:true for full output.",
+      "Dispatch a task prompt to a worker (gemini-web, doubao, deepseek, codex, or opencode). Hard specialty gate / 严禁串岗: 前端/UI/HTML/CSS/组件/排版/布局/对齐/滚动条/配色/双主题/视觉修复必须派 gemini-web（严禁派给 deepseek，严禁总指挥自己包办；仅 gemini-web 明确离线/报错/被 paused_by_policy 禁用或用户点名时才允许降级）；后端/API/CLI/脚本/数据层/构建报错修复/全量单元测试必须派 deepseek；画图/配图/图像处理/视觉素材/读代码出分析清单必须派 doubao；大源码侦察先调 api_agent(role='scout')；并行派活划清文件边界，严禁两个助手同时改同一文件/同一 UI 目录。Default action for any delegable task — do it without waiting for the user to ask. deepseek drives your regular DeepSeek Harness desktop app (visible DSH session): optional sessionId continues an existing DSH session, workspace (name/ID/local path — one-step match or auto-create) or workspaceId/workspacePath picks/creates a workspace, model supports 'provider/model' shorthand (+reasoningEffort), mode='steer' interrupts mid-run, prompt starting with '/name' runs a DSH slash command; new sessions default to permission 'danger-full-access' (override with permission: read-only/workspace-write/auto/full; 'default' preserves DSH default; continuing a session only switches when permission is explicitly passed). doubao defaults to starting a NEW task chat (newChat=true, chatMode='task'|'chat') so the user's open chat is not polluted; use sessionId to continue a conversation, workspaceId/workspace to send a new task inside an existing/new project (workspacePath+workspaceTitle works too), newChat:false to stay in the current conversation; doubao is multi-view (one desktop client exposes several view/target surfaces) and leases PER VIEW: the default dispatch skips views that are busy or leased (including your own running jobs) plus fake views whose editor never mounted (doubao_control(action='views') lists targetId/viewId/state/editorEditable/leased), sessionId or targetId routes precisely to one view, and when every healthy view is taken it returns no_free_doubao_view (busy:true) instead of hijacking a running view unless autoOpenView:true (optional openViewUrl) opens a fresh one. For gemini-web, prefer single-line or semicolon-joined prompts and avoid bare newlines (multiline text is injected as Quill paragraphs to prevent Enter-triggered truncation, but single-line is most reliable). gemini-web also supports sessionId (permanent chat id from /app/<chatId>; auto-opens https://gemini.google.com/app/<sessionId> via CDP Target.createTarget when no tab matches), newChat:true (force-open a fresh https://gemini.google.com/app tab for a brand-new chatId, never reuse old sessions), and autoOpenTab:true (when every existing Gemini tab/chatId is leased by other commanders, open a fresh /app tab instead of returning no_free_gemini_tab; default selection automatically avoids leased tabs). Browser/desktop workers refuse while busy; CLI/bridge workers return a jobId and run asynchronously. Returns wake:{armed} (armed=false adds reason): when armed=true completion is delivered to THIS conversation automatically (plugin hook injection, or idle wake) — do not set alarms; just wait for the notice. When armed=false, poll with worker_wait/worker_status. Pass verbose:true for full output. opencode runs the local OpenCode CLI (`opencode run`, cli-exec, default model opencode-go/deepseek-v4.1-flash): supports cwd/workspace/workspacePath, model ('provider/model' shorthand or provider + model), variant/reasoningEffort (--variant), agent/agentPreset (--agent, e.g. build/plan/custom), sessionId (--session continue), continueLast (--continue), fork (--fork, auto-continues last when no session given), title (--title), files (--file array), format ('json' default -> --format json, or 'raw'/'default' -> plain text), timeoutMs (default 600000, kills the process tree -> state timeout), dryRun, goal, noWake, conversationId, thinking and verbose. Returns jobId (opencode_N); poll with worker_status/worker_wait and read reply/lastReply.text, sessionId, usage, cost and tools.",
     inputSchema: {
       type: "object",
       properties: {
         worker: {
           type: "string",
-          enum: ["gemini-web", "doubao", "deepseek", "codex"],
+          enum: ["gemini-web", "doubao", "deepseek", "codex", "opencode"],
           description: "Target worker ID.",
         },
         prompt: { type: "string", description: "Task prompt text. For gemini-web prefer single-line/semicolon-joined prompts and avoid bare newlines (multiline is injected as Quill paragraphs, but single-line is most reliable)." },
-        cwd: { type: "string", description: "Working directory for CLI workers (deepseek/codex)." },
+        cwd: { type: "string", description: "Working directory for CLI workers (deepseek/codex/opencode)." },
         dryRun: { type: "boolean", description: "Verify readiness without sending or spawning." },
         clearExisting: { type: "boolean", description: "Clear existing draft in CDP editor (default true)." },
         waitMs: { type: "number", description: "Max ms to wait for Send button in CDP editors (default 1500)." },
@@ -227,24 +676,53 @@ export const TOOLS = [
             "Optional Antigravity conversation ID to wake on completion AND own runtime leases. Priority: this arg → ANTIGRAVITY_CONVERSATION_ID env → auto-detected RUNNING conversation via the local Antigravity language server.",
         },
         noWake: { type: "boolean", description: "Disable the automatic completion wake for this dispatch (default false)." },
-        sessionId: { type: "string", description: "deepseek: existing DSH session id to continue (follow-up/steer); gemini-web: permanent chat id (/app/<chatId>, auto-opens https://gemini.google.com/app/<sessionId> when no tab matches); doubao: existing conversation id (/chat/<digits>) to continue." },
+        sessionId: { type: "string", description: "deepseek: existing DSH session id to continue (follow-up/steer); opencode: existing OpenCode session id to continue (CLI --session); gemini-web: permanent chat id (/app/<chatId>, auto-opens https://gemini.google.com/app/<sessionId> when no tab matches); doubao: existing conversation id (/chat/<digits>) to continue." },
         workspaceId: { type: "string", description: "deepseek: existing DSH workspace id for the new session; doubao: existing project/workspace id to open for a new task." },
         workspacePath: { type: "string", description: "deepseek: find-or-create a DSH workspace at this folder path (title via workspaceTitle); doubao: find-or-create a project bound to this local folder." },
         workspaceTitle: { type: "string", description: "Title for the workspace/project found or created from workspacePath." },
         workspace: { type: "string", description: "Unified shortcut for deepseek/doubao: existing workspace/project name (case-insensitive), id, or local folder path. Matches by ID → title → normalized path; a local path that does not exist yet is created and entered in one step." },
         newChat: { type: "boolean", description: "doubao: start a fresh task/chat instead of using the currently open conversation (default true when neither sessionId nor workspace is given; false stays in the current conversation). gemini-web: true forces opening a brand-new https://gemini.google.com/app tab via CDP Target.createTarget (fresh chatId, never reuses old tabs)." },
         autoOpenTab: { type: "boolean", description: "gemini-web: when no free Gemini tab exists because all are actively leased (including the caller's own running jobs), auto-open a fresh /app tab instead of returning no_free_gemini_tab." },
+        autoOpenView: { type: "boolean", description: "doubao: when every healthy Doubao view is already leased/busy (including the caller's own running jobs), try opening a fresh view via CDP Target.createTarget instead of returning no_free_doubao_view (degrades gracefully; default off)." },
+        openViewUrl: { type: "string", description: "doubao: URL used by autoOpenView (default doubao://doubao-launcher/chat)." },
         autoAuthorizeBridge: { type: "boolean", description: "gemini-web: auto-click the Gemini-Bridge floating-island connector and send its session ticket before the real prompt when opening a new /app tab (default follows config workers.geminiWeb.autoAuthorizeBridge=true; false skips; true also runs on the current tab)." },
         chatMode: { type: "string", enum: ["task", "chat"], description: "doubao: new-chat mode — 'task' (default, create_office_task_button) or 'chat' (create_conversation_button)." },
         forceCreate: { type: "boolean", description: "doubao: force-create the project even if the local folder is already bound (default false: reuse existing project)." },
         permission: { type: "string", description: "deepseek: permission preset for the session. New sessions default to danger-full-access (or DSH_DEFAULT_PERMISSION env); 'default' leaves DSH's own default untouched; when continuing a sessionId, only applied if explicitly passed. Aliases: full/all/完全权限 → danger-full-access; workspace → workspace-write; readonly → read-only; auto." },
-        title: { type: "string", description: "deepseek bridge: title for the new DSH session (defaults to 总指挥派活 · <prompt head>)." },
+        title: { type: "string", description: "deepseek bridge: title for the new DSH session (defaults to 总指挥派活 · <prompt head>); opencode: session title (CLI --title)." },
         goal: { type: "string", description: "Optional acceptance goal recorded for judge autoGate (defaults to the prompt)." },
-        agentPreset: { type: "string", description: "deepseek bridge: optional DSH agent preset id for a new session." },
-        provider: { type: "string", description: "deepseek bridge: model provider id (see dsh_control action=models)." },
-        model: { type: "string", description: "deepseek bridge: model id (used with provider)." },
-        reasoningEffort: { type: "string", description: "deepseek bridge: reasoning effort for the selected model (optional)." },
-        mode: { type: "string", enum: ["queue", "steer"], description: "deepseek bridge: prompt delivery mode (default queue; steer interrupts the current turn)." },
+        agentPreset: { type: "string", description: "deepseek bridge: optional DSH agent preset id for a new session; opencode: alias for agent (build / plan / custom, CLI --agent)." },
+        agent: { type: "string", description: "opencode: agent to use (build / plan / custom, CLI --agent)." },
+        provider: { type: "string", description: "Model provider id (opencode: combined with model as provider/model; deepseek bridge: see dsh_control action=models)." },
+        model: { type: "string", description: "Model id. opencode: 'provider/model' shorthand or provider + model (default opencode-go/deepseek-v4.1-flash); deepseek bridge: model id (used with provider)." },
+        reasoningEffort: { type: "string", description: "Reasoning effort for the selected model (opencode maps this to CLI --variant)." },
+        variant: { type: "string", description: "opencode: model variant / provider-specific reasoning effort (CLI --variant, e.g. high, max, minimal)." },
+        continueLast: { type: "boolean", description: "opencode: continue the last session (CLI --continue)." },
+        fork: { type: "boolean", description: "opencode: fork the session before continuing (CLI --fork; requires sessionId/continueLast, auto-adds --continue when neither is given)." },
+        format: { type: "string", enum: ["json", "raw", "default"], description: "opencode: output format. json (default) uses --format json and parses sessionId/reply/usage/tools; raw/default uses plain text output (--format default)." },
+        files: { type: "array", items: { type: "string" }, description: "opencode: attachment file paths (each → CLI --file)." },
+        timeoutMs: { type: "number", description: "opencode: background job timeout in ms (default config workers.opencode.timeoutMs = 600000); on expiry the process tree is killed and state becomes timeout." },
+        thinking: { type: "boolean", description: "opencode: show thinking blocks (CLI --thinking)." },
+        sessionPath: { type: "string", description: "gemini-web steer: explicit Gemini web session path for the bridge CLI (default /app/<sessionId> when sessionId is given)." },
+        cid: { type: "string", description: "gemini-web steer: optional bridge CLI cid (--cid) pinning the target conversation." },
+        scope: { type: "string", description: "gemini-web steer: optional bridge CLI scope (--scope session|global|unassigned; default session)." },
+        mode: {
+          type: "string",
+          enum: ["queue", "steer"],
+          description:
+            "Prompt delivery mode (default queue). deepseek bridge: steer interrupts the current turn. gemini-web: native steer IS supported — mode='steer' rides the Gemini-Bridge fork CLI, so it also works while that session is running or every Gemini tab is leased/occupied, needs no window focus, takes no runtime lease, registers nothing on the shared board and never arms a wake (returns wake.armed=false with reason steer_does_not_arm_wake); optional sessionId / sessionPath / cid / scope refine the target conversation. Other workers ignore it.",
+        },
+        claims: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Shared-board task claim: repo-relative files/directories this worker is allowed to modify (e.g. [\"src/api\",\"test/api.test.mjs\"]). Dirty files OUTSIDE claims are snapshotted into .commander/backups before dispatch and protected from revert. Injected into .commander/board.md and the [Commander Blackboard] prompt section.",
+        },
+        handoff: {
+          type: "string",
+          description:
+            "Shared-board handoff note (interface contract / what teammates must know), shown to teammates in .commander/board.md and the [Commander Blackboard] prompt section.",
+        },
         verbose: { type: "boolean", description: "Keep full output details and 4000-char tails (default false: compact)." },
       },
       required: ["worker", "prompt"],
@@ -252,15 +730,66 @@ export const TOOLS = [
     },
   },
   {
+    name: "commander_board",
+    description:
+      "Multi-agent shared battle board (per git repo: .commander/board.json + compact .commander/board.md) and anti-revert guard. Actions: read (compact board for cwd/repoRoot, or all tracked repos when omitted; includes messages[]); post (append an inter-agent message with text/from/to/kind to one repo's board); messages (list unread/all messages addressed to a worker; unreadOnly default true; markReadFor marks them read for an endpoint); claim (set this task's claimed paths with claims:[...]); handoff (write a handoff/contract note, plus optional claims); check_reverts (rescan protectedFiles sha256, returns active revertAlerts and a [REVERT_DETECTED] banner; a plain divergence that is NOT a revert-to-HEAD self-heals by re-baselining and parking the previous bytes in a displaced slot, so only missing/reverted_to_head stay as alerts); restore (lossless restore of one protected file via path, or all reverted/tampered files when all:true; works across tracked repos when cwd omitted; restoreFrom:'displaced' + displacedIndex restores the previously accepted bytes instead of the newest backup); rebaseline (accept the CURRENT bytes of one protected file as the new baseline, path required, displaced:false to skip parking the old bytes); prune (drop old finished tasks/alerts/unreferenced backups; keepDone/maxAgeDays). Messages kinds: contract|handoff|warning|note; to defaults to \"*\" (broadcast) or a worker name. Default output is compact; pass verbose:true for full markdown/full task objects. Claimed files are exempt from protection; every OTHER dirty file at dispatch time is backed up and protected.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["read", "claim", "handoff", "check_reverts", "restore", "rebaseline", "prune", "post", "messages"],
+          description: "Board action.",
+        },
+        cwd: { type: "string", description: "Working directory (a git worktree root or any folder inside it). Omit to operate on all tracked repos where supported." },
+        repoRoot: { type: "string", description: "Explicit repo root (alias/priority over cwd)." },
+        worker: { type: "string", description: "Worker name owning the task (claim/handoff)." },
+        jobId: { type: "string", description: "Task job id (claim/handoff lookup; adapter job id or unique job id)." },
+        sessionId: { type: "string", description: "Task session id (claim/handoff lookup)." },
+        taskId: { type: "string", description: "Explicit board taskId (claim/handoff lookup)." },
+        title: { type: "string", description: "Optional task title when claim/handoff creates a standalone task." },
+        claims: { type: "array", items: { type: "string" }, description: "Repo-relative files/directories claimed by this task." },
+        handoff: { type: "string", description: "Handoff / interface contract note for teammates." },
+        text: { type: "string", description: "post: message body (required, non-empty; trimmed and capped at 2000 chars)." },
+        from: { type: "string", description: "post: sender name (default 'commander')." },
+        to: { type: "string", description: "post: target endpoint — '*' (default broadcast) or a worker name (comma list allowed)." },
+        kind: { type: "string", enum: ["contract", "handoff", "warning", "note"], description: "post: message kind (default 'note')." },
+        markReadFor: { type: "string", description: "messages: endpoint name(s) to mark the returned messages read for (comma-separated)." },
+        unreadOnly: { type: "boolean", description: "messages: only return unread messages for the reader (default true; false returns all)." },
+        limit: { type: "number", description: "messages: maximum number of messages returned (most recent N)." },
+        path: { type: "string", description: "Repo-relative protected file path for restore/rebaseline." },
+        all: { type: "boolean", description: "restore: restore every reverted/tampered protected file (idempotent; also re-copies intact protected files)." },
+        restoreFrom: {
+          type: "string",
+          enum: ["current", "displaced"],
+          description: "restore: read the current backup (default) or a displaced slot holding the previously accepted bytes.",
+        },
+        displacedIndex: {
+          type: "number",
+          description: "restore + restoreFrom:'displaced': which displaced slot (0 = oldest, default = newest).",
+        },
+        displaced: {
+          type: "boolean",
+          description: "rebaseline: park the previous accepted bytes in a displaced slot (default true; false discards them).",
+        },
+        keepDone: { type: "number", description: "prune: keep the latest N finished tasks (default 10)." },
+        maxAgeDays: { type: "number", description: "prune: drop finished tasks/backups older than N days (default 7)." },
+        verbose: { type: "boolean", description: "Include full markdown/verbose fields." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "worker_wait",
     description:
-      "Block until a worker finishes or timeoutMs elapses (default 60s, max 150s), then return its compact status. CLI workers (deepseek/codex): waits for jobId (default: latest job) to leave state=running. Web/desktop workers (gemini-web/doubao): polls until state is no longer running. If done=false, call again to keep waiting.",
+      "Block until a worker finishes or timeoutMs elapses (default 60s, max 150s), then return its compact status. CLI workers (deepseek/codex/opencode): waits for jobId (default: latest job) to leave state=running. Web/desktop workers (gemini-web/doubao): polls until state is no longer running. If done=false, call again to keep waiting.",
     inputSchema: {
       type: "object",
       properties: {
         worker: {
           type: "string",
-          enum: ["gemini-web", "doubao", "deepseek", "codex"],
+          enum: ["gemini-web", "doubao", "deepseek", "codex", "opencode"],
           description: "Target worker ID.",
         },
         jobId: { type: "string", description: "CLI job ID returned by worker_send (default: latest job)." },
@@ -321,7 +850,7 @@ export const TOOLS = [
       properties: {
         action: {
           type: "string",
-          enum: ["workspaces", "projects", "create_workspace", "create_project", "open_workspace", "open_project", "new_chat", "conversations", "open_conversation", "inspect", "tabs"],
+          enum: ["workspaces", "projects", "create_workspace", "create_project", "open_workspace", "open_project", "new_chat", "conversations", "open_conversation", "inspect", "tabs", "views"],
           description: "Control action.",
         },
         path: { type: "string", description: "Local folder absolute path (create_workspace / open_workspace lookup)." },
@@ -340,6 +869,39 @@ export const TOOLS = [
         verbose: { type: "boolean", description: "Return full project metadata / conversation hrefs (default false: compact)." },
         targetId: { type: "string", description: "Optional CDP targetId override." },
         urlContains: { type: "string", description: "Optional URL/title filter override." },
+        health: {
+          type: "boolean",
+          description:
+            "tabs/views: probe each view's live editor health (state, editorEditable, textboxReady, sessionId, leased). Default true; false returns the raw target list only.",
+        },
+        autoOpenView: {
+          type: "boolean",
+          description:
+            "When the routed action finds every healthy view leased/busy, try opening a fresh Doubao view via CDP Target.createTarget (opt-in; degrades gracefully).",
+        },
+        openViewUrl: { type: "string", description: "Override URL used by autoOpenView (default doubao://doubao-launcher/chat)." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opencode_control",
+    description:
+      "OpenCode CLI worker control (cli-exec, local `opencode` 1.x). Actions: health (binary, version, availability, default model, running job count); models (list `opencode models`, optional provider filter, limit default 50); agents (list `opencode agent list` as [{name, mode:'primary'|'subagent'}], limit default 30); sessions (recent `opencode session list --format json -n N`, limit default 10, fields id/title/updated/created/directory); session_export (alias inspect_session; requires sessionId; `opencode export <id>` → compact session summary + messageCount + lastReply; verbose returns full export); abort (kill a running background opencode job by jobId or sessionId; abort only works for jobs still running in this server process). Default output is compact; pass verbose:true for raw/full data and limit to cap list sizes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["health", "models", "agents", "sessions", "session_export", "inspect_session", "abort"],
+          description: "Control action.",
+        },
+        provider: { type: "string", description: "models: optional provider id filter (passed as positional to `opencode models <provider>`)." },
+        sessionId: { type: "string", description: "session_export / inspect_session: OpenCode session id to export; abort: session id of a running job." },
+        jobId: { type: "string", description: "abort: background job id returned by worker_send (opencode_N)." },
+        limit: { type: "number", description: "Cap list sizes: models default 50, agents default 30, sessions default 10 (1..200)." },
+        verbose: { type: "boolean", description: "Return full/raw data (default false: compact)." },
       },
       required: ["action"],
       additionalProperties: false,
@@ -351,7 +913,13 @@ export const TOOLS = [
     description: "List open gemini.google.com tabs in Chrome with targetId, title, and URL.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        autoLaunchChrome: {
+          type: "boolean",
+          description:
+            "仅对 gemini-web：为 true 时允许按需离屏冷启动专用 Chrome 9333（bridge CLI launch-chrome）；默认只探活 CDP 端口、不启动浏览器。",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -366,6 +934,11 @@ export const TOOLS = [
         sessionId: { type: "string", description: "Permanent Gemini chat id from /app/<chatId>; opens the session URL if no tab matches." },
         newChat: { type: "boolean", description: "Force-open a fresh /app tab (fresh chatId) before reading status." },
         autoOpenTab: { type: "boolean", description: "Auto-open a fresh /app tab when all Gemini tabs are actively leased (including the caller's own running jobs)." },
+        autoLaunchChrome: {
+          type: "boolean",
+          description:
+            "仅对 gemini-web：为 true 时允许按需离屏冷启动专用 Chrome 9333（bridge CLI launch-chrome）；默认只探活 CDP 端口、不启动浏览器。",
+        },
         conversationId: { type: "string" },
         includeQuota: { type: "boolean" },
         verbose: { type: "boolean" },
@@ -389,6 +962,15 @@ export const TOOLS = [
         newChat: { type: "boolean" },
         autoOpenTab: { type: "boolean" },
         autoAuthorizeBridge: { type: "boolean" },
+        mode: {
+          type: "string",
+          enum: ["queue", "steer"],
+          description:
+            "gemini-web: 'steer' performs a native mid-run interruption through the Gemini-Bridge fork CLI (works while the session is running or every tab is leased; no tab focus, no lease, no wake armed).",
+        },
+        sessionPath: { type: "string", description: "gemini-web steer: explicit session path for the bridge CLI (default /app/<sessionId>)." },
+        cid: { type: "string", description: "gemini-web steer: optional bridge CLI cid (--cid)." },
+        scope: { type: "string", description: "gemini-web steer: optional bridge CLI scope (--scope session|global|unassigned)." },
         conversationId: { type: "string" },
         verbose: { type: "boolean" },
       },
@@ -439,6 +1021,7 @@ export async function handleWorkerList(args = {}) {
         enabled: policyEnabled,
         policyEnabled,
         ...(desc.mode || desc.kind ? { mode: desc.mode || desc.kind } : {}),
+        ...(desc.defaultModel ? { defaultModel: desc.defaultModel } : {}),
         role: effectiveRole,
       };
       if (typeof desc.activeJobs === "number" && desc.activeJobs > 0) item.activeJobs = desc.activeJobs;
@@ -636,6 +1219,13 @@ export async function handleToolCall(name, args = {}, options = {}) {
   if (name === "doubao_control") {
     return await workers.get("doubao").control(args);
   }
+  if (name === "opencode_control") {
+    const opencodeWorker = resolveWorker("opencode");
+    if (!opencodeWorker || typeof opencodeWorker.control !== "function") {
+      return { worker: "opencode", ok: false, reason: "opencode_control_unavailable" };
+    }
+    return await opencodeWorker.control(args);
+  }
   if (name === "worker_status") {
     const worker = resolveWorker(args.worker);
     const workerName = worker.name || args.worker;
@@ -668,16 +1258,28 @@ export async function handleToolCall(name, args = {}, options = {}) {
       } catch {}
       releaseObservedWebLeases(workerName, snapshot, callArgs.conversationId || "");
     }
-    return compactWorkerStatus(workerName, snapshot, args.verbose === true);
+    return compactWorkerStatus(
+      workerName,
+      attachBoardReverts(workerName, snapshot, callArgs),
+      args.verbose === true
+    );
   }
   if (name === "worker_send") {
     return await handleWorkerSend(args, opts);
   }
   if (name === "worker_wait") {
-    return compactWorkerStatus(args.worker, await waitForWorker(args, opts), args.verbose === true);
+    const waited = await waitForWorker(args, opts);
+    return compactWorkerStatus(
+      args.worker,
+      attachBoardReverts(args.worker, waited, args),
+      args.verbose === true
+    );
+  }
+  if (name === "commander_board") {
+    return await handleCommanderBoard(args);
   }
   if (name === "gemini_list_tabs") {
-    return { tabs: await resolveWorker("gemini-web").listTabs() };
+    return { tabs: await resolveWorker("gemini-web").listTabs(args) };
   }
   if (name === "gemini_status") {
     let callArgs = args;
@@ -685,11 +1287,28 @@ export async function handleToolCall(name, args = {}, options = {}) {
       const ownerId = await resolveOwnerConversationId(args);
       if (ownerId) callArgs = { ...args, conversationId: ownerId };
     }
-    return compactWorkerStatus(
-      "gemini-web",
-      await resolveWorker("gemini-web").status(callArgs),
-      args.verbose === true
-    );
+    const snapshot = await resolveWorker("gemini-web").status(callArgs);
+    const stillActive =
+      snapshot &&
+      (snapshot.state === "running" || isTransientWebState(snapshot));
+    const foreignSnapshot = isForeignSessionSnapshot(callArgs.sessionId, snapshot);
+    if (snapshot && snapshot.ok !== false && !stillActive && !foreignSnapshot) {
+      try {
+        if (typeof wm.observe === "function") {
+          wm.observe(
+            "gemini-web",
+            snapshot.jobId || snapshot.sessionId || callArgs.jobId || callArgs.sessionId,
+            {
+              sessionId: snapshot.sessionId || callArgs.sessionId,
+              targetId: snapshot.targetId || callArgs.targetId,
+              conversationId: callArgs.conversationId || "",
+            }
+          );
+        }
+      } catch {}
+      releaseObservedWebLeases("gemini-web", snapshot, callArgs.conversationId || "");
+    }
+    return compactWorkerStatus("gemini-web", snapshot, args.verbose === true);
   }
   if (name === "gemini_send") {
     // Compatibility alias: delegate to the main dispatch path so policy
@@ -744,14 +1363,10 @@ export async function resolveOwnerConversationBinding(args = {}, options = {}) {
     return { conversationId: explicit, source: "explicit", ambiguous: false };
   }
   let transport;
-  if (Object.prototype.hasOwnProperty.call(o, "transport") && o.transport !== undefined) {
-    transport = o.transport;
-  } else {
-    try {
-      transport = resolveWakeTransport();
-    } catch {
-      transport = null;
-    }
+  try {
+    transport = o.transport ?? resolveWakeTransport();
+  } catch {
+    transport = null;
   }
   if (!transport || !transport.ok) {
     return { conversationId: "", source: "none", ambiguous: false, transportOk: false };
@@ -852,8 +1467,12 @@ function webLeaseResourceKeys(workerName, targetId, sessionId) {
     if (targetId) keys.push(`gemini-web:tab:${targetId}`);
     if (sessionId) keys.push(`gemini-web:chat:${sessionId}`);
   } else if (workerName === "doubao") {
+    // Per-view leases (multi-`viewId` concurrency): the CDP target is the
+    // primary unit, the live conversation is the secondary pin so a continue
+    // still routes to the view showing that session. Dual keys mirror
+    // gemini-web's tab+chat pair instead of the old single-key fallback.
+    if (targetId) keys.push(`doubao:target:${targetId}`);
     if (sessionId) keys.push(`doubao:session:${sessionId}`);
-    else if (targetId) keys.push(`doubao:target:${targetId}`);
   }
   return keys;
 }
@@ -880,6 +1499,7 @@ function acquireWebLeases({ workerName, key, conversationId, targetId, sessionId
 function releaseWebLeasesForSwitch({
   workerName,
   conversationId,
+  jobKey = "",
   keepResourceKeys = [],
   args = {},
 }) {
@@ -889,12 +1509,16 @@ function releaseWebLeasesForSwitch({
     (typeof args.sessionId === "string" && args.sessionId.trim().length > 0);
   if (!explicitSwitch) return;
   const keep = new Set(keepResourceKeys);
+  const ownerJobKey = String(jobKey || "").trim();
   try {
     for (const lease of listActiveLeases()) {
       if (lease.worker !== workerName) continue;
       if (lease.conversationId !== conversationId) continue;
+      // Only release leftovers of the CURRENT dispatch jobKey. Another
+      // concurrent job of the same supervisor keeps its own tab/chat leases.
+      if (ownerJobKey && String(lease.jobKey || "").trim() !== ownerJobKey) continue;
       if (keep.has(lease.resourceKey)) continue;
-      releaseLease(lease.resourceKey, { conversationId });
+      releaseLease(lease.resourceKey, { conversationId, ...(ownerJobKey ? { jobKey: ownerJobKey } : {}) });
     }
   } catch {}
 }
@@ -1127,7 +1751,10 @@ export async function restorePendingJobs(options = {}) {
   let pending = [];
   try {
     pending = listPending() || [];
-  } catch {
+  } catch (err) {
+    // A corrupt jobs.json is not an empty queue: surface it so callers can
+    // back up/inspect the file instead of silently treating pending work as gone.
+    if (err && err.code === "STATE_CORRUPT") throw err;
     pending = [];
   }
   const nowIso = () => new Date().toISOString();
@@ -1221,20 +1848,14 @@ export async function restorePendingJobs(options = {}) {
     const maxAttempts = 1 + retryDelaysMs.length;
     let wake = null;
     let restored = false;
-    let claimLost = false;
     const touch = () => {
       try {
-        const res = touchJob(job.key, instanceId);
-        return res !== null && res !== false;
-      } catch {
-        return true;
-      }
+        touchJob(job.key, instanceId);
+      } catch {}
     };
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (!touch()) {
-        claimLost = true;
-        break;
-      }
+      // Renew our claim before each arm attempt.
+      touch();
       let transport;
       try {
         transport = await resolveTransportFn();
@@ -1268,6 +1889,7 @@ export async function restorePendingJobs(options = {}) {
       } catch {
         wake = { armed: false, reason: "arm_failed" };
       }
+      // ... and after each attempt.
       touch();
       if (wake && wake.armed === true) {
         restored = true;
@@ -1278,17 +1900,10 @@ export async function restorePendingJobs(options = {}) {
         const rawDelay = Number(retryDelaysMs[attempt]);
         const delay = Number.isFinite(rawDelay) && rawDelay > 0 ? rawDelay : 0;
         await waitSleep(delay);
-        // Re-check the claim right after sleeping before the next attempt.
-        if (!touch()) {
-          claimLost = true;
-          break;
-        }
+        // Re-touch right after sleeping so the claim stays alive across the
+        // backoff and before the next attempt.
+        touch();
       }
-    }
-    if (claimLost) {
-      summary.skipped += 1;
-      summary.claimedByOther += 1;
-      continue;
     }
     if (restored) {
       summary.restored += 1;
@@ -1311,7 +1926,7 @@ export async function restorePendingJobs(options = {}) {
           worker: workerName,
           workerLabel: profile.label,
           role: profile.role,
-          jobId: job.jobId || job.adapterJobId || job.sessionId || null,
+          jobId: job.jobId || job.adapterJobId || null,
           jobKey: job.key,
           sessionId: job.sessionId || null,
           status: "error",
@@ -1360,6 +1975,63 @@ export async function handleWorkerSend(args = {}, options = {}) {
       message: `Worker "${workerName}" is disabled by policy (policy.workers.${workerName}.enabled=false).`,
     };
   }
+  // Native mid-run interruption for gemini-web via the Gemini-Bridge fork CLI.
+  // Deliberately returns early here: steer must NOT rewrite the policy prompt,
+  // inject the blackboard, register a board task, take/steal a lease, read
+  // worker.status for a baseline, or arm a wake — that is what keeps it usable
+  // while the session is "running" or every Gemini tab is leased/occupied.
+  const steerMode =
+    workerName === "gemini-web" && String(args.mode || "").trim().toLowerCase() === "steer";
+  if (steerMode) {
+    if (typeof worker.steer !== "function") {
+      return {
+        worker: workerName,
+        ok: false,
+        sent: false,
+        steered: false,
+        mode: "steer",
+        reason: "steer_not_supported",
+        error:
+          "gemini-web adapter does not expose steer() (Gemini-Bridge fork CLI steer unavailable); upgrade the adapter instead of falling back to queue.",
+      };
+    }
+    let steered;
+    try {
+      steered = await worker.steer({
+        prompt: typeof args.prompt === "string" ? args.prompt : "",
+        sessionId: args.sessionId,
+        sessionPath: args.sessionPath,
+        cid: args.cid,
+        scope: args.scope,
+        timeoutMs: args.timeoutMs,
+        dryRun: args.dryRun === true,
+        conversationId: typeof args.conversationId === "string" ? args.conversationId : "",
+        jobKey: args.jobKey,
+      });
+    } catch (err) {
+      return {
+        worker: workerName,
+        ok: false,
+        sent: false,
+        steered: false,
+        mode: "steer",
+        reason: "steer_failed",
+        error: String((err && err.message) || err),
+      };
+    }
+    if (!steered || typeof steered !== "object") {
+      return {
+        worker: workerName,
+        ok: false,
+        sent: false,
+        steered: false,
+        mode: "steer",
+        reason: "steer_failed",
+        error: "steer() returned no result object.",
+      };
+    }
+    return { ...steered, wake: { armed: false, reason: "steer_does_not_arm_wake" } };
+  }
   let transport;
   try {
     transport =
@@ -1396,6 +2068,100 @@ export async function handleWorkerSend(args = {}, options = {}) {
     sendArgs.prompt = applyDispatchPolicy(originalPrompt, cfg, workerName);
     policyApplied = sendArgs.prompt !== originalPrompt;
   }
+  // Shared battle board: register the task + snapshot other dirty files BEFORE
+  // the worker starts, then inject the compact [Commander Blackboard] section.
+  let boardCtx = null;
+  let gitGuardInfo = null;
+  if (!args.dryRun) {
+    const boardCwd = resolveBoardCwd(args);
+    const repoRoot = boardCwd ? commanderBoard.findRepoRoot(boardCwd) : null;
+    if (repoRoot) {
+      try {
+        const reg = commanderBoard.registerDispatchTask({
+          repoRoot,
+          worker: workerName,
+          title:
+            typeof args.title === "string" && args.title.trim()
+              ? args.title.trim()
+              : firstNonEmpty(originalPrompt).replace(/\s+/g, " ").slice(0, 80),
+          claims: Array.isArray(args.claims) ? args.claims : [],
+          handoff: typeof args.handoff === "string" ? args.handoff : "",
+          sessionId: typeof args.sessionId === "string" ? args.sessionId : null,
+          ...boardRuntimeOptions(cfg),
+        });
+        if (reg.ok) {
+          // Non-native workers (gemini-web / doubao / codex) receive unread
+          // teammate messages inside the compact [Commander Blackboard]
+          // prompt section; mark those exact ids read only after the send
+          // succeeds. deepseek/opencode use native hooks instead and must
+          // keep their unread inbox intact for that hook.
+          let pendingMessageIds = [];
+          if (!NATIVE_BOARD_INJECTION_WORKERS.has(workerName)) {
+            try {
+              const listed = commanderBoard.listMessages({
+                repoRoot,
+                reader: workerName,
+                unreadOnly: true,
+                limit: 50,
+                ...boardRuntimeOptions(cfg),
+              });
+              pendingMessageIds = (listed.messages || []).map((m) => m.id);
+            } catch {
+              pendingMessageIds = [];
+            }
+          }
+          const section = commanderBoard.buildBlackboardSection({
+            repoRoot,
+            selfTaskId: reg.task.taskId,
+            worker: workerName,
+            includeMessages: !NATIVE_BOARD_INJECTION_WORKERS.has(workerName),
+            singleLine: workerName === "gemini-web",
+            ...boardRuntimeOptions(cfg),
+          });
+          if (section) {
+            sendArgs.prompt = commanderBoard.appendBlackboardToPrompt(sendArgs.prompt, section, {
+              worker: workerName,
+              singleLine: workerName === "gemini-web",
+            });
+          }
+          boardCtx = {
+            repoRoot,
+            taskId: reg.task.taskId,
+            blackboardApplied: Boolean(section),
+            protectedCount: (reg.board?.protectedFiles || []).length,
+            pendingMessageIds,
+          };
+        }
+      } catch {
+        boardCtx = null;
+      }
+      // Command-level anti-revert guard for local CLI workers: prepend a
+      // generated git wrapper to the child's PATH when the repo board has
+      // protected files or another running task.
+      if (boardCtx && (worker.kind === "cli-exec" || ["opencode", "codex", "deepseek"].includes(workerName))) {
+        try {
+          // Exclude this just-registered task: the guard defaults on only when
+          // there are protected dirty files or OTHER (teammate) active tasks.
+          const guardBoard = commanderBoard.readBoard(repoRoot);
+          guardBoard.tasks = guardBoard.tasks.filter((t) => t.taskId !== boardCtx.taskId);
+          const guarded = buildGuardedEnv({
+            repoRoot,
+            cwd: boardCwd,
+            env: process.env,
+            config: cfg,
+            worker: workerName,
+            board: guardBoard,
+          });
+          if (guarded && guarded.enabled && guarded.env) {
+            sendArgs.env = guarded.env;
+            gitGuardInfo = { enabled: true, binDir: guarded.binDir, realGit: guarded.realGit };
+          }
+        } catch {
+          gitGuardInfo = null;
+        }
+      }
+    }
+  }
   const reportedPolicyApplied = args.dryRun ? wouldApplyPolicy : policyApplied;
   if (conversationId) sendArgs.conversationId = conversationId;
   const webJobKey = web
@@ -1423,6 +2189,11 @@ export async function handleWorkerSend(args = {}, options = {}) {
         releaseByJobKey(webJobKey);
       } catch {}
     }
+    if (boardCtx?.taskId) {
+      try {
+        commanderBoard.removeTask({ repoRoot: boardCtx.repoRoot, taskId: boardCtx.taskId });
+      } catch {}
+    }
     throw err;
   }
   const cleanFailure = stripInternalResult(result);
@@ -1432,6 +2203,12 @@ export async function handleWorkerSend(args = {}, options = {}) {
         releaseByJobKey(webJobKey);
       } catch {}
     }
+    if (boardCtx?.taskId) {
+      try {
+        commanderBoard.removeTask({ repoRoot: boardCtx.repoRoot, taskId: boardCtx.taskId });
+      } catch {}
+      boardCtx = null;
+    }
     return compactWorkerStatus(
       workerName,
       cleanFailure && typeof cleanFailure === "object"
@@ -1439,6 +2216,18 @@ export async function handleWorkerSend(args = {}, options = {}) {
         : cleanFailure,
       verbose
     );
+  }
+  // The worker accepted the prompt: the injected unread messages count as
+  // delivered/read for non-native workers.
+  if (boardCtx?.pendingMessageIds && boardCtx.pendingMessageIds.length > 0) {
+    try {
+      commanderBoard.markMessagesRead({
+        repoRoot: boardCtx.repoRoot,
+        reader: workerName,
+        ids: boardCtx.pendingMessageIds,
+        ...boardRuntimeOptions(cfg),
+      });
+    } catch {}
   }
   const dispatchSessionId = result.sessionId
     ? String(result.sessionId)
@@ -1456,6 +2245,38 @@ export async function handleWorkerSend(args = {}, options = {}) {
     key = `${workerName}:${uniqueJobId}`;
   }
   const dispatchJobKey = key;
+  let boardInfo = null;
+  if (boardCtx?.taskId) {
+    try {
+      const fin = commanderBoard.finalizeDispatchTask({
+        repoRoot: boardCtx.repoRoot,
+        taskId: boardCtx.taskId,
+        worker: workerName,
+        jobId: uniqueJobId || adapterJobId || dispatchSessionId || dispatchJobKey,
+        adapterJobId: adapterJobId ? String(adapterJobId) : null,
+        key: dispatchJobKey,
+        sessionId: dispatchSessionId,
+        ...boardRuntimeOptions(cfg),
+      });
+      boardInfo = {
+        repoRoot: boardCtx.repoRoot,
+        taskId: boardCtx.taskId,
+        blackboardApplied: boardCtx.blackboardApplied,
+        protectedCount: fin.board
+          ? (fin.board.protectedFiles || []).length
+          : boardCtx.protectedCount,
+        ...(gitGuardInfo ? { gitGuard: true } : {}),
+      };
+    } catch {
+      boardInfo = {
+        repoRoot: boardCtx.repoRoot,
+        taskId: boardCtx.taskId,
+        blackboardApplied: boardCtx.blackboardApplied,
+        protectedCount: boardCtx.protectedCount,
+        ...(gitGuardInfo ? { gitGuard: true } : {}),
+      };
+    }
+  }
   const promptPreview =
     typeof args.prompt === "string"
       ? args.prompt.replace(/\s+/g, " ").trim().slice(0, 120)
@@ -1555,6 +2376,7 @@ export async function handleWorkerSend(args = {}, options = {}) {
         ...cleanResult,
         policyApplied: reportedPolicyApplied,
         wake: { armed: false, reason: "disabled" },
+        ...(boardInfo ? { board: boardInfo } : {}),
       },
       verbose
     );
@@ -1615,26 +2437,38 @@ export async function handleWorkerSend(args = {}, options = {}) {
     lastToolLimitTail: "",
     createdAt: new Date().toISOString(),
   });
-  if (
-    web &&
-    webJobKey &&
-    conversationId &&
-    WEB_LEASE_WORKERS.has(workerName) &&
-    wake &&
-    wake.armed
-  ) {
-    // Keep the existing explicit-switch cleanup semantics; the freshly
-    // acquired lease above is protected by keepResourceKeys.
-    releaseWebLeasesForSwitch({
+  if (web && webJobKey && conversationId && WEB_LEASE_WORKERS.has(workerName)) {
+    if (wake && wake.armed) {
+      // Keep the existing explicit-switch cleanup semantics; the freshly
+      // acquired lease above is protected by keepResourceKeys.
+      releaseWebLeasesForSwitch({
+        workerName,
+        conversationId,
+        jobKey: webJobKey,
+        keepResourceKeys: webLeaseResourceKeys(workerName, targetId, sessionId),
+        args,
+      });
+    }
+    // Re-acquire after arming: superseding an older monitor for the same
+    // conversation may have released the old jobKey's lease on this very
+    // resource (which made the pre-arm acquire conflict/no-op). Acquiring
+    // with the new jobKey again is idempotent and closes that gap.
+    acquireWebLeases({
       workerName,
+      key: webJobKey,
       conversationId,
-      keepResourceKeys: webLeaseResourceKeys(workerName, targetId, sessionId),
-      args,
+      targetId,
+      sessionId,
     });
   }
   return compactWorkerStatus(
     workerName,
-    { ...cleanResult, policyApplied: reportedPolicyApplied, wake: compactWake(wake) },
+    {
+      ...cleanResult,
+      policyApplied: reportedPolicyApplied,
+      wake: compactWake(wake),
+      ...(boardInfo ? { board: boardInfo } : {}),
+    },
     verbose
   );
 }
@@ -1726,7 +2560,27 @@ export async function waitForWorker(args = {}, options = {}) {
     await waitSleep(Math.min(pollMs, Math.max(0, timeoutMs - elapsed())));
   };
 
+  // Doubao assigns the real chat id only after a brand-new chat has been
+  // submitted, so a `newChat` wait observes this sequence:
+  //   ?viewId=N  ->  /chat/local_*  ->  /chat/<digits>
+  // `local_*` is a UI artifact of the same conversation. Binding it as the
+  // session expectation makes every later poll look foreign, so the settled id
+  // is tracked separately and adopted BEFORE the next status call.
+  const newChatFlow = isWeb && args.newChat === true;
+  let settledSessionId = "";
+  let settledTargetId = "";
+
   while (true) {
+    if (isWeb && settledSessionId) {
+      const boundSession = String(pollArgs.sessionId || "").trim();
+      const boundTarget =
+        typeof pollArgs.targetId === "string" ? pollArgs.targetId.trim() : "";
+      const sameView = !boundTarget || !settledTargetId || boundTarget === settledTargetId;
+      const shouldAdopt = boundSession ? isProvisionalSessionId(boundSession) : newChatFlow;
+      if (sameView && shouldAdopt && boundSession !== settledSessionId) {
+        pollArgs.sessionId = settledSessionId;
+      }
+    }
     let current;
     try {
       current = await worker.status(pollArgs);
@@ -1750,8 +2604,21 @@ export async function waitForWorker(args = {}, options = {}) {
       // later poll (and the final quota refresh) pins to that concrete tab and
       // must not reopen /app again.
       pollArgs.targetId = String(current.targetId);
-      if (current.sessionId) pollArgs.sessionId = String(current.sessionId);
+      // Never pin a provisional UI id (Doubao /chat/local_*): it is not the
+      // conversation id, and pinning it makes every later poll look foreign.
+      const firstSession = String(current.sessionId || "").trim();
+      if (firstSession && !isProvisionalSessionId(firstSession)) {
+        pollArgs.sessionId = firstSession;
+      }
       delete pollArgs.newChat;
+    }
+    if (isWeb) {
+      const liveSession = String(current.sessionId || "").trim();
+      const liveTarget = String(current.targetId || "").trim();
+      if (liveSession && !isProvisionalSessionId(liveSession)) {
+        settledSessionId = liveSession;
+        settledTargetId = liveTarget;
+      }
     }
 
     let settled = false;
@@ -1861,7 +2728,20 @@ export async function waitForWorker(args = {}, options = {}) {
     const quotaArgs = { ...pollArgs, includeQuota: true };
     delete quotaArgs.newChat;
     try {
-      snapshot = await worker.status(quotaArgs);
+      const refreshed = await worker.status(quotaArgs);
+      // Never overwrite a confirmed completion with an error, a foreign
+      // session, or a snapshot from a different pinned tab.
+      const refreshedOk =
+        refreshed &&
+        typeof refreshed === "object" &&
+        refreshed.ok !== false &&
+        !isForeignSessionSnapshot(pollArgs.sessionId, refreshed) &&
+        !(
+          pollArgs.targetId &&
+          refreshed.targetId &&
+          String(refreshed.targetId).trim() !== String(pollArgs.targetId).trim()
+        );
+      if (refreshedOk) snapshot = refreshed;
     } catch {
       // Keep the last polled snapshot if the optional quota refresh fails.
     }

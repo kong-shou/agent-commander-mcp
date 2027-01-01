@@ -1453,20 +1453,24 @@ export function createDeepSeekAdapter(deps = {}) {
     jobs.set(jobId, job);
     lastJobId = jobId;
 
+    const spawnEnv = args.env && typeof args.env === "object" ? args.env : process.env;
     const isPs1 = process.platform === "win32" && /\.ps1$/i.test(bin);
     const isCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     const child = isPs1
       ? spawnImpl("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin, "headless", prompt], {
           cwd,
+          env: spawnEnv,
           stdio: ["ignore", "pipe", "pipe"],
         })
       : isCmd
       ? spawnImpl("cmd.exe", ["/c", bin, "headless", prompt], {
           cwd,
+          env: spawnEnv,
           stdio: ["ignore", "pipe", "pipe"],
         })
       : spawnImpl(bin, ["headless", prompt], {
           cwd,
+          env: spawnEnv,
           stdio: ["ignore", "pipe", "pipe"],
         });
 

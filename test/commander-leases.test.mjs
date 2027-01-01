@@ -8,12 +8,15 @@ import { fileURLToPath } from "node:url";
 
 import {
   acquireLease,
+  doubaoViewLeaseKeys,
+  findDoubaoViewLease,
   isLeasedByOther,
   listActiveLeases,
   releaseByJobKey,
   releaseLease,
   renewLeasesByJobKey,
   resolveLeasesPath,
+  viewOperationLockName,
   withOperationLock,
 } from "../adapters/commander-leases.mjs";
 import {
@@ -22,7 +25,7 @@ import {
   pickGeminiTarget,
 } from "../adapters/gemini-web.mjs";
 import { createWakeManager, isForeignSessionSnapshot } from "../adapters/antigravity-wake.mjs";
-import { createDoubaoAdapter } from "../adapters/doubao.mjs";
+import { createDoubaoAdapter, DOUBAO_VIEW_LOCK_NAMESPACE } from "../adapters/doubao.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
@@ -1174,7 +1177,7 @@ test("gemini-web v1.6.5: releasing the active lease makes the tab selectable aga
   });
 });
 
-test("doubao adapter wraps control/send DOM operations with the doubao-ui operation lock", async () => {
+test("doubao adapter wraps control/send DOM operations with a per-view operation lock", async () => {
   const lockCalls = [];
   const cdp = {
     async send(method) {
@@ -1218,7 +1221,17 @@ test("doubao adapter wraps control/send DOM operations with the doubao-ui operat
       };
     }
     if (expression.includes("__STATUS__")) {
-      return { ok: true, state: "idle", sessionId: "123", responseCount: 0, lastResponseTail: "" };
+      // A view is dispatchable only when the status probe reports a usable
+      // editor, so the health probe must carry these flags.
+      return {
+        ok: true,
+        state: "idle",
+        sessionId: "123",
+        responseCount: 0,
+        lastResponseTail: "",
+        textboxReady: true,
+        editorEditable: true,
+      };
     }
     return { ok: true, ready: true, editorReady: true, sessionId: "123" };
   };
@@ -1231,15 +1244,22 @@ test("doubao adapter wraps control/send DOM operations with the doubao-ui operat
       return await fn();
     },
   });
+  // The lock is scoped to the view (targetId), not to the whole doubao worker:
+  // two views must never serialize behind each other.
+  const viewLock = "doubao-view:chat";
+  assert.equal(viewLock, viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "chat"));
   const ws = await adapter.control({ action: "workspaces" });
   assert.equal(ws.ok, true);
   const sent = await adapter.send({ prompt: "hello", sessionId: "123" });
   assert.equal(sent.ok, true);
-  assert.deepEqual(lockCalls, ["doubao-ui", "doubao-ui"]);
-  // tabs is read-only and must not take the UI operation lock.
+  assert.deepEqual(lockCalls, [viewLock, viewLock]);
+  // tabs/views is read-only and must not take the per-view operation lock.
   const tabs = await adapter.control({ action: "tabs" });
   assert.equal(tabs.ok, true);
-  assert.deepEqual(lockCalls, ["doubao-ui", "doubao-ui"]);
+  const views = await adapter.control({ action: "views" });
+  assert.equal(views.ok, true);
+  assert.deepEqual(lockCalls, [viewLock, viewLock]);
+  adapter.close();
 });
 
 function makeWakeHarness() {
@@ -1431,5 +1451,359 @@ test("wake observe releases only the matching supervisor's lease; other session 
     assert.equal(remaining[0].resourceKey, "doubao:session:chat-A");
     assert.equal(remaining[0].jobKey, "doubao:web:A");
     h.mgr.close();
+  });
+});
+
+test("doubaoViewLeaseKeys: target-first keys, dropped when a side is empty", () => {
+  assert.deepEqual(doubaoViewLeaseKeys("V1", "dc-1"), [
+    "doubao:target:V1",
+    "doubao:session:dc-1",
+  ]);
+  assert.deepEqual(doubaoViewLeaseKeys(" V1 ", " dc-1 "), [
+    "doubao:target:V1",
+    "doubao:session:dc-1",
+  ]);
+  assert.deepEqual(doubaoViewLeaseKeys("V1", ""), ["doubao:target:V1"]);
+  assert.deepEqual(doubaoViewLeaseKeys("V1", undefined), ["doubao:target:V1"]);
+  assert.deepEqual(doubaoViewLeaseKeys("", "dc-1"), ["doubao:session:dc-1"]);
+  assert.deepEqual(doubaoViewLeaseKeys(null, "dc-1"), ["doubao:session:dc-1"]);
+  assert.deepEqual(doubaoViewLeaseKeys("", ""), []);
+  assert.deepEqual(doubaoViewLeaseKeys("   ", "   "), []);
+  assert.deepEqual(doubaoViewLeaseKeys(undefined, undefined), []);
+});
+
+test("viewOperationLockName: sanitized namespace, verbatim targetId, view/default fallbacks", () => {
+  assert.equal(viewOperationLockName("doubao-view", "V1"), "doubao-view:V1");
+  assert.equal(viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, "V1"), "doubao-view:V1");
+  // Namespace is sanitized, the targetId part is kept verbatim.
+  assert.equal(viewOperationLockName("doubao view/x", "V1"), "doubao_view_x:V1");
+  assert.equal(viewOperationLockName("doubao-view", " we ird:id "), "doubao-view:we ird:id");
+  // Empty namespace -> "view"; empty targetId -> "default".
+  assert.equal(viewOperationLockName("", "V1"), "view:V1");
+  assert.equal(viewOperationLockName(null, "V1"), "view:V1");
+  assert.equal(viewOperationLockName("   ", "V1"), "view:V1");
+  assert.equal(viewOperationLockName("doubao-view", ""), "doubao-view:default");
+  assert.equal(viewOperationLockName("doubao-view", "   "), "doubao-view:default");
+  assert.equal(viewOperationLockName(undefined, undefined), "view:default");
+  // Distinct views never collapse onto the same lock name.
+  assert.notEqual(
+    viewOperationLockName("doubao-view", "V1"),
+    viewOperationLockName("doubao-view", "V2")
+  );
+});
+
+test("findDoubaoViewLease: resourceKey first, then targetId/sessionId markers, expired filtered", async () => {
+  await withTempLeaseEnv("acm-find-view-lease-", async () => {
+    const now = Date.now();
+    const future = new Date(now + 60000).toISOString();
+    const past = new Date(now - 60000).toISOString();
+    const lease = (extra) => ({
+      resourceKey: "doubao:target:V1",
+      targetId: "V1",
+      sessionId: "dc-1",
+      conversationId: "conv-1",
+      jobKey: "job-1",
+      expiresAt: future,
+      ...extra,
+    });
+
+    assert.equal(findDoubaoViewLease({ targetId: "V1" }, { leases: [], now }), null);
+    // Empty view (no targetId, no sessionId) never matches anything.
+    assert.equal(findDoubaoViewLease({}, { leases: [lease()], now }), null);
+    assert.equal(findDoubaoViewLease({ targetId: "   ", sessionId: "" }, { leases: [lease()], now }), null);
+    assert.equal(findDoubaoViewLease(null, { leases: [lease()], now }), null);
+
+    // Tier 1: exact resourceKey (target key or session key).
+    assert.equal(
+      findDoubaoViewLease({ targetId: "V1" }, { leases: [lease()], now })?.jobKey,
+      "job-1"
+    );
+    assert.equal(
+      findDoubaoViewLease(
+        { sessionId: "dc-1" },
+        { leases: [lease({ resourceKey: "doubao:session:dc-1" })], now }
+      )?.resourceKey,
+      "doubao:session:dc-1"
+    );
+
+    // Tier 2: resourceKey unrelated, but the lease's targetId pins the view.
+    assert.equal(
+      findDoubaoViewLease(
+        { targetId: "V1" },
+        { leases: [lease({ resourceKey: "doubao:session:other" })], now }
+      )?.targetId,
+      "V1"
+    );
+
+    // Tier 3: only the lease's sessionId matches the view's sessionId.
+    const sessionPinned = lease({
+      resourceKey: "doubao:target:V9",
+      targetId: "V9",
+      sessionId: "dc-1",
+    });
+    assert.equal(
+      findDoubaoViewLease({ sessionId: "dc-1" }, { leases: [sessionPinned], now })?.targetId,
+      "V9"
+    );
+
+    // A lease that matches nothing is skipped and a later match still wins.
+    const unrelated = lease({ resourceKey: "doubao:target:V9", targetId: "V9", sessionId: "dc-9" });
+    assert.equal(
+      findDoubaoViewLease({ targetId: "V1", sessionId: "dc-1" }, { leases: [unrelated, lease()], now })
+        ?.targetId,
+      "V1"
+    );
+
+    // Expired / never-expiring leases are filtered out.
+    assert.equal(findDoubaoViewLease({ targetId: "V1" }, { leases: [lease({ expiresAt: past })], now }), null);
+    const noExpiry = lease();
+    delete noExpiry.expiresAt;
+    assert.equal(findDoubaoViewLease({ targetId: "V1" }, { leases: [noExpiry], now }), null);
+
+    // An explicit `leases` array is authoritative: the on-disk lease is ignored.
+    acquireLease({
+      resourceKey: "doubao:target:V1",
+      worker: "doubao",
+      targetId: "V1",
+      sessionId: "dc-1",
+      conversationId: "conv-1",
+      jobKey: "job-disk",
+    });
+    assert.equal(findDoubaoViewLease({ targetId: "V1" }, { leases: [] }), null);
+    // Without `leases` it reads the lease store.
+    assert.equal(findDoubaoViewLease({ targetId: "V1" })?.jobKey, "job-disk");
+    // The live sessionId pins the view even when only the target key exists.
+    assert.equal(findDoubaoViewLease({ sessionId: "dc-1" })?.jobKey, "job-disk");
+    assert.equal(findDoubaoViewLease({ sessionId: "dc-missing" }), null);
+  });
+});
+
+test("withOperationLock: per-view doubao locks run concurrently, the same view still serializes", async () => {
+  await withTempLeaseEnv("acm-oplock-per-view-", async ({ dir }) => {
+    const lockFile = (targetId) => path.join(dir, `.doubao-view_${targetId}.op.lock`);
+    let active = 0;
+    let maxActive = 0;
+    const holdsOwnLock = [];
+    const runOnView = (targetId) =>
+      withOperationLock(
+        viewOperationLockName(DOUBAO_VIEW_LOCK_NAMESPACE, targetId),
+        async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          holdsOwnLock.push(`${targetId}:${fs.existsSync(lockFile(targetId))}`);
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          active -= 1;
+          return targetId;
+        },
+        { pollMs: 5, timeoutMs: 2000 }
+      );
+
+    // Two different views: both enter the critical section at the same time.
+    const results = await Promise.all([runOnView("V1"), runOnView("V2")]);
+    assert.deepEqual(results, ["V1", "V2"]);
+    assert.equal(maxActive, 2, "distinct views must not serialize behind one another");
+    assert.deepEqual(holdsOwnLock.sort(), ["V1:true", "V2:true"]);
+    assert.equal(fs.existsSync(lockFile("V1")), false, "per-view lock file cleaned up");
+    assert.equal(fs.existsSync(lockFile("V2")), false, "per-view lock file cleaned up");
+
+    // Control group: the same view still serializes.
+    active = 0;
+    maxActive = 0;
+    const sameView = await Promise.all([runOnView("V1"), runOnView("V1")]);
+    assert.deepEqual(sameView, ["V1", "V1"]);
+    assert.equal(maxActive, 1, "the same view lock must still be exclusive");
+    assert.equal(fs.existsSync(lockFile("V1")), false);
+  });
+});
+
+/**
+ * Doubao CDP/eval fake with independent per-view chat surfaces, mirroring the
+ * `createGeminiFake` approach used above. Every view reports its own healthy
+ * editor and its own sessionId, so the adapter can dispatch to either one.
+ */
+function createDoubaoFake({ views = [] } = {}) {
+  const sessions = new Map(views.map((view) => [view.targetId, view.sessionId]));
+  const urlOf = (targetId) =>
+    (views.find((view) => view.targetId === targetId) || {}).url ||
+    "chrome://doubao-chat/chat/";
+  const sentTo = [];
+  const cdp = {
+    async send(method) {
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: views.map((view) => ({
+            type: "page",
+            targetId: view.targetId,
+            url: view.url,
+            title: "豆包",
+          })),
+        };
+      }
+      throw new Error(`unexpected CDP method ${method}`);
+    },
+    close() {},
+  };
+  const readScript = (filePath) => {
+    const base = path.basename(filePath);
+    if (base === "doubao_control.js") return "__CTRL__";
+    if (base === "send_doubao_prompt.js") return "__SEND__";
+    if (base === "check_doubao_status.js") return "__STATUS__";
+    return `__${base}__`;
+  };
+  const evalInTarget = async (cdpArg, targetId, expression) => {
+    const sessionId = sessions.get(targetId) || "";
+    const url = urlOf(targetId);
+    if (expression.includes("__STATUS__")) {
+      return {
+        ok: true,
+        state: "idle",
+        sessionId,
+        url,
+        responseCount: 0,
+        lastResponseTail: "",
+        textboxReady: true,
+        editorEditable: true,
+      };
+    }
+    if (expression.includes("__SEND__")) {
+      sentTo.push({ targetId, expression });
+      return {
+        ok: true,
+        sent: true,
+        responseCountBefore: 0,
+        lastResponseTailBefore: "",
+        sessionId,
+        url,
+      };
+    }
+    if (expression.includes("__CTRL__")) {
+      if (expression.includes('"workspaces"')) return { ok: true, workspaces: [] };
+      return { ok: true, ready: true, sessionId, url, editorReady: true };
+    }
+    return { ok: true, ready: true, editorReady: true, sessionId, url };
+  };
+  return {
+    cdp,
+    readScript,
+    evalInTarget,
+    views,
+    sentTo,
+    /** Which view actually received a dispatch for this prompt. */
+    landingOf: (prompt) => {
+      const hit = sentTo.find((entry) => entry.expression.includes(prompt));
+      return hit ? hit.targetId : null;
+    },
+  };
+}
+
+const DOUBAO_TWO_VIEWS = [
+  { targetId: "V1", url: "chrome://doubao-chat/chat/dc-1", sessionId: "dc-1" },
+  { targetId: "V2", url: "chrome://doubao-chat/chat/dc-2", sessionId: "dc-2" },
+];
+
+test("doubao: two views dispatch concurrently without blocking and lease distinct per-view jobKeys", async () => {
+  await withTempLeaseEnv("acm-doubao-two-views-", async ({ dir }) => {
+    const fake = createDoubaoFake({ views: DOUBAO_TWO_VIEWS });
+    const adapter = createDoubaoAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      readScript: fake.readScript,
+      sleep: async () => {},
+      // Real lock implementation: per-view locks live in the temp lease dir.
+      withOperationLock,
+    });
+
+    const overview = await adapter.control({ action: "views" });
+    assert.equal(overview.ok, true);
+    assert.equal(overview.count, 2);
+    assert.equal(overview.healthyCount, 2);
+    assert.equal(overview.leasedCount, 0);
+
+    const [first, second] = await Promise.all([
+      adapter.send({ prompt: "draw view one", conversationId: "conv-1", jobKey: "job-A" }),
+      adapter.send({ prompt: "draw view two", conversationId: "conv-1", jobKey: "job-B" }),
+    ]);
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.notEqual(first.targetId, second.targetId, "each dispatch must own its own view");
+    assert.deepEqual([first.targetId, second.targetId].sort(), ["V1", "V2"]);
+    assert.deepEqual(
+      [first.sessionId, second.sessionId].sort(),
+      ["dc-1", "dc-2"]
+    );
+    assert.deepEqual(
+      fake.sentTo.map((entry) => entry.targetId).sort(),
+      ["V1", "V2"]
+    );
+    assert.equal(fake.landingOf("draw view one"), first.targetId);
+    assert.equal(fake.landingOf("draw view two"), second.targetId);
+
+    const viewLeases = listActiveLeases().filter((lease) =>
+      String(lease.resourceKey || "").startsWith("doubao:target:")
+    );
+    assert.equal(viewLeases.length, 2, "one pre-lease per dispatched view");
+    assert.deepEqual(
+      viewLeases.map((lease) => lease.resourceKey).sort(),
+      ["doubao:target:V1", "doubao:target:V2"]
+    );
+    const jobKeys = viewLeases.map((lease) => lease.jobKey);
+    assert.equal(new Set(jobKeys).size, 2, "each view lease carries its own jobKey");
+    assert.deepEqual(jobKeys.slice().sort(), ["job-A", "job-B"]);
+    // The job that landed on a view owns that view's lease.
+    const leaseOfView = (targetId) =>
+      viewLeases.find((lease) => lease.resourceKey === `doubao:target:${targetId}`);
+    assert.equal(leaseOfView(fake.landingOf("draw view one")).jobKey, "job-A");
+    assert.equal(leaseOfView(fake.landingOf("draw view two")).jobKey, "job-B");
+
+    // Both per-view locks were released (no leftover lock files).
+    assert.equal(fs.existsSync(path.join(dir, ".doubao-view_V1.op.lock")), false);
+    assert.equal(fs.existsSync(path.join(dir, ".doubao-view_V2.op.lock")), false);
+    adapter.close();
+  });
+});
+
+test("doubao: releasing the view lease lets the next dispatch reuse that view immediately", async () => {
+  await withTempLeaseEnv("acm-doubao-reuse-view-", async () => {
+    const fake = createDoubaoFake({ views: DOUBAO_TWO_VIEWS });
+    const adapter = createDoubaoAdapter(scriptsDir, {
+      cdp: fake.cdp,
+      evalInTarget: fake.evalInTarget,
+      readScript: fake.readScript,
+      sleep: async () => {},
+      withOperationLock,
+    });
+
+    const first = await adapter.send({ prompt: "p1", conversationId: "conv-1", jobKey: "job-1" });
+    assert.equal(first.ok, true);
+    assert.equal(first.targetId, "V1");
+    assert.equal(first.sessionId, "dc-1");
+    assert.equal(isLeasedByOther(doubaoViewLeaseKeys("V1", "dc-1"), "conv-2"), true);
+
+    // Another supervisor must be routed to the still-free view.
+    const second = await adapter.send({ prompt: "p2", conversationId: "conv-2", jobKey: "job-2" });
+    assert.equal(second.ok, true);
+    assert.equal(second.targetId, "V2", "a view leased by another owner must be skipped");
+
+    // Feed completion back: wake/server releases the finished job's view lease.
+    assert.equal(releaseLease("doubao:target:V1", { conversationId: "conv-1", jobKey: "job-1" }), true);
+    assert.equal(isLeasedByOther(doubaoViewLeaseKeys("V1", "dc-1"), "conv-2"), false);
+    assert.equal(findDoubaoViewLease({ targetId: "V1" }), null, "no residual lease pins the view");
+
+    // The released view is reusable right away (no stale lease blocking it).
+    const third = await adapter.send({ prompt: "p3", conversationId: "conv-3", jobKey: "job-3" });
+    assert.equal(third.ok, true);
+    assert.equal(third.targetId, "V1", "released view must be picked again");
+    assert.equal(third.sessionId, "dc-1");
+    assert.deepEqual(
+      listActiveLeases()
+        .filter((lease) => String(lease.resourceKey || "").startsWith("doubao:target:"))
+        .map((lease) => [lease.resourceKey, lease.jobKey])
+        .sort(),
+      [
+        ["doubao:target:V1", "job-3"],
+        ["doubao:target:V2", "job-2"],
+      ]
+    );
+    adapter.close();
   });
 });

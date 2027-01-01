@@ -7,9 +7,44 @@
   const sessionId = sessionMatch ? sessionMatch[1] : null;
   const workspaceId = workspaceMatch ? workspaceMatch[1] : null;
 
-  const editor = document.querySelector(
-    '.ProseMirror[contenteditable="true"], [data-testid="chat_input_input"], textarea'
-  );
+  // Editor locating is shared with send_doubao_prompt.js / doubao_control.js:
+  // only provably editable nodes count, and the composer subtree wins over
+  // global matches. `[data-testid="chat_input_input"]` is a plain wrapper, so it
+  // is never returned as the editor (it used to be, which made status report a
+  // ready textbox while send wrote into a non-editable container).
+  const EDITOR_SELECTORS = [
+    '[data-testid="chat_input"] .ProseMirror',
+    '[data-testid="chat_input"] [contenteditable="true"]',
+    '[data-testid="chat_input"] textarea',
+    '.ProseMirror[contenteditable="true"]',
+    '.ProseMirror',
+    'textarea',
+    '[contenteditable="true"]',
+  ];
+  const isEditableNode = (el) => {
+    if (!el) return false;
+    if (String(el.tagName || "").toUpperCase() === "TEXTAREA") return true;
+    if (el.isContentEditable === true) return true;
+    if (typeof el.getAttribute !== "function") return true;
+    return String(el.getAttribute("contenteditable") || "").toLowerCase() === "true";
+  };
+  let editor = null;
+  let editorSelector = null;
+  for (const selector of EDITOR_SELECTORS) {
+    let node = null;
+    try {
+      node = document.querySelector(selector);
+    } catch {
+      node = null;
+    }
+    if (!node) continue;
+    if (isEditableNode(node)) {
+      editor = node;
+      editorSelector = selector;
+      break;
+    }
+  }
+  const editorEditable = isEditableNode(editor);
   const draftText = editor ? (editor.value !== undefined ? String(editor.value).trim() : txt(editor)) : "";
 
   const buttons = Array.from(document.querySelectorAll("button"));
@@ -64,10 +99,23 @@
     state,
     title: document.title,
     url: href,
+    // Multi-view identity (`?viewId=101` on doubao-launcher/chat): lets a wake
+    // monitor prove it is reading the view that issued the request.
+    viewId: (() => {
+      const m = String(href || "").match(/[?&#]viewId=([^&#\s]+)/i);
+      if (!m) return null;
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    })(),
     sessionId,
     workspaceId,
     inWorkspace: Boolean(workspaceId),
     textboxReady: !!editor,
+    editorSelector,
+    editorEditable,
     hasDraft: draftText.length > 0,
     canSend: !!(sendBtn && !sendBtn.disabled),
     stopBtn,

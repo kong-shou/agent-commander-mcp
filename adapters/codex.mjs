@@ -145,7 +145,9 @@ export function createCodexAdapter(deps = {}) {
       jobs.set(jobId, job);
       lastJobId = jobId;
 
-      const spec = buildSpawnSpec(bin, cwd, platform, env);
+      const sendEnv = args.env && typeof args.env === "object" ? args.env : env;
+      const spec = buildSpawnSpec(bin, cwd, platform, sendEnv);
+      spec.options.env = sendEnv;
       const child = spawnImpl(spec.command, spec.args, spec.options);
 
       // Decode stdout/stderr across chunk boundaries: a UTF-8 multi-byte

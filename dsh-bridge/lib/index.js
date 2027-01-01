@@ -25,6 +25,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 export const name = 'commander-bridge'
 export const inject = ['sessions', 'sessionController', 'workspaceRegistry', 'commands', 'agents', 'settings', 'llm', 'agentDefaultModel', 'subagents', 'sessionTitle', 'agentPresets', 'hmr']
@@ -1016,6 +1019,451 @@ async function stopServer() {
   await new Promise((resolve) => srv.close(() => resolve()))
 }
 
+/* -------------------------------------------------------------------------- */
+/* Teammate context hook: inject commander-board deltas as synthetic messages */
+/* -------------------------------------------------------------------------- */
+
+const TEAMMATE_SOURCE_KIND = 'commander-bridge'
+const DEFAULT_TEAMMATE_WORKER = 'deepseek'
+
+const requireFromHere = createRequire(import.meta.url)
+let boardModuleCache
+let boardModuleCacheKey = null
+
+/**
+ * Lazily (and cached) resolve the shared commander-board module.
+ * Order: copy installed next to this file → repo mirrors → explicit env override.
+ * Returns the module namespace or null when unavailable. Never throws.
+ */
+export function loadBoardModule() {
+  const envPath = String(process.env.COMMANDER_BOARD_MODULE || '').trim()
+  if (boardModuleCache !== undefined && boardModuleCacheKey === envPath) return boardModuleCache
+  boardModuleCacheKey = envPath
+  boardModuleCache = null
+  let here = ''
+  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch {}
+  const candidates = []
+  if (here) {
+    candidates.push(
+      path.join(here, 'commander-board.mjs'),
+      path.resolve(here, '..', '..', 'adapters', 'commander-board.mjs'),
+      path.resolve(here, '..', '..', 'plugin', 'lib', 'commander-board.mjs'),
+    )
+  }
+  if (envPath) candidates.push(path.resolve(envPath))
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue
+      const mod = requireFromHere(candidate)
+      if (mod && typeof mod.collectBoardDeltas === 'function' && typeof mod.commitBoardDeltas === 'function') {
+        boardModuleCache = mod
+        return mod
+      }
+    } catch {}
+  }
+  return null
+}
+
+/**
+ * Async fallback for Node versions where `require()` of an ES module is not
+ * available: resolves the same candidates with dynamic import().
+ */
+async function loadBoardModuleAsync() {
+  const sync = loadBoardModule()
+  if (sync) return sync
+  const envPath = String(process.env.COMMANDER_BOARD_MODULE || '').trim()
+  let here = ''
+  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch {}
+  const candidates = []
+  if (here) {
+    candidates.push(
+      path.join(here, 'commander-board.mjs'),
+      path.resolve(here, '..', '..', 'adapters', 'commander-board.mjs'),
+      path.resolve(here, '..', '..', 'plugin', 'lib', 'commander-board.mjs'),
+    )
+  }
+  if (envPath) candidates.push(path.resolve(envPath))
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue
+      const mod = await import(pathToFileURL(candidate).href)
+      if (mod && typeof mod.collectBoardDeltas === 'function' && typeof mod.commitBoardDeltas === 'function') {
+        boardModuleCache = mod
+        boardModuleCacheKey = envPath
+        return mod
+      }
+    } catch {}
+  }
+  return null
+}
+
+function resetBoardModuleCache() {
+  boardModuleCache = undefined
+  boardModuleCacheKey = null
+}
+
+function teammateWarn(ctx, message, err) {
+  try {
+    ctx?.logger?.warn?.(`commander-bridge: ${message}${err ? ': ' + errText(err) : ''}`)
+  } catch {}
+}
+
+function defaultWorkerFor() {
+  try {
+    const raw = String(process.env.COMMANDER_BOARD_WORKER || '').trim()
+    return raw || DEFAULT_TEAMMATE_WORKER
+  } catch {
+    return DEFAULT_TEAMMATE_WORKER
+  }
+}
+
+function resolveTeammateCwd(ctx, agent, sessionId) {
+  const asCwd = (value) => {
+    if (typeof value === 'string' && value.trim()) return value
+    if (value && typeof value === 'object' && typeof value.path === 'string' && value.path.trim()) return value.path
+    return null
+  }
+  try {
+    const wd = ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory ?? null
+    if (wd && typeof wd.get === 'function') {
+      const value = asCwd(wd.get(agent?.session))
+      if (value) return value
+    }
+  } catch {}
+  try {
+    const value = asCwd(agent?.session?.header?.cwd)
+    if (value) return value
+  } catch {}
+  try {
+    const value = asCwd(ctx?.sessions?.get?.(agent?.id ?? sessionId)?.header?.cwd)
+    if (value) return value
+  } catch {}
+  return undefined
+}
+
+/** Stable short token for one delta, used to dedupe across resume/crash. */
+function deltaToken(delta) {
+  const entries = Array.isArray(delta?.pending?.entries) ? delta.pending.entries : []
+  const payload = entries.map((entry) => ({
+    repoRoot: entry?.repoRoot ?? '',
+    messageIds: Array.isArray(entry?.messageIds) ? entry.messageIds : [],
+    nextClaims: entry?.nextClaims && typeof entry.nextClaims === 'object' ? entry.nextClaims : {},
+    nextAlerts: Array.isArray(entry?.nextAlerts) ? entry.nextAlerts : [],
+  }))
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 24)
+}
+
+/**
+ * Every event list a live session exposes. `snapshotEvents()` is the 1.1.3
+ * accessor; `log` / `data.events` are tolerated so that a host without
+ * `snapshotEvents` keeps the resume-dedupe instead of silently losing it.
+ */
+function sessionEventsOf(session) {
+  try {
+    const snapshot = session?.snapshotEvents?.()
+    if (Array.isArray(snapshot)) return snapshot
+  } catch {}
+  try {
+    if (Array.isArray(session?.log)) return session.log
+  } catch {}
+  try {
+    if (Array.isArray(session?.data?.events)) return session.data.events
+  } catch {}
+  return []
+}
+
+/**
+ * Every id one subject exposes. Works for both an agent (`agent.id` plus
+ * `agent.session.*`) and a session (`session.id` plus `session.header.id`), so
+ * the two sides of the hook can never disagree about the key.
+ */
+function sessionIdsOf(subject) {
+  const ids = []
+  const push = (value) => {
+    if (value === undefined || value === null) return
+    const id = typeof value === 'string' ? value : String(value)
+    if (id && !ids.includes(id)) ids.push(id)
+  }
+  try {
+    push(subject?.id)
+    push(subject?.header?.id)
+    push(subject?.session?.id)
+    push(subject?.session?.header?.id)
+  } catch {}
+  return ids
+}
+
+/** Every place a host has recorded the committed message id for one event. */
+function eventMessageIds(event) {
+  const ids = []
+  const push = (value) => {
+    if (value === undefined || value === null) return
+    const id = typeof value === 'string' ? value : String(value)
+    if (id && !ids.includes(id)) ids.push(id)
+  }
+  try {
+    push(event?.data?.id)
+    push(event?.data?.message?.id)
+    push(event?.data?.messageId)
+    push(event?.message?.id)
+    push(event?.messageId)
+    push(event?.id)
+  } catch {}
+  return ids
+}
+
+/**
+ * `session/event` is documented as `(session, event)`; tolerate the reverse
+ * order and a single `{ session, event }` argument as well.
+ */
+function normalizeSessionEventArgs(first, second) {
+  const isEvent = (value) => Boolean(value) && typeof value === 'object' && typeof value.type === 'string'
+  if (isEvent(first) && !isEvent(second)) return { session: second ?? null, event: first }
+  if (isEvent(second)) return { session: first ?? null, event: second }
+  if (first && typeof first === 'object' && isEvent(first.event)) {
+    return { session: first.session ?? first.subject ?? null, event: first.event }
+  }
+  return { session: first ?? null, event: second ?? null }
+}
+
+/** True when this session's own log already holds the delta with this token. */
+function sessionHasBridgeToken(session, token) {
+  if (!token) return false
+  for (const event of sessionEventsOf(session)) {
+    if (event?.type !== 'user/message') continue
+    const source = event?.data?.source
+    if (source?.kind === TEAMMATE_SOURCE_KIND && source?.token === token) return true
+  }
+  return false
+}
+
+/** True when this session's own log already holds this synthetic message id. */
+function sessionHasMessageId(session, messageId) {
+  if (!messageId) return false
+  for (const event of sessionEventsOf(session)) {
+    if (event?.type !== 'user/message') continue
+    if (eventMessageIds(event).includes(messageId)) return true
+  }
+  return false
+}
+
+/**
+ * Wire the `agent/pre-step` delta injection and the post-commit `session/event`
+ * read-state commit into a DSH context. Returns a disposer. Fail-open: any
+ * board/commit failure only logs a warning and leaves the decision untouched.
+ *
+ * deps = { collectDeltas, commitDeltas, workerFor } (all optional; defaults use
+ * the lazily loaded commander-board module / env worker identity).
+ */
+export function installTeammateContextHook(ctx, deps = {}) {
+  const collectDeltas = typeof deps?.collectDeltas === 'function'
+    ? deps.collectDeltas
+    : async (options) => {
+        const board = await loadBoardModuleAsync()
+        if (!board) return null
+        return board.collectBoardDeltas(options)
+      }
+  const commitDeltas = typeof deps?.commitDeltas === 'function'
+    ? deps.commitDeltas
+    : async (delta) => {
+        const board = await loadBoardModuleAsync()
+        if (!board) return null
+        return board.commitBoardDeltas(delta)
+      }
+  const workerFor = typeof deps?.workerFor === 'function' ? deps.workerFor : defaultWorkerFor
+
+  /**
+   * Pending deliveries. Correlated by the session object first — the way the
+   * DSH agent loop correlates its own listener (`if (subject !== session)
+   * return`) — and by every id an agent/session exposes after that, so an
+   * id-view difference between `agent/pre-step` and `session/event` can never
+   * lose the read-state commit.
+   */
+  const pendings = new Set()
+  const byObject = new WeakMap()
+  const byId = new Map()
+  const disposers = []
+
+  const commitSafely = (delta) => {
+    try {
+      const result = commitDeltas(delta)
+      if (result && typeof result.then === 'function') {
+        return result.then(undefined, (err) => teammateWarn(ctx, 'commitBoardDeltas failed', err))
+      }
+    } catch (err) {
+      teammateWarn(ctx, 'commitBoardDeltas failed', err)
+    }
+  }
+
+  const addPending = (ids, session, pending) => {
+    pending.ids = Array.isArray(ids) ? ids.slice() : []
+    pending.session = session && typeof session === 'object' ? session : null
+    pendings.add(pending)
+    if (pending.session) {
+      try { byObject.set(pending.session, pending) } catch {}
+    }
+    for (const id of pending.ids) byId.set(id, pending)
+    return pending
+  }
+
+  const dropPending = (pending) => {
+    if (!pending) return
+    pendings.delete(pending)
+    for (const id of pending.ids || []) {
+      if (byId.get(id) === pending) byId.delete(id)
+    }
+    if (pending.session) {
+      try {
+        if (byObject.get(pending.session) === pending) byObject.delete(pending.session)
+      } catch {}
+    }
+  }
+
+  const findBySubject = (subject) => {
+    if (!subject) return null
+    if (typeof subject === 'object') {
+      try {
+        const hit = byObject.get(subject)
+        if (hit) return hit
+      } catch {}
+    }
+    for (const id of sessionIdsOf(subject)) {
+      const hit = byId.get(id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const findByMessageId = (messageIds) => {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return null
+    for (const pending of pendings) {
+      if (messageIds.includes(pending.messageId)) return pending
+    }
+    return null
+  }
+
+  /**
+   * Commit and forget every pending whose synthetic message is already in the
+   * session log. This is the self-healing path for a host that appended the
+   * message without ever delivering a matching `session/event`.
+   */
+  const reconcileDelivered = async (session) => {
+    if (!session || pendings.size === 0) return false
+    let committed = false
+    for (const pending of Array.from(pendings)) {
+      if (!sessionHasMessageId(session, pending.messageId)) continue
+      dropPending(pending)
+      await commitSafely(pending.delta)
+      committed = true
+    }
+    return committed
+  }
+
+  const onPreStep = async (payload, next) => {
+    const decision = await next()
+    try {
+      if (!decision || decision.kind !== 'enter') return decision
+      if (!Array.isArray(decision.messages)) return decision
+      if (payload?.signal?.aborted) return decision
+      const agent = payload?.agent || null
+      const session = agent?.session || payload?.session || null
+      const sessionIds = sessionIdsOf(agent)
+      const sessionId = sessionIds[0] || sessionIdsOf(session)[0] || ''
+      if (!sessionId && !session) return decision
+
+      // A previous delivery may have committed without its event reaching us:
+      // the log itself is the source of truth.
+      await reconcileDelivered(session)
+
+      // At most one pending delivery per session.
+      if (findBySubject(agent) || findBySubject(session)) return decision
+
+      let worker
+      try {
+        worker = String(workerFor() || DEFAULT_TEAMMATE_WORKER)
+      } catch (err) {
+        teammateWarn(ctx, 'workerFor failed', err)
+        return decision
+      }
+      if (!worker) return decision
+      const cwd = resolveTeammateCwd(ctx, agent, sessionId)
+      const delta = await collectDeltas({ worker, cwd, commit: false })
+      if (!delta || delta.changed !== true || !delta.text) return decision
+      if (payload?.signal?.aborted) return decision
+
+      const token = deltaToken(delta)
+      if (sessionHasBridgeToken(session, token)) {
+        // Already delivered before a crash/resume: only finish the read-state commit.
+        await commitSafely(delta)
+        return decision
+      }
+
+      const message = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: String(delta.text) }],
+        source: { kind: TEAMMATE_SOURCE_KIND, token },
+      }
+      addPending(sessionIds.length > 0 ? sessionIds : sessionIdsOf(session), session, {
+        messageId: message.id,
+        delta,
+        token,
+        worker,
+      })
+      return { ...decision, messages: [...decision.messages, message] }
+    } catch (err) {
+      teammateWarn(ctx, 'pre-step board delta injection failed', err)
+      return decision
+    }
+  }
+
+  const onSessionEvent = (...args) => {
+    try {
+      const { session, event } = normalizeSessionEventArgs(args[0], args[1])
+      if (!event || typeof event.type !== 'string') return
+      const messageIds = eventMessageIds(event)
+      const pending = findBySubject(session) || findByMessageId(messageIds)
+      if (!pending) return
+      const type = event.type
+      if (type === 'user/message') {
+        // Only the committed synthetic message finishes the delivery.
+        if (!messageIds.includes(pending.messageId)) return
+        dropPending(pending)
+        commitSafely(pending.delta)
+        return
+      }
+      if (type === 'turn/end' || type === 'turn/abort' || type === 'session/close') {
+        // The turn is over. Commit only when the log proves the append landed;
+        // otherwise drop the pending so a later step retries the delivery.
+        const delivered = sessionHasMessageId(session, pending.messageId)
+        dropPending(pending)
+        if (delivered) commitSafely(pending.delta)
+      }
+    } catch (err) {
+      teammateWarn(ctx, 'session/event teammate hook failed', err)
+    }
+  }
+
+  try {
+    if (typeof ctx?.on === 'function') {
+      const offPre = ctx.on('agent/pre-step', onPreStep, { prepend: true })
+      if (typeof offPre === 'function') disposers.push(offPre)
+      const offSession = ctx.on('session/event', onSessionEvent)
+      if (typeof offSession === 'function') disposers.push(offSession)
+    }
+  } catch (err) {
+    teammateWarn(ctx, 'failed to register teammate context hook', err)
+  }
+
+  return () => {
+    while (disposers.length) {
+      const off = disposers.pop()
+      try { off() } catch {}
+    }
+    for (const pending of Array.from(pendings)) dropPending(pending)
+  }
+}
+
 export function apply(ctx) {
   state.ctx = ctx
   try {
@@ -1033,19 +1481,52 @@ export function apply(ctx) {
       })
     }
   } catch {}
-  ctx.effect(() => {
-    const offMsg = ctx.on('session/event', (session, event) => {
-      try { handleEvent(session, event) } catch {}
+  try {
+    if (!ctx || typeof ctx.effect !== 'function') return
+    ctx.effect(() => {
+      let offMsg = null
+      try {
+        if (typeof ctx.on === 'function') {
+          offMsg = ctx.on('session/event', (session, event) => {
+            try { handleEvent(session, event) } catch {}
+          })
+        }
+      } catch (err) {
+        try { ctx.logger?.warn?.('commander-bridge: failed to register session listener: ' + errText(err)) } catch {}
+      }
+      let offTeammate = null
+      try {
+        // Registered unconditionally: the default collect/commit resolve the
+        // board module lazily (sync require or async import fallback), and a
+        // missing module simply yields no delta.
+        if (typeof ctx.on === 'function') {
+          offTeammate = installTeammateContextHook(ctx)
+        }
+      } catch (err) {
+        try { ctx.logger?.warn?.('commander-bridge: teammate context hook unavailable: ' + errText(err)) } catch {}
+      }
+      void startServer().catch((err) => {
+        try { ctx.logger?.warn?.('commander-bridge: failed to start: ' + errText(err)) } catch {}
+      })
+      return () => {
+        try { offMsg?.() } catch {}
+        try { offTeammate?.() } catch {}
+        void stopServer()
+      }
     })
-    void startServer().catch((err) => {
-      try { ctx.logger?.warn?.('commander-bridge: failed to start: ' + errText(err)) } catch {}
-    })
-    return () => {
-      try { offMsg?.() } catch {}
-      void stopServer()
-    }
-  })
+  } catch (err) {
+    try { ctx?.logger?.warn?.('commander-bridge: effect registration failed: ' + errText(err)) } catch {}
+  }
 }
 
 /** Test seam: drive the HTTP handler without Cordis. */
-export const __testing = { handle, state, handleEvent, extractReply, isCommandLine }
+export const __testing = {
+  handle,
+  state,
+  handleEvent,
+  extractReply,
+  isCommandLine,
+  installTeammateContextHook,
+  loadBoardModule,
+  resetBoardModuleCache,
+}

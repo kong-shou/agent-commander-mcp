@@ -21,6 +21,11 @@ import "./commander-leases.test.mjs";
 import "./settings-sidecar.test.mjs";
 import "./commander-trace.test.mjs";
 import "./gemini-accounts.test.mjs";
+import "./opencode.test.mjs";
+import "./commander-board.test.mjs";
+import "./inbox-hook.test.mjs";
+import "./gemini-dedicated-chrome.test.mjs";
+import "./gemini-steer.test.mjs";
 
 // Guard: every *.test.mjs on disk must be statically imported above. The
 // check reads this file through import.meta.url (independent of cwd) and only

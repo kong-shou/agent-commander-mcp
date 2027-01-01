@@ -28,6 +28,8 @@
     --danger-soft: rgba(251, 113, 133, 0.14);
     --purple: #c084fc;
     --purple-soft: rgba(192, 132, 252, 0.16);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.14);
     --topo-bg: #070a13;
     --topo-node-bg: #111828;
     --topo-grid: rgba(148, 163, 184, 0.07);
@@ -62,6 +64,8 @@
     --danger-soft: rgba(225, 29, 72, 0.10);
     --purple: #7c3aed;
     --purple-soft: rgba(124, 58, 237, 0.11);
+    --teal: #0d9488;
+    --teal-soft: rgba(13, 148, 136, 0.11);
     --topo-bg: #edf2f9;
     --topo-node-bg: #ffffff;
     --topo-grid: rgba(15, 23, 42, 0.06);
@@ -239,7 +243,7 @@
   /* Status Lights Strip (visible on Settings tab) */
   .status-strip {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 6px;
   }
   body.tab-flow .status-strip {
@@ -414,6 +418,39 @@
   .badge.ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
   .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 38%, transparent); }
   .badge.danger { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, transparent); }
+  .badge.teal { color: var(--teal); background: var(--teal-soft); border-color: color-mix(in srgb, var(--teal) 38%, transparent); }
+  .badge.purple { color: var(--purple); background: var(--purple-soft); border-color: color-mix(in srgb, var(--purple) 38%, transparent); }
+  .badge.badge-path {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .opencode-status-meta {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+  }
+  .opencode-status-meta.show { display: flex; }
+  .opencode-status-meta .badge.is-hidden { display: none; }
+  .opencode-adv-err {
+    display: none;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--danger);
+    background: var(--danger-soft);
+    border: 1px solid color-mix(in srgb, var(--danger) 36%, transparent);
+    border-radius: 6px;
+    padding: 5px 8px;
+    line-height: 1.4;
+  }
+  .opencode-adv-err.show { display: block; }
 
   /* Buttons */
   .btn {
@@ -948,7 +985,7 @@
   }
   .policy-tabs {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 4px;
     padding: 3px;
     border-radius: var(--radius-sm);
@@ -2898,9 +2935,451 @@
     .flow-card-right { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
   }
 
+  /* ===================== AGENT BLACKBOARD (SHARED BATTLE BOARD) ===================== */
+  .board-card {
+    margin-top: 2px;
+  }
+  .board-card-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 8px;
+  }
+  .board-num {
+    color: var(--teal);
+    background: var(--teal-soft);
+  }
+  .board-head-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: auto;
+  }
+  .board-badges-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .board-meta-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .board-repo-pills {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .board-repo-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    max-width: 200px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.16s var(--ease);
+  }
+  .board-repo-pill:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+  .board-repo-pill.active {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  /* Revert Alert Banner */
+  .board-revert-banner {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--danger) 50%, transparent);
+    background: var(--danger-soft);
+    color: var(--text);
+  }
+  .board-revert-banner.show { display: flex; }
+  .board-revert-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .board-revert-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--danger);
+  }
+  .board-revert-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .board-revert-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--bg-card) 86%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border));
+    min-width: 0;
+  }
+  .board-revert-item-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .board-revert-path {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }
+  .board-revert-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* Per-Repo Panels */
+  .board-repos-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .board-repo-panel {
+    gap: 9px;
+  }
+  .board-repo-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .board-repo-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .board-repo-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .board-repo-root {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-dim);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .board-repo-counts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  /* Tasks, Claims & Handoff */
+  .board-task-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .board-task-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    min-width: 0;
+  }
+  .board-task-item.st-running {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  }
+  .board-task-item.st-failed {
+    border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  }
+  .board-task-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .board-task-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+  .board-task-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+    min-width: 0;
+  }
+  .board-task-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .board-claims-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .board-claims-lbl {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .board-path-chip {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--bg-sub);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .board-handoff-box {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    border: 1px dashed color-mix(in srgb, var(--teal) 40%, var(--border));
+    font-size: 11.5px;
+    color: var(--text);
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  .board-handoff-tag {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--teal);
+    background: var(--teal-soft);
+    padding: 1px 5px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .board-protected-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .board-protected-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    min-width: 0;
+  }
+  .board-protected-info {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+  .board-protected-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text);
+    word-break: break-all;
+  }
+
+  /* Agent Inter-Communication Messages Channel */
+  .board-msg-panel {
+    gap: 9px;
+  }
+  .board-msg-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .board-msg-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    min-width: 0;
+  }
+  .board-msg-item.kind-warning {
+    border-color: color-mix(in srgb, var(--warn) 46%, var(--border));
+    background: color-mix(in srgb, var(--warn-soft) 55%, var(--bg-card));
+  }
+  .board-msg-item.kind-contract {
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  }
+  .board-msg-item.kind-handoff {
+    border-color: color-mix(in srgb, var(--teal) 40%, var(--border));
+  }
+  .board-msg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .board-msg-route {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    flex-wrap: wrap;
+  }
+  .board-msg-arrow {
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+  }
+  .board-msg-time {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-dim);
+  }
+  .board-msg-text {
+    font-size: 12px;
+    color: var(--text);
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .board-msg-empty {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border);
+    background: var(--bg-card);
+    text-align: center;
+  }
+  .board-msg-composer {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 2px;
+  }
+  .board-msg-controls {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .board-msg-controls.no-repo {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .board-msg-controls select {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .board-msg-send-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+  }
+  .board-msg-send-row input {
+    flex: 1 1 auto;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  .board-empty-box {
+    padding: 16px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border);
+    background: var(--bg-input);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .board-empty-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .board-empty-desc {
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+
   /* Responsive: Antigravity Sidebar 360px - 560px */
   @media (max-width: 640px) {
     .status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .status-strip .status-pill:last-child:nth-child(odd) { grid-column: 1 / -1; }
     .grid-2, .grid-3 { grid-template-columns: 1fr; }
     .topbar-inner { padding: 8px 10px 9px; gap: 7px; }
     .container { padding: 10px 10px 20px; gap: 10px; }
@@ -2913,6 +3392,10 @@
   }
   @media (max-width: 520px) {
     .policy-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .policy-tabs .policy-tab:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .board-msg-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .board-msg-controls #boardMsgRepo { grid-column: 1 / -1; }
+    .board-repo-root { max-width: 180px; }
     .prompt-summary-text { white-space: normal; }
     .flow-worker-select { flex: 0 0 98px; }
     .flow-cap-v { max-width: 140px; }
@@ -2991,32 +3474,39 @@
     </nav>
 
     <div class="status-strip" aria-label="实时通道状态">
-      <div class="status-pill" id="stApi" title="轻量 API 引擎状态">
+      <div class="status-pill" id="stApi" title="API 微代理（Scout/Judge/Reviewer）· 低成本单轮侦察、diff 审校与完工核验">
         <span class="dot off" id="dotApi"></span>
         <div class="status-info">
-          <span class="status-name">API 引擎</span>
+          <span class="status-name">API 微代理</span>
           <span class="status-sub" id="subApi">检测中...</span>
         </div>
       </div>
-      <div class="status-pill" id="stBridge" title="DeepSeek Harness 桌面桥状态">
+      <div class="status-pill" id="stBridge" title="DeepSeek（DSH 桌面桥）· 后端开发、终端与全量测试">
         <span class="dot off" id="dotBridge"></span>
         <div class="status-info">
-          <span class="status-name">DSH 桥</span>
+          <span class="status-name">DeepSeek</span>
           <span class="status-sub" id="subBridge">检测中...</span>
         </div>
       </div>
-      <div class="status-pill" id="stDoubao" title="豆包桌面端 CDP 状态">
+      <div class="status-pill" id="stDoubao" title="豆包（桌面 CDP）· 画图素材、联网调研与文档分析">
         <span class="dot off" id="dotDoubao"></span>
         <div class="status-info">
           <span class="status-name">豆包</span>
           <span class="status-sub" id="subDoubao">检测中...</span>
         </div>
       </div>
-      <div class="status-pill" id="stGemini" title="Gemini 网页端 CDP 状态">
+      <div class="status-pill" id="stGemini" title="Gemini（浏览器 CDP）· 前端 UI 与代码审核">
         <span class="dot off" id="dotGemini"></span>
         <div class="status-info">
           <span class="status-name">Gemini</span>
           <span class="status-sub" id="subGemini">检测中...</span>
+        </div>
+      </div>
+      <div class="status-pill" id="stOpencode" title="OpenCode（本地 CLI）· 轻量本地 Agent · 多跳侦察与快速验证">
+        <span class="dot off" id="dotOpencode"></span>
+        <div class="status-info">
+          <span class="status-name">OpenCode</span>
+          <span class="status-sub" id="subOpencode">检测中...</span>
         </div>
       </div>
     </div>
@@ -3145,18 +3635,19 @@
             </defs>
 
             <!-- 3 Column Headers -->
-            <text x="16" y="23" class="topo-col-hdr">COMMANDER &amp; HOOK</text>
-            <text x="270" y="23" class="topo-col-hdr">MCP &amp; STATE</text>
-            <text x="634" y="23" class="topo-col-hdr">WORKERS &amp; API</text>
+            <text x="16" y="23" class="topo-col-hdr">主控调度 · 回调通道</text>
+            <text x="270" y="23" class="topo-col-hdr">编排中枢 · 状态存储</text>
+            <text x="634" y="23" class="topo-col-hdr">执行代理 · 微代理层</text>
 
             <!-- Dynamic Edges Layer -->
             <g id="topoEdgesLayer">
               <path id="topoEdge-cmd-mcp" class="topo-edge" data-edge="cmd-mcp" d="M 216 108 L 270 108" marker-end="url(#topoArrMuted)" />
-              <path id="topoEdge-mcp-gemini" class="topo-edge" data-edge="mcp-gemini" d="M 576 74 C 605 74, 605 84, 634 84" marker-end="url(#topoArrMuted)" />
-              <path id="topoEdge-mcp-doubao" class="topo-edge" data-edge="mcp-doubao" d="M 576 96 C 605 96, 605 182, 634 182" marker-end="url(#topoArrMuted)" />
-              <path id="topoEdge-mcp-deepseek" class="topo-edge" data-edge="mcp-deepseek" d="M 576 116 C 605 116, 605 280, 634 280" marker-end="url(#topoArrMuted)" />
-              <path id="topoEdge-mcp-codex" class="topo-edge" data-edge="mcp-codex" d="M 576 134 C 600 134, 600 378, 634 378" marker-end="url(#topoArrMuted)" />
-              <path id="topoEdge-mcp-api" class="topo-edge" data-edge="mcp-api" d="M 576 148 C 594 148, 594 466, 634 466" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-gemini" class="topo-edge" data-edge="mcp-gemini" d="M 576 66 C 605 66, 605 74, 634 74" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-doubao" class="topo-edge" data-edge="mcp-doubao" d="M 576 84 C 605 84, 605 154, 634 154" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-deepseek" class="topo-edge" data-edge="mcp-deepseek" d="M 576 102 C 605 102, 605 234, 634 234" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-codex" class="topo-edge" data-edge="mcp-codex" d="M 576 120 C 602 120, 602 314, 634 314" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-opencode" class="topo-edge" data-edge="mcp-opencode" d="M 576 136 C 598 136, 598 394, 634 394" marker-end="url(#topoArrMuted)" />
+              <path id="topoEdge-mcp-api" class="topo-edge" data-edge="mcp-api" d="M 576 150 C 592 150, 592 470, 634 470" marker-end="url(#topoArrMuted)" />
 
               <path id="topoEdge-mcp-jobs" class="topo-edge" data-edge="mcp-jobs" d="M 343 162 L 343 194" marker-end="url(#topoArrMuted)" />
               <path id="topoEdge-mcp-leases" class="topo-edge" data-edge="mcp-leases" d="M 503 162 L 503 194" marker-end="url(#topoArrMuted)" />
@@ -3174,38 +3665,39 @@
 
             <!-- Edge Labels -->
             <text x="224" y="100" class="topo-edge-lbl">stdio</text>
-            <text x="582" y="68" class="topo-edge-lbl">CDP</text>
-            <text x="582" y="152" class="topo-edge-lbl">:9223</text>
-            <text x="582" y="246" class="topo-edge-lbl">:8788</text>
-            <text x="586" y="346" class="topo-edge-lbl">CLI</text>
-            <text x="579" y="514" class="topo-edge-lbl" style="fill:var(--purple)">autoGate</text>
-            <text x="223" y="366" class="topo-edge-lbl" style="fill:var(--ok)">drain</text>
-            <text x="20" y="274" class="topo-edge-lbl" style="fill:var(--ok)">injectSteps</text>
-            <text x="274" y="547" class="topo-edge-lbl" style="fill:var(--warn)">Channel 1: Hook 优先注入 · Channel 2: 4s IDLE → agentapi-wake / autoGate / tool_limit</text>
+            <text x="582" y="62" class="topo-edge-lbl">CDP</text>
+            <text x="582" y="132" class="topo-edge-lbl">:9223</text>
+            <text x="582" y="210" class="topo-edge-lbl">:8788</text>
+            <text x="584" y="290" class="topo-edge-lbl">CLI</text>
+            <text x="586" y="370" class="topo-edge-lbl" style="fill:var(--teal)">CLI</text>
+            <text x="579" y="514" class="topo-edge-lbl" style="fill:var(--purple)">核验</text>
+            <text x="223" y="366" class="topo-edge-lbl" style="fill:var(--ok)">回传</text>
+            <text x="20" y="274" class="topo-edge-lbl" style="fill:var(--ok)">实时注入</text>
+            <text x="274" y="547" class="topo-edge-lbl" style="fill:var(--warn)">通道 1：Hook 实时注入回报 · 通道 2：空闲 4s 自动唤醒 / 完工核验（autoGate）/ 续跑兜底</text>
 
             <!-- Col 1: COMMANDER & HOOK -->
             <g class="topo-node" id="topoNode-commander" data-topo-node="commander">
               <rect class="node-box" x="16" y="50" width="200" height="146" rx="12" />
               <rect x="16" y="50" width="200" height="4" rx="2" fill="var(--accent-2)" />
               <circle class="topo-node-dot" cx="31" cy="74" r="4.5" />
-              <text x="43" y="79" class="topo-node-title">Antigravity 指挥官</text>
+              <text x="43" y="79" class="topo-node-title">主控调度 (Commander)</text>
               <rect class="topo-pill-bg" x="150" y="90" width="54" height="19" rx="9.5" />
-              <text id="topoCount-commander" x="177" y="103" class="topo-pill-txt">IDLE</text>
-              <text x="28" y="104" class="topo-node-sub2">主控会话</text>
-              <text id="topoSub1-commander" x="28" y="132" class="topo-node-sub">待命 · 等待派活</text>
+              <text id="topoCount-commander" x="177" y="103" class="topo-pill-txt">待命</text>
+              <text x="28" y="104" class="topo-node-sub2">总控会话</text>
+              <text id="topoSub1-commander" x="28" y="132" class="topo-node-sub">任务拆解与路由调度</text>
               <text id="topoSub2-commander" x="28" y="154" class="topo-node-sub2">活跃会话: 无</text>
-              <text id="topoSub3-commander" x="28" y="176" class="topo-node-sub2">点击查看命令流向</text>
+              <text id="topoSub3-commander" x="28" y="176" class="topo-node-sub2">点击查看调度链路</text>
             </g>
 
             <g class="topo-node" id="topoNode-hook" data-topo-node="hook">
               <rect class="node-box" x="16" y="340" width="200" height="98" rx="12" />
               <rect x="16" y="340" width="200" height="4" rx="2" fill="var(--ok)" />
               <circle class="topo-node-dot" cx="31" cy="364" r="4.5" />
-              <text x="43" y="369" class="topo-node-title">Channel 1 · Hook</text>
+              <text x="43" y="369" class="topo-node-title">通道 1 · 实时回调</text>
               <rect class="topo-pill-bg" x="156" y="380" width="48" height="19" rx="9.5" />
               <text id="topoCount-hook" x="180" y="393" class="topo-pill-txt">0</text>
-              <text id="topoSub1-hook" x="28" y="394" class="topo-node-sub">injectSteps 就绪</text>
-              <text id="topoSub2-hook" x="28" y="420" class="topo-node-sub2">Pre/Post/Stop 优先注入</text>
+              <text id="topoSub1-hook" x="28" y="394" class="topo-node-sub">Hook 注入就绪</text>
+              <text id="topoSub2-hook" x="28" y="420" class="topo-node-sub2">完工结果直接回传主控</text>
             </g>
 
             <!-- Col 2: MCP & STATE -->
@@ -3213,112 +3705,123 @@
               <rect class="node-box" x="270" y="46" width="306" height="116" rx="12" />
               <rect x="270" y="46" width="306" height="4" rx="2" fill="var(--accent)" />
               <circle class="topo-node-dot" cx="286" cy="70" r="4.5" />
-              <text x="298" y="75" class="topo-node-title">agent-commander-mcp</text>
+              <text x="298" y="75" class="topo-node-title">编排中枢（MCP）</text>
               <rect class="topo-pill-bg" x="504" y="59" width="60" height="20" rx="10" />
               <text id="topoCount-mcp" x="534" y="73" class="topo-pill-txt">0 活跃</text>
-              <text id="topoSub1-mcp" x="284" y="104" class="topo-node-sub">统一编排中枢 · 热加载配置</text>
-              <text id="topoSub2-mcp" x="284" y="126" class="topo-node-sub2">运行 0 · 待提交 0 · 已送达 0</text>
-              <text id="topoSub3-mcp" x="284" y="146" class="topo-node-sub2">stdio JSON-RPC 2.0 · 实时追踪</text>
+              <text id="topoSub1-mcp" x="284" y="104" class="topo-node-sub">统一路由派发 · 配置热加载</text>
+              <text id="topoSub2-mcp" x="284" y="126" class="topo-node-sub2">运行 0 · 待送达 0 · 已送达 0</text>
+              <text id="topoSub3-mcp" x="284" y="146" class="topo-node-sub2">stdio 协议 · 实时链路追踪</text>
             </g>
 
             <g class="topo-node" id="topoNode-jobs" data-topo-node="jobs">
               <rect class="node-box" x="270" y="194" width="146" height="92" rx="11" />
               <rect x="270" y="194" width="146" height="4" rx="2" fill="var(--warn)" />
               <circle class="topo-node-dot" cx="284" cy="217" r="4.2" />
-              <text x="295" y="222" class="topo-node-title">jobs.json</text>
+              <text x="295" y="222" class="topo-node-title">任务监听</text>
               <rect class="topo-pill-bg" x="364" y="207" width="42" height="19" rx="9.5" />
               <text id="topoCount-jobs" x="385" y="220" class="topo-pill-txt">0/0</text>
-              <text id="topoSub1-jobs" x="282" y="247" class="topo-node-sub">活跃 0 · 总 0</text>
-              <text id="topoSub2-jobs" x="282" y="269" class="topo-node-sub2">持久化监听任务</text>
+              <text id="topoSub1-jobs" x="282" y="247" class="topo-node-sub">活跃 0 · 总计 0</text>
+              <text id="topoSub2-jobs" x="282" y="269" class="topo-node-sub2">持久化进度 · 可恢复</text>
             </g>
 
             <g class="topo-node" id="topoNode-leases" data-topo-node="leases">
               <rect class="node-box" x="430" y="194" width="146" height="92" rx="11" />
               <rect x="430" y="194" width="146" height="4" rx="2" fill="var(--purple)" />
               <circle class="topo-node-dot" cx="444" cy="217" r="4.2" />
-              <text x="455" y="222" class="topo-node-title">leases.json</text>
+              <text x="455" y="222" class="topo-node-title">并发租约</text>
               <rect class="topo-pill-bg" x="524" y="207" width="42" height="19" rx="9.5" />
               <text id="topoCount-leases" x="545" y="220" class="topo-pill-txt">0</text>
               <text id="topoSub1-leases" x="442" y="247" class="topo-node-sub">活跃租约 0</text>
-              <text id="topoSub2-leases" x="442" y="269" class="topo-node-sub2">点击可手动释放</text>
+              <text id="topoSub2-leases" x="442" y="269" class="topo-node-sub2">窗口互斥 · 点击释放</text>
             </g>
 
             <g class="topo-node" id="topoNode-inbox" data-topo-node="inbox">
               <rect class="node-box" x="270" y="322" width="306" height="92" rx="12" />
               <rect x="270" y="322" width="306" height="4" rx="2" fill="var(--ok)" />
               <circle class="topo-node-dot" cx="286" cy="346" r="4.5" />
-              <text x="298" y="351" class="topo-node-title">Completion Inbox</text>
+              <text x="298" y="351" class="topo-node-title">完工收件箱（Inbox）</text>
               <rect class="topo-pill-bg" x="498" y="335" width="66" height="20" rx="10" />
               <text id="topoCount-inbox" x="531" y="349" class="topo-pill-txt">0 待投</text>
-              <text id="topoSub1-inbox" x="284" y="378" class="topo-node-sub">pending 0 · delivered 0</text>
-              <text id="topoSub2-inbox" x="284" y="399" class="topo-node-sub2">原子收件箱 · Exactly-Once</text>
+              <text id="topoSub1-inbox" x="284" y="378" class="topo-node-sub">待投递 0 · 已送达 0</text>
+              <text id="topoSub2-inbox" x="284" y="399" class="topo-node-sub2">原子投递 · 防重复不丢单</text>
             </g>
 
             <g class="topo-node" id="topoNode-pump" data-topo-node="pump">
               <rect class="node-box" x="270" y="444" width="306" height="86" rx="12" />
               <rect x="270" y="444" width="306" height="4" rx="2" fill="var(--warn)" />
               <circle class="topo-node-dot" cx="286" cy="467" r="4.5" />
-              <text x="298" y="472" class="topo-node-title">Channel 2 · Wake Pump</text>
+              <text x="298" y="472" class="topo-node-title">通道 2 · 唤醒与核验</text>
               <rect class="topo-pill-bg" x="504" y="456" width="60" height="20" rx="10" />
-              <text id="topoCount-pump" x="534" y="470" class="topo-pill-txt">IDLE</text>
-              <text id="topoSub1-pump" x="284" y="497" class="topo-node-sub">agentapi / autoGate / tool_limit</text>
-              <text id="topoSub2-pump" x="284" y="517" class="topo-node-sub2">闲置唤醒泵 · 自动门禁重试</text>
+              <text id="topoCount-pump" x="534" y="470" class="topo-pill-txt">待命</text>
+              <text id="topoSub1-pump" x="284" y="497" class="topo-node-sub">空闲唤醒 · 完工核验 · 续跑</text>
+              <text id="topoSub2-pump" x="284" y="517" class="topo-node-sub2">兜底唤醒主控并触发自动重试</text>
             </g>
 
             <!-- Col 3: WORKERS & API -->
             <g class="topo-node" id="topoNode-gemini" data-topo-node="gemini">
-              <rect class="node-box" x="634" y="42" width="272" height="84" rx="11" />
-              <rect x="634" y="42" width="272" height="4" rx="2" fill="var(--accent)" />
-              <circle class="topo-node-dot" cx="649" cy="65" r="4.2" />
-              <text x="661" y="70" class="topo-node-title">gemini-web</text>
-              <rect class="topo-pill-bg" x="836" y="54" width="58" height="19" rx="9.5" />
-              <text id="topoCount-gemini" x="865" y="67" class="topo-pill-txt">0</text>
-              <text id="topoSub1-gemini" x="646" y="93" class="topo-node-sub">前端设计 + 审核 · 待命</text>
-              <text id="topoSub2-gemini" x="646" y="113" class="topo-node-sub2">Chrome CDP · tool_limit 续跑</text>
+              <rect class="node-box" x="634" y="38" width="272" height="72" rx="11" />
+              <rect x="634" y="38" width="272" height="4" rx="2" fill="var(--accent)" />
+              <circle class="topo-node-dot" cx="649" cy="57" r="4.2" />
+              <text x="661" y="62" class="topo-node-title">Gemini（浏览器 CDP）</text>
+              <rect class="topo-pill-bg" x="836" y="47" width="58" height="18" rx="9" />
+              <text id="topoCount-gemini" x="865" y="59" class="topo-pill-txt">0</text>
+              <text id="topoSub1-gemini" x="646" y="81" class="topo-node-sub">前端 UI 与代码审核 · 待命</text>
+              <text id="topoSub2-gemini" x="646" y="98" class="topo-node-sub2">Chrome CDP · 支持自动续跑</text>
             </g>
 
             <g class="topo-node" id="topoNode-doubao" data-topo-node="doubao">
-              <rect class="node-box" x="634" y="140" width="272" height="84" rx="11" />
-              <rect x="634" y="140" width="272" height="4" rx="2" fill="var(--accent-2)" />
-              <circle class="topo-node-dot" cx="649" cy="163" r="4.2" />
-              <text x="661" y="168" class="topo-node-title">doubao</text>
-              <rect class="topo-pill-bg" x="836" y="152" width="58" height="19" rx="9.5" />
-              <text id="topoCount-doubao" x="865" y="165" class="topo-pill-txt">0</text>
-              <text id="topoSub1-doubao" x="646" y="191" class="topo-node-sub">画图 + 代码分析 · 待命</text>
-              <text id="topoSub2-doubao" x="646" y="211" class="topo-node-sub2">Desktop CDP :9223</text>
+              <rect class="node-box" x="634" y="118" width="272" height="72" rx="11" />
+              <rect x="634" y="118" width="272" height="4" rx="2" fill="var(--accent-2)" />
+              <circle class="topo-node-dot" cx="649" cy="137" r="4.2" />
+              <text x="661" y="142" class="topo-node-title">豆包（桌面 CDP）</text>
+              <rect class="topo-pill-bg" x="836" y="127" width="58" height="18" rx="9" />
+              <text id="topoCount-doubao" x="865" y="139" class="topo-pill-txt">0</text>
+              <text id="topoSub1-doubao" x="646" y="161" class="topo-node-sub">画图素材、联网调研与文档分析</text>
+              <text id="topoSub2-doubao" x="646" y="178" class="topo-node-sub2">桌面端 CDP :9223</text>
             </g>
 
             <g class="topo-node" id="topoNode-deepseek" data-topo-node="deepseek">
-              <rect class="node-box" x="634" y="238" width="272" height="84" rx="11" />
-              <rect x="634" y="238" width="272" height="4" rx="2" fill="var(--ok)" />
-              <circle class="topo-node-dot" cx="649" cy="261" r="4.2" />
-              <text x="661" y="266" class="topo-node-title">deepseek (dsh)</text>
-              <rect class="topo-pill-bg" x="836" y="250" width="58" height="19" rx="9.5" />
-              <text id="topoCount-deepseek" x="865" y="263" class="topo-pill-txt">0</text>
-              <text id="topoSub1-deepseek" x="646" y="289" class="topo-node-sub">后端 + 全量测试 · 待命</text>
-              <text id="topoSub2-deepseek" x="646" y="309" class="topo-node-sub2">DSH Bridge :8788 · 全并发</text>
+              <rect class="node-box" x="634" y="198" width="272" height="72" rx="11" />
+              <rect x="634" y="198" width="272" height="4" rx="2" fill="var(--ok)" />
+              <circle class="topo-node-dot" cx="649" cy="217" r="4.2" />
+              <text x="661" y="222" class="topo-node-title">DeepSeek（DSH 桥）</text>
+              <rect class="topo-pill-bg" x="836" y="207" width="58" height="18" rx="9" />
+              <text id="topoCount-deepseek" x="865" y="219" class="topo-pill-txt">0</text>
+              <text id="topoSub1-deepseek" x="646" y="241" class="topo-node-sub">后端开发、终端与全量测试</text>
+              <text id="topoSub2-deepseek" x="646" y="258" class="topo-node-sub2">DSH 桌面桥 :8788 · 全并发</text>
             </g>
 
             <g class="topo-node" id="topoNode-codex" data-topo-node="codex">
-              <rect class="node-box" x="634" y="336" width="272" height="84" rx="11" />
-              <rect x="634" y="336" width="272" height="4" rx="2" fill="var(--warn)" />
-              <circle class="topo-node-dot" cx="649" cy="359" r="4.2" />
-              <text x="661" y="364" class="topo-node-title">codex</text>
-              <rect class="topo-pill-bg" x="836" y="348" width="58" height="19" rx="9.5" />
-              <text id="topoCount-codex" x="865" y="361" class="topo-pill-txt">0</text>
-              <text id="topoSub1-codex" x="646" y="387" class="topo-node-sub">通用重构兜底 · 待命</text>
-              <text id="topoSub2-codex" x="646" y="407" class="topo-node-sub2">CLI exec 后台作业</text>
+              <rect class="node-box" x="634" y="278" width="272" height="72" rx="11" />
+              <rect x="634" y="278" width="272" height="4" rx="2" fill="var(--warn)" />
+              <circle class="topo-node-dot" cx="649" cy="297" r="4.2" />
+              <text x="661" y="302" class="topo-node-title">Codex（本地 CLI）</text>
+              <rect class="topo-pill-bg" x="836" y="287" width="58" height="18" rx="9" />
+              <text id="topoCount-codex" x="865" y="299" class="topo-pill-txt">0</text>
+              <text id="topoSub1-codex" x="646" y="321" class="topo-node-sub">通用编码与重构兜底 · 待命</text>
+              <text id="topoSub2-codex" x="646" y="338" class="topo-node-sub2">本地 CLI 后台执行</text>
+            </g>
+
+            <g class="topo-node" id="topoNode-opencode" data-topo-node="opencode">
+              <rect class="node-box" x="634" y="358" width="272" height="72" rx="11" />
+              <rect x="634" y="358" width="272" height="4" rx="2" fill="var(--teal)" />
+              <circle class="topo-node-dot" cx="649" cy="377" r="4.2" />
+              <text x="661" y="382" class="topo-node-title">OpenCode（本地 CLI）</text>
+              <rect class="topo-pill-bg" x="836" y="367" width="58" height="18" rx="9" />
+              <text id="topoCount-opencode" x="865" y="379" class="topo-pill-txt">0</text>
+              <text id="topoSub1-opencode" x="646" y="401" class="topo-node-sub">轻量本地 Agent · 多跳侦察与快速验证</text>
+              <text id="topoSub2-opencode" x="646" y="418" class="topo-node-sub2">本地 OpenCode CLI</text>
             </g>
 
             <g class="topo-node" id="topoNode-api" data-topo-node="api">
-              <rect class="node-box" x="634" y="434" width="272" height="96" rx="11" />
-              <rect x="634" y="434" width="272" height="4" rx="2" fill="var(--purple)" />
-              <circle class="topo-node-dot" cx="649" cy="457" r="4.2" />
-              <text x="661" y="462" class="topo-node-title">API 微代理</text>
-              <rect class="topo-pill-bg" x="832" y="446" width="62" height="19" rx="9.5" />
-              <text id="topoCount-api" x="863" y="459" class="topo-pill-txt">READY</text>
-              <text id="topoSub1-api" x="646" y="486" class="topo-node-sub">scout / judge / reviewer</text>
-              <text id="topoSub2-api" x="646" y="507" class="topo-node-sub2">opencode-go · 门禁与红队</text>
+              <rect class="node-box" x="634" y="440" width="272" height="90" rx="11" />
+              <rect x="634" y="440" width="272" height="4" rx="2" fill="var(--purple)" />
+              <circle class="topo-node-dot" cx="649" cy="461" r="4.2" />
+              <text x="661" y="466" class="topo-node-title">API 微代理</text>
+              <rect class="topo-pill-bg" x="832" y="450" width="62" height="19" rx="9.5" />
+              <text id="topoCount-api" x="863" y="463" class="topo-pill-txt">就绪</text>
+              <text id="topoSub1-api" x="646" y="489" class="topo-node-sub">低成本单轮侦察、diff 审校与完工核验</text>
+              <text id="topoSub2-api" x="646" y="510" class="topo-node-sub2">Scout / Judge / Reviewer</text>
             </g>
 
             <!-- Live Animated Particle Layer -->
@@ -3330,11 +3833,11 @@
       <!-- Recent 5 Active/Latest Tasks Capsule Strip -->
       <div class="topo-recent-strip" id="topoRecentStrip">
         <div class="topo-recent-head">
-          <span>活跃 / 最近任务路径（点击点亮闭环）</span>
+          <span>活跃 / 最近任务路径（点击高亮流转链路）</span>
           <button type="button" class="btn xs ghost" id="topoGotoLogBtn">查看全部记录 →</button>
         </div>
         <div class="topo-recent-pills" id="topoRecentPills">
-          <span class="field-hint">当前暂无任务流转，派发任务后将实时点亮拓扑路径。</span>
+          <span class="field-hint">当前暂无任务流转，主控派发任务后将实时点亮调度路径。</span>
         </div>
       </div>
 
@@ -3342,13 +3845,13 @@
       <div class="topo-inspector" id="topoInspectorCard" aria-live="polite">
         <div class="topo-insp-head">
           <div class="topo-insp-title-wrap">
-            <span class="badge accent" id="topoInspTag">TOPOLOGY</span>
-            <span class="topo-insp-title" id="topoInspTitle">全网实时总览</span>
+            <span class="badge accent" id="topoInspTag">实时拓扑</span>
+            <span class="topo-insp-title" id="topoInspTitle">多代理协同总览</span>
           </div>
           <span class="badge" id="topoInspStateBadge">就绪</span>
         </div>
         <div id="topoInspBody">
-          <div class="topo-insp-sub">点击上方任意节点可高亮上下游链路并查看实时状态；点击任务胶囊可逐段点亮它的完整闭环路径。</div>
+          <div class="topo-insp-sub">点击上方任意节点查看其职责定位、上下游链路与实时状态；点击任务胶囊可逐段点亮完整执行闭环。</div>
         </div>
       </div>
     </div>
@@ -3459,6 +3962,94 @@
         <div class="flow-empty-desc" id="archiveEmptyDesc">可点击上方「一键归档」归档页面已关闭的会话，或在记录/拓扑详情中手动归档任意会话。</div>
       </div>
     </div>
+
+    <!-- AGENT BLACKBOARD: SHARED MULTI-AGENT COLLABORATION BOARD -->
+    <section class="card board-card" id="agentBlackboardCard" aria-labelledby="boardCardTitle">
+      <div class="card-head board-card-head">
+        <div class="card-title-wrap">
+          <h2 class="card-title" id="boardCardTitle"><span class="card-num board-num">协作板</span>多代理共享作战板（Agent Blackboard）</h2>
+          <p class="card-desc">集中展示多仓库任务分工、文件边界认领、受保护脏文件快照与代理间留言同步</p>
+        </div>
+        <div class="board-head-right">
+          <div class="board-badges-row" aria-label="共享作战板核心计数">
+            <span class="badge" id="boardBadgeRunning" title="当前并行运行中的子代理任务数">运行中 0</span>
+            <span class="badge" id="boardBadgeProtected" title="已纳入防回滚快照保护的脏文件数">受保护文件 0</span>
+            <span class="badge" id="boardBadgeAlerts" title="检测到异常回滚或覆盖的受保护文件数">回滚告警 0</span>
+            <span class="badge" id="boardBadgeMessages" title="代理间契约、交接与告警留言数">代理留言 0</span>
+          </div>
+          <button type="button" class="btn xs" id="boardRefreshBtn" title="重新拉取各仓库共享作战板状态">
+            <svg id="boardRefreshIcon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <polyline points="21 3 21 9 15 9"></polyline>
+            </svg>
+            <span>刷新</span>
+          </button>
+          <button type="button" class="btn xs ghost" id="boardPruneBtn" title="清理已结束的历史任务、旧告警与过期备份，保留运行中任务">清理已完成</button>
+        </div>
+      </div>
+
+      <div class="card-body">
+        <!-- Revert Alert Banner (visible when revertAlerts.length > 0) -->
+        <div class="board-revert-banner" id="boardRevertBanner" role="alert" aria-live="assertive">
+          <div class="board-revert-head">
+            <span class="board-revert-title" id="boardRevertTitle">检测到受保护脏文件被异常回滚或覆盖</span>
+            <button type="button" class="btn xs danger" id="boardRestoreAllBtn" title="从 .commander/backups 自动快照无损还原全部被回滚文件">一键无损恢复</button>
+          </div>
+          <div class="board-revert-list" id="boardRevertList"></div>
+        </div>
+
+        <!-- Repo Filter & Sync Meta Strip -->
+        <div class="board-meta-strip" id="boardMetaStrip">
+          <div class="board-repo-pills" id="boardRepoPills" role="tablist" aria-label="按仓库筛选作战板"></div>
+          <span id="boardUpdatedText">等待同步...</span>
+        </div>
+
+        <!-- Per-Repo Tasks, Claims, Handoff & Protected Files -->
+        <div class="board-repos-list" id="boardReposContainer" aria-live="polite">
+          <div class="board-empty-box">
+            <div class="board-empty-title">正在同步共享作战板...</div>
+            <div class="board-empty-desc">聚合各仓库的任务分工、文件边界认领（Claims）与受保护脏文件快照。</div>
+          </div>
+        </div>
+
+        <!-- Agent Inter-Communication Message Channel -->
+        <div class="sub-panel board-msg-panel" id="boardMessagesPanel">
+          <div class="sub-panel-head">
+            <div>
+              <div class="sub-panel-title">代理间留言通道 · 契约与状态同步 <span class="badge" id="boardMsgStatusBadge">0 条</span></div>
+              <div class="sub-panel-sub">面向全体或指定代理发布接口契约、交接说明与避坑告警</div>
+            </div>
+          </div>
+
+          <div class="board-msg-list" id="boardMsgList" aria-live="polite">
+            <div class="board-msg-empty">正在读取代理间留言...</div>
+          </div>
+
+          <form class="board-msg-composer" id="boardMsgForm" autocomplete="off">
+            <div class="board-msg-controls no-repo" id="boardMsgControls">
+              <select id="boardMsgTo" aria-label="留言目标代理" title="选择接收目标代理">
+                <option value="*">* · 全体代理（广播）</option>
+                <option value="deepseek">deepseek · 后端与测试</option>
+                <option value="gemini-web">gemini-web · 前端与审核</option>
+                <option value="opencode">opencode · 本地轻量代理</option>
+                <option value="doubao">doubao · 画图与调研</option>
+              </select>
+              <select id="boardMsgKind" aria-label="留言类型" title="选择留言类型">
+                <option value="note">note · 协作便签</option>
+                <option value="contract">contract · 接口契约</option>
+                <option value="handoff">handoff · 交接说明</option>
+                <option value="warning">warning · 风险告警</option>
+              </select>
+              <select id="boardMsgRepo" aria-label="所属仓库" title="选择目标仓库" style="display:none"></select>
+            </div>
+            <div class="board-msg-send-row">
+              <input type="text" id="boardMsgInput" maxlength="1000" placeholder="输入接口契约、交接说明或风险告警（按 Enter 发送）..." />
+              <button type="submit" class="btn primary sm" id="boardMsgSendBtn">发送</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
   </section>
 
   <!-- ===================== TAB 2: SETTINGS (ALL 5 CARDS PRESERVED) ===================== -->
@@ -3732,7 +4323,7 @@
       <div class="card-head">
         <div class="card-title-wrap">
           <h2 class="card-title" id="card3Title"><span class="card-num">03</span>子助手默认行为</h2>
-          <p class="card-desc">分别设定 DeepSeek Harness、豆包桌面端与 Gemini 网页端的缺省派活策略</p>
+          <p class="card-desc">分别设定 DeepSeek Harness、豆包桌面端、Gemini 网页端与 OpenCode CLI 的缺省派活策略</p>
         </div>
       </div>
       <div class="card-body">
@@ -3858,6 +4449,110 @@
             </label>
           </div>
         </div>
+
+        <!-- OpenCode CLI -->
+        <div class="sub-panel" id="panelOpencode">
+          <div class="sub-panel-head">
+            <div>
+              <div class="sub-panel-title">OpenCode CLI (opencode) <span class="badge teal">轻量本地全能 Agent</span></div>
+              <div class="sub-panel-sub">支持多跳侦察、小改验证、本地代码分析与本地 CLI 执行</div>
+            </div>
+            <label class="switch" title="启用或关闭 OpenCode CLI 派活">
+              <input type="checkbox" id="opencodeEnabled" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="opencode-status-meta" id="opencodeStatusMeta" aria-label="OpenCode CLI 运行态概览">
+            <span class="badge is-hidden" id="opencodeMetaAvail"></span>
+            <span class="badge is-hidden" id="opencodeMetaVersion"></span>
+            <span class="badge is-hidden" id="opencodeMetaModel"></span>
+            <span class="badge is-hidden" id="opencodeMetaRuntime"></span>
+            <span class="badge badge-path is-hidden" id="opencodeMetaBin"></span>
+          </div>
+
+          <div class="policy-fields" id="opencodeFields">
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label" for="opencodeBin">CLI 路径（bin）</label>
+                <input type="text" id="opencodeBin" class="mono" placeholder="D:\Tools\opencode\opencode.cmd" autocomplete="off" spellcheck="false" />
+                <span class="field-hint">留空时优先探测默认路径与 PATH</span>
+              </div>
+              <div class="field">
+                <label class="field-label" for="opencodeModel">默认模型（model）</label>
+                <input type="text" id="opencodeModel" class="mono" placeholder="opencode-go/deepseek-v4.1-flash" list="opencodeModelSuggestions" autocomplete="off" spellcheck="false" />
+                <span class="field-hint">默认 opencode-go/deepseek-v4.1-flash</span>
+              </div>
+            </div>
+
+            <div class="grid-3">
+              <div class="field">
+                <label class="field-label" for="opencodeAgent">代理模式（agent）</label>
+                <input type="text" id="opencodeAgent" class="mono" placeholder="build（如 build / plan）" maxlength="120" list="opencodeAgentSuggestions" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="opencodeVariant">变体（variant）</label>
+                <input type="text" id="opencodeVariant" class="mono" placeholder="留空默认（如 low / high）" maxlength="60" list="opencodeVariantSuggestions" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="opencodeReasoningEffort">推理强度（reasoningEffort）</label>
+                <select id="opencodeReasoningEffort">
+                  <option value="">默认（不指定）</option>
+                  <option value="low">low（低 · 快速）</option>
+                  <option value="medium">medium（中 · 均衡）</option>
+                  <option value="high">high（高 · 深度）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <span class="field-label">输出格式（format）</span>
+                <div class="seg-group" id="opencodeFormatSeg" role="radiogroup" aria-label="OpenCode 输出格式">
+                  <button type="button" class="seg-btn" data-format="json">json（结构化）</button>
+                  <button type="button" class="seg-btn" data-format="default">default（纯文本）</button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="opencodeTimeoutMs">执行超时（timeoutMs / ms）</label>
+                <input type="number" id="opencodeTimeoutMs" class="mono" min="1000" max="3600000" step="5000" placeholder="120000" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="opencodeRole">
+                <span>角色描述（role）</span>
+                <span class="field-hint">与行为策略专长标签双向同步（最多 80 字）</span>
+              </label>
+              <input type="text" id="opencodeRole" maxlength="80" placeholder="轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析" />
+            </div>
+
+            <details class="prompt-details" id="opencodeAdvancedDetails">
+              <summary class="prompt-summary">
+                <span class="prompt-summary-left">
+                  <span class="prompt-chevron" aria-hidden="true">▸</span>
+                  <span class="prompt-summary-text">高级透传参数（extraArgs / env）</span>
+                </span>
+                <span class="badge" id="opencodeAdvBadge">未配置</span>
+              </summary>
+              <div class="prompt-details-body">
+                <div class="opencode-adv-err" id="opencodeAdvErr" role="alert"></div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label class="field-label" for="opencodeExtraArgs">附加 CLI 参数（extraArgs）</label>
+                    <textarea id="opencodeExtraArgs" class="mono" rows="3" placeholder="每行一个参数，或 JSON 字符串数组，例如：&#10;--log-level&#10;INFO"></textarea>
+                    <span class="field-hint">按行拆分为字符串数组；支持直接粘贴 JSON 数组</span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="opencodeEnv">附加环境变量（env）</label>
+                    <textarea id="opencodeEnv" class="mono" rows="3" placeholder="每行 KEY=VALUE（# 开头为注释），或 JSON 对象，例如：&#10;OPENCODE_DISABLE_AUTOUPDATE=1"></textarea>
+                    <span class="field-hint">透传至 OpenCode 子进程；支持 KEY=VALUE 或 JSON 对象</span>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -3925,7 +4620,7 @@
           <h2 class="card-title" id="card5Title"><span class="card-num">05</span>子助手行为策略</h2>
           <p class="card-desc">配置全局派活前后置约束，以及各子助手的启停开关、专长标签与专属指令</p>
         </div>
-        <span class="badge accent" id="policyEnabledBadge">4/4 已启用</span>
+        <span class="badge accent" id="policyEnabledBadge">5/5 已启用</span>
       </div>
       <div class="card-body">
         <div class="section-label">全局派活约束（Global Policy）</div>
@@ -3964,6 +4659,10 @@
           <button type="button" class="policy-tab" role="tab" aria-selected="false" aria-controls="policyPanelCodex" id="policyTabCodex" data-worker="codex">
             <span class="policy-tab-dot" aria-hidden="true"></span>
             <span class="policy-tab-label">Codex</span>
+          </button>
+          <button type="button" class="policy-tab" role="tab" aria-selected="false" aria-controls="policyPanelOpencode" id="policyTabOpencode" data-worker="opencode">
+            <span class="policy-tab-dot" aria-hidden="true"></span>
+            <span class="policy-tab-label">OpenCode</span>
           </button>
         </div>
 
@@ -4102,6 +4801,40 @@
             <button type="button" class="btn sm ghost" id="policyCodexResetBtn">恢复该助手默认（清空自定义）</button>
           </div>
         </div>
+
+        <!-- Policy: OpenCode -->
+        <div class="sub-panel policy-panel" id="policyPanelOpencode" role="tabpanel" aria-labelledby="policyTabOpencode">
+          <div class="switch-row">
+            <div class="switch-text">
+              <span class="switch-title">允许总指挥派活（enabled）</span>
+              <span class="switch-sub">关闭后总指挥将不会向 OpenCode CLI 派发新任务</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="policyOpencodeEnabled" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="policy-fields" id="policyOpencodeFields">
+            <div class="field">
+              <label class="field-label" for="policyOpencodeRole">自定义专长标签（role，留空用默认）</label>
+              <input type="text" id="policyOpencodeRole" maxlength="80" placeholder="留空使用默认专长标签（如：轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析）" />
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label" for="policyOpencodePrefix">派活前置指令（promptPrefix）</label>
+                <textarea id="policyOpencodePrefix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 OpenCode 派活时前置注入（留空不注入）"></textarea>
+              </div>
+              <div class="field">
+                <label class="field-label" for="policyOpencodeSuffix">派活后置指令（promptSuffix）</label>
+                <textarea id="policyOpencodeSuffix" class="mono" rows="3" maxlength="4000" placeholder="仅在向 OpenCode 派活时末尾追加（留空不注入）"></textarea>
+              </div>
+            </div>
+          </div>
+          <div class="policy-panel-foot">
+            <span class="badge" id="policyOpencodeStateBadge">默认策略</span>
+            <button type="button" class="btn sm ghost" id="policyOpencodeResetBtn">恢复该助手默认（清空自定义）</button>
+          </div>
+        </div>
       </div>
     </section>
   </section>
@@ -4112,6 +4845,23 @@
   <option value="deepseek-v4-pro"></option>
   <option value="glm-5.3-flash"></option>
   <option value="mimo-v2.6-flash"></option>
+</datalist>
+<datalist id="opencodeModelSuggestions">
+  <option value="opencode-go/deepseek-v4.1-flash"></option>
+  <option value="opencode-go/deepseek-v4-pro"></option>
+  <option value="opencode-go/glm-5.3-flash"></option>
+  <option value="opencode-go/mimo-v2.6-flash"></option>
+</datalist>
+<datalist id="opencodeAgentSuggestions">
+  <option value="build"></option>
+  <option value="plan"></option>
+</datalist>
+<datalist id="opencodeVariantSuggestions">
+  <option value="low"></option>
+  <option value="medium"></option>
+  <option value="high"></option>
+  <option value="max"></option>
+  <option value="minimal"></option>
 </datalist>
 
 <!-- STICKY BOTTOM SAVE BAR -->
@@ -4136,6 +4886,8 @@
 
   const $ = (sel) => document.querySelector(sel);
   const OPENCODE_GO_BASE = ["https:", "", ["opencode", "ai"].join("."), "inference", "go", "openai", "v1"].join("/");
+  const OPENCODE_CLI_DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash";
+  const OPENCODE_CLI_DEFAULT_TIMEOUT_MS = 120000;
   const OPENCODE_MODELS = [
     "deepseek-v4.1-flash",
     "deepseek-v4-pro",
@@ -4175,6 +4927,22 @@
         autoContinueOnToolLimit: false,
         maxToolLimitContinues: 3,
         judgeBeforeContinue: true
+      },
+      opencode: {
+        enabled: true,
+        bin: "",
+        model: OPENCODE_CLI_DEFAULT_MODEL,
+        agent: "",
+        variant: "",
+        reasoningEffort: "",
+        format: "json",
+        timeoutMs: OPENCODE_CLI_DEFAULT_TIMEOUT_MS,
+        role: "",
+        extraArgs: [],
+        env: {},
+        defaultModel: OPENCODE_CLI_DEFAULT_MODEL,
+        defaultAgent: "",
+        defaultFormat: "json"
       }
     },
     policy: {
@@ -4184,7 +4952,8 @@
         deepseek: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
         doubao: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
         "gemini-web": { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
-        codex: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" }
+        codex: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" },
+        opencode: { enabled: true, role: "", promptPrefix: "", promptSuffix: "" }
       }
     },
     output: {
@@ -4204,6 +4973,7 @@
   let baselineSnapshot = "";
   let clearApiKeyPending = false;
   let doubaoChatMode = "task";
+  let opencodeFormat = "json";
   let isSaving = false;
   let isTesting = false;
   let toastTimer = null;
@@ -4262,6 +5032,32 @@
   const archivingFlowKeys = new Set();
   const restoringArchiveKeys = new Set();
   const collapsedArchiveNodes = new Set();
+
+  // Agent Blackboard (Shared Battle Board) State
+  let boardData = {
+    ok: true,
+    loaded: false,
+    apiUnavailable: false,
+    hasMessagesSupport: false,
+    generatedAt: "",
+    repos: [],
+    tasks: [],
+    claims: [],
+    protectedFiles: [],
+    handoff: [],
+    revertAlerts: [],
+    messages: [],
+    counts: { repos: 0, running: 0, done: 0, failed: 0, protected: 0, revertAlerts: 0, messages: 0 }
+  };
+  let selectedBoardRepo = "all";
+  let boardLoading = false;
+  let boardPruneBusy = false;
+  let boardRestoreAllBusy = false;
+  let boardMsgSending = false;
+  let boardPollTimer = null;
+  let lastBoardRenderSig = "";
+  const restoringBoardKeys = new Set();
+  const expandedBoardProtectedRepos = new Set();
 
   function structuredCloneSafe(obj) {
     return JSON.parse(JSON.stringify(obj));
@@ -4558,6 +5354,338 @@
     });
   });
 
+  // ===================== OPENCODE CLI FORMAT, PASSTHROUGH & STATUS =====================
+  function normalizeOpencodeFormat(fmt) {
+    const s = String(fmt || "").trim().toLowerCase();
+    if (s === "default" || s === "raw" || s === "text" || s === "plain") return "default";
+    return "json";
+  }
+
+  function setOpencodeFormat(fmt) {
+    opencodeFormat = normalizeOpencodeFormat(fmt);
+    document.querySelectorAll("#opencodeFormatSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.format === opencodeFormat);
+    });
+  }
+  document.querySelectorAll("#opencodeFormatSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      setOpencodeFormat(b.dataset.format);
+      updateDirtyState();
+    });
+  });
+
+  function clearOpencodeAdvError() {
+    const errEl = $("#opencodeAdvErr");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.remove("show");
+    }
+  }
+
+  function formatOpencodeExtraArgs(args) {
+    if (Array.isArray(args)) {
+      return args.map((item) => String(item ?? "")).filter((s) => s.length > 0).join("\n");
+    }
+    if (typeof args === "string") return args.trim();
+    return "";
+  }
+
+  function parseOpencodeExtraArgs(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return { ok: true, value: [] };
+    if (text.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (!Array.isArray(parsed)) {
+          return { ok: false, value: [], error: "extraArgs 若为 JSON 必须是字符串数组" };
+        }
+        return {
+          ok: true,
+          value: parsed.map((item) => String(item ?? "").trim()).filter(Boolean)
+        };
+      } catch {
+        return { ok: false, value: [], error: "extraArgs JSON 数组语法有误，请检查引号或逗号" };
+      }
+    }
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return { ok: true, value: lines };
+  }
+
+  function formatOpencodeEnv(envObj) {
+    if (!envObj || typeof envObj !== "object" || Array.isArray(envObj)) return "";
+    return Object.entries(envObj)
+      .filter(([k]) => String(k || "").trim().length > 0)
+      .map(([k, v]) => `${String(k).trim()}=${v === undefined || v === null ? "" : String(v)}`)
+      .join("\n");
+  }
+
+  function parseOpencodeEnv(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return { ok: true, value: {} };
+    if (text.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false, value: {}, error: "env 若为 JSON 必须是键值对象（如 {\"KEY\":\"VALUE\"}）" };
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          const key = String(k || "").trim();
+          if (!key) continue;
+          out[key] = v === undefined || v === null ? "" : String(v);
+        }
+        return { ok: true, value: out };
+      } catch {
+        return { ok: false, value: {}, error: "env JSON 对象语法有误，请检查括号与引号" };
+      }
+    }
+    const out = {};
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith("#")) continue;
+      const eqIdx = line.indexOf("=");
+      if (eqIdx <= 0) {
+        return { ok: false, value: {}, error: `env 第 ${i + 1} 行缺少 "="（格式应为 KEY=VALUE）` };
+      }
+      const key = line.slice(0, eqIdx).trim();
+      const val = line.slice(eqIdx + 1);
+      if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) {
+        return { ok: false, value: {}, error: `env 第 ${i + 1} 行变量名 "${key}" 不合法` };
+      }
+      out[key] = val;
+    }
+    return { ok: true, value: out };
+  }
+
+  function validateOpencodeAdvanced() {
+    const argsRes = parseOpencodeExtraArgs($("#opencodeExtraArgs")?.value || "");
+    const envRes = parseOpencodeEnv($("#opencodeEnv")?.value || "");
+    const errors = [];
+    if (!argsRes.ok && argsRes.error) errors.push(argsRes.error);
+    if (!envRes.ok && envRes.error) errors.push(envRes.error);
+    return {
+      ok: errors.length === 0,
+      extraArgs: argsRes.value,
+      env: envRes.value,
+      error: errors.join("；")
+    };
+  }
+
+  function syncOpencodeAdvancedUi() {
+    const res = validateOpencodeAdvanced();
+    const errEl = $("#opencodeAdvErr");
+    const badgeEl = $("#opencodeAdvBadge");
+    if (errEl) {
+      if (res.ok) {
+        clearOpencodeAdvError();
+      } else {
+        errEl.textContent = res.error || "";
+        errEl.classList.add("show");
+      }
+    }
+    if (badgeEl) {
+      const argsCount = res.extraArgs.length;
+      const envCount = Object.keys(res.env).length;
+      if (!res.ok) {
+        badgeEl.textContent = "格式有误";
+        badgeEl.className = "badge danger";
+      } else if (argsCount > 0 || envCount > 0) {
+        const parts = [];
+        if (argsCount > 0) parts.push(`${argsCount} 参数`);
+        if (envCount > 0) parts.push(`${envCount} 环境变量`);
+        badgeEl.textContent = parts.join(" · ");
+        badgeEl.className = "badge accent";
+      } else {
+        badgeEl.textContent = "未配置";
+        badgeEl.className = "badge";
+      }
+    }
+    return res;
+  }
+
+  function getOpencodeStatusPayload(st = lastStatusData) {
+    if (!st || typeof st !== "object") return null;
+    if (st.opencode && typeof st.opencode === "object") return st.opencode;
+    if (st.workers && typeof st.workers === "object" && st.workers.opencode && typeof st.workers.opencode === "object") {
+      return st.workers.opencode;
+    }
+    return null;
+  }
+
+  function formatOpencodeErrorLabel(err) {
+    const raw = String(err || "").trim();
+    if (!raw) return "";
+    if (/^opencode_not_found$/i.test(raw) || /^enoent$/i.test(raw)) return "未找到 CLI";
+    if (/timeout/i.test(raw)) return "探测超时";
+    return truncText(raw, 18);
+  }
+
+  function shortModelLabel(model) {
+    const s = String(model || "").trim();
+    if (!s) return "";
+    const idx = s.lastIndexOf("/");
+    return idx >= 0 && idx < s.length - 1 ? s.slice(idx + 1) : s;
+  }
+
+  function setOptionalMetaBadge(el, text, cls = "", title = "") {
+    if (!el) return false;
+    const t = String(text || "").trim();
+    if (!t) {
+      el.textContent = "";
+      el.title = "";
+      el.className = el.id === "opencodeMetaBin" ? "badge badge-path is-hidden" : "badge is-hidden";
+      return false;
+    }
+    el.textContent = t;
+    el.title = title || t;
+    const base = el.id === "opencodeMetaBin" ? "badge badge-path" : "badge";
+    el.className = cls ? `${base} ${cls}` : base;
+    return true;
+  }
+
+  function renderOpencodeStatusUi(st = lastStatusData) {
+    const oc = getOpencodeStatusPayload(st);
+    const hasServerStatus = Boolean(oc && Object.keys(oc).length > 0);
+    const formEnabled = $("#opencodeEnabled")
+      ? $("#opencodeEnabled").checked
+      : (loadedConfig?.workers?.opencode?.enabled !== false && loadedConfig?.policy?.workers?.opencode?.enabled !== false);
+    const formModel = ($("#opencodeModel")?.value || "").trim() || loadedConfig?.workers?.opencode?.model || loadedConfig?.workers?.opencode?.defaultModel || OPENCODE_CLI_DEFAULT_MODEL;
+    const formBin = ($("#opencodeBin")?.value || "").trim() || loadedConfig?.workers?.opencode?.bin || "";
+
+    const availFlag = hasServerStatus
+      ? (typeof oc.available === "boolean"
+        ? oc.available
+        : typeof oc.ok === "boolean"
+        ? oc.ok
+        : typeof oc.online === "boolean"
+        ? oc.online
+        : null)
+      : null;
+    const versionRaw = hasServerStatus && typeof oc.version === "string" ? oc.version.trim() : "";
+    const versionTxt = versionRaw ? (versionRaw.startsWith("v") ? versionRaw : `v${versionRaw}`) : "";
+    const statusModel = hasServerStatus ? String(oc.model || oc.defaultModel || "").trim() : "";
+    const statusBin = hasServerStatus && typeof oc.bin === "string" ? oc.bin.trim() : "";
+    const statusAgent = hasServerStatus && typeof oc.agent === "string" ? oc.agent.trim() : "";
+    const statusFormat = hasServerStatus && typeof oc.format === "string" ? oc.format.trim() : "";
+    const statusVariant = hasServerStatus && typeof oc.variant === "string" ? oc.variant.trim() : "";
+    const statusEffort = hasServerStatus && typeof oc.reasoningEffort === "string" ? oc.reasoningEffort.trim() : "";
+    const statusTimeoutMs = hasServerStatus && Number.isFinite(Number(oc.timeoutMs)) && Number(oc.timeoutMs) > 0
+      ? Math.floor(Number(oc.timeoutMs))
+      : 0;
+    const statusRole = hasServerStatus && typeof oc.role === "string" ? oc.role.trim() : "";
+    const errRaw = hasServerStatus && typeof oc.error === "string" ? oc.error.trim() : "";
+    const errLabel = formatOpencodeErrorLabel(errRaw);
+    const effectiveModel = statusModel || formModel;
+    const effectiveBin = statusBin || formBin;
+    const isDisabled = !formEnabled || (hasServerStatus && oc.enabled === false);
+    const timeoutLabel = statusTimeoutMs > 0
+      ? (statusTimeoutMs >= 1000 && statusTimeoutMs % 1000 === 0 ? `${statusTimeoutMs / 1000}s` : `${statusTimeoutMs}ms`)
+      : "";
+    const runtimeParts = [
+      statusAgent ? `agent:${statusAgent}` : "",
+      statusFormat ? `fmt:${statusFormat}` : "",
+      statusVariant ? `var:${statusVariant}` : "",
+      statusEffort ? `effort:${statusEffort}` : "",
+      timeoutLabel ? `timeout:${timeoutLabel}` : ""
+    ].filter(Boolean);
+
+    // 1) Topbar status pill
+    const dotEl = $("#dotOpencode");
+    const subEl = $("#subOpencode");
+    const pillEl = $("#stOpencode");
+    if (dotEl && subEl && pillEl) {
+      if (isDisabled) {
+        dotEl.className = "dot off";
+        subEl.textContent = "已停用";
+        pillEl.title = [
+          "OpenCode CLI 已停用",
+          effectiveModel ? `模型 ${effectiveModel}` : "",
+          statusRole ? `角色 ${statusRole}` : ""
+        ].filter(Boolean).join(" · ");
+      } else if (availFlag === true) {
+        dotEl.className = "dot ok";
+        subEl.textContent = versionTxt || shortModelLabel(effectiveModel) || "可用";
+        pillEl.title = [
+          "OpenCode CLI 可用",
+          versionTxt ? `版本 ${versionTxt}` : "",
+          effectiveModel ? `模型 ${effectiveModel}` : "",
+          statusAgent ? `代理 ${statusAgent}` : "",
+          statusFormat ? `格式 ${statusFormat}` : "",
+          statusVariant ? `变体 ${statusVariant}` : "",
+          statusEffort ? `推理 ${statusEffort}` : "",
+          timeoutLabel ? `超时 ${timeoutLabel}` : "",
+          effectiveBin ? `路径 ${effectiveBin}` : "",
+          statusRole ? `角色 ${statusRole}` : ""
+        ].filter(Boolean).join(" · ");
+      } else if (availFlag === false || Boolean(errRaw)) {
+        dotEl.className = "dot warn";
+        subEl.textContent = errLabel || "不可用";
+        pillEl.title = [
+          "OpenCode CLI 不可用",
+          errRaw ? `原因: ${errRaw}` : "",
+          effectiveModel ? `模型 ${effectiveModel}` : "",
+          effectiveBin ? `路径 ${effectiveBin}` : "请检查 CLI 路径或 PATH"
+        ].filter(Boolean).join(" · ");
+      } else {
+        dotEl.className = "dot off";
+        subEl.textContent = st ? (shortModelLabel(effectiveModel) || "未探测") : "检测中...";
+        pillEl.title = st
+          ? `后端暂未返回 status.opencode${effectiveModel ? ` · 模型 ${effectiveModel}` : ""}`
+          : "正在检测 OpenCode CLI 状态...";
+      }
+    }
+
+    // 2) Card 3 compact runtime overview (hide empty badges & hide whole container if nothing to display)
+    const metaBox = $("#opencodeStatusMeta");
+    if (metaBox) {
+      let visibleCount = 0;
+      if (hasServerStatus) {
+        let availText = "";
+        let availCls = "";
+        if (isDisabled) {
+          availText = "已停用";
+        } else if (availFlag === true) {
+          availText = "CLI 可用";
+          availCls = "ok";
+        } else if (availFlag === false || errRaw) {
+          availText = errLabel ? `不可用 · ${errLabel}` : "CLI 不可用";
+          availCls = "warn";
+        }
+        if (setOptionalMetaBadge($("#opencodeMetaAvail"), availText, availCls, errRaw || statusRole || availText)) {
+          visibleCount += 1;
+        }
+        if (setOptionalMetaBadge($("#opencodeMetaVersion"), versionTxt ? `版本: ${versionTxt}` : "", "accent", versionTxt)) {
+          visibleCount += 1;
+        }
+        if (setOptionalMetaBadge($("#opencodeMetaModel"), statusModel ? `模型: ${statusModel}` : "", "", statusModel)) {
+          visibleCount += 1;
+        }
+        if (setOptionalMetaBadge(
+          $("#opencodeMetaRuntime"),
+          runtimeParts.length ? runtimeParts.join(" · ") : "",
+          "",
+          [...runtimeParts, statusRole ? `role:${statusRole}` : ""].filter(Boolean).join(" · ")
+        )) {
+          visibleCount += 1;
+        }
+        if (setOptionalMetaBadge($("#opencodeMetaBin"), statusBin ? `路径: ${statusBin}` : "", "", statusBin)) {
+          visibleCount += 1;
+        }
+      } else {
+        setOptionalMetaBadge($("#opencodeMetaAvail"), "");
+        setOptionalMetaBadge($("#opencodeMetaVersion"), "");
+        setOptionalMetaBadge($("#opencodeMetaModel"), "");
+        setOptionalMetaBadge($("#opencodeMetaRuntime"), "");
+        setOptionalMetaBadge($("#opencodeMetaBin"), "");
+      }
+      metaBox.classList.toggle("show", visibleCount > 0);
+    }
+  }
+
   const REASONING_EFFORTS = new Set(["", "low", "medium", "high"]);
   const ROLE_PROMPT_META = [
     { key: "scout", promptId: "#scoutSystemPrompt", badgeId: "#scoutPromptBadge", effortId: "#scoutReasoningEffort" },
@@ -4616,6 +5744,19 @@
       fieldsId: "#policyCodexFields",
       badgeId: "#policyCodexStateBadge",
       resetId: "#policyCodexResetBtn"
+    },
+    {
+      key: "opencode",
+      label: "OpenCode",
+      tabId: "#policyTabOpencode",
+      panelId: "#policyPanelOpencode",
+      enabledId: "#policyOpencodeEnabled",
+      roleId: "#policyOpencodeRole",
+      prefixId: "#policyOpencodePrefix",
+      suffixId: "#policyOpencodeSuffix",
+      fieldsId: "#policyOpencodeFields",
+      badgeId: "#policyOpencodeStateBadge",
+      resetId: "#policyOpencodeResetBtn"
     }
   ];
 
@@ -4644,6 +5785,10 @@
       $(w.roleId).value = "";
       $(w.prefixId).value = "";
       $(w.suffixId).value = "";
+      if (w.key === "opencode") {
+        $("#opencodeEnabled").checked = true;
+        $("#opencodeRole").value = "";
+      }
       syncVisualDimming();
       updateDirtyState();
       showToast(`已恢复 ${w.label} 默认策略（点击保存后生效）`);
@@ -4716,9 +5861,16 @@
     $("#panelScout").classList.toggle("dimmed", !$("#scoutEnabled").checked);
     $("#panelJudge").classList.toggle("dimmed", !$("#judgeEnabled").checked);
     $("#panelReviewer").classList.toggle("dimmed", !$("#reviewerEnabled").checked);
+    if ($("#panelOpencode")) {
+      const ocOn = $("#opencodeEnabled").checked;
+      $("#panelOpencode").classList.toggle("dimmed", !ocOn);
+      $("#opencodeFields").classList.toggle("dimmed", !ocOn);
+    }
     $("#wakeTimingRow").style.opacity = $("#wakeEnabled").checked ? "1" : "0.55";
     syncPromptBadges();
     syncPolicyVisuals();
+    syncOpencodeAdvancedUi();
+    renderOpencodeStatusUi();
   }
 
   function applyConfigToForm(cfg) {
@@ -4777,6 +5929,47 @@
     $("#geminiMaxContinues").value = c.workers.geminiWeb.maxToolLimitContinues ?? 3;
     $("#geminiJudgeBeforeContinue").checked = Boolean(c.workers.geminiWeb.judgeBeforeContinue);
 
+    const rawOc = (cfg && cfg.workers && cfg.workers.opencode) || {};
+    const rawPolOc = (cfg && cfg.policy && cfg.policy.workers && cfg.policy.workers.opencode) || {};
+    const oc = c.workers.opencode || DEFAULT_CONFIG.workers.opencode;
+    const polOcResolved = (c.policy && c.policy.workers && c.policy.workers.opencode) || {};
+    const ocEnabledVal = typeof rawOc.enabled === "boolean"
+      ? rawOc.enabled
+      : (typeof rawPolOc.enabled === "boolean" ? rawPolOc.enabled : (polOcResolved.enabled !== false && oc.enabled !== false));
+    const ocRoleVal = String(
+      (typeof rawOc.role === "string" && rawOc.role.trim())
+        ? rawOc.role
+        : (typeof rawPolOc.role === "string" ? rawPolOc.role : (oc.role || polOcResolved.role || ""))
+    ).trim();
+    const ocModelVal = String(rawOc.model || rawOc.defaultModel || oc.model || oc.defaultModel || OPENCODE_CLI_DEFAULT_MODEL).trim();
+    const hasRawAgent = typeof rawOc.agent === "string" || typeof rawOc.defaultAgent === "string";
+    const ocAgentVal = hasRawAgent
+      ? String(rawOc.agent || rawOc.defaultAgent || "").trim()
+      : String(oc.agent || oc.defaultAgent || "").trim();
+    const ocVariantVal = String(rawOc.variant ?? oc.variant ?? "").trim();
+    const ocEffortVal = String(rawOc.reasoningEffort ?? oc.reasoningEffort ?? "").trim();
+    const ocFormatVal = rawOc.format || rawOc.defaultFormat || oc.format || oc.defaultFormat || "json";
+
+    $("#opencodeEnabled").checked = ocEnabledVal;
+    $("#opencodeBin").value = typeof rawOc.bin === "string" ? rawOc.bin : (oc.bin || "");
+    $("#opencodeModel").value = ocModelVal;
+    $("#opencodeAgent").value = ocAgentVal;
+    $("#opencodeVariant").value = ocVariantVal;
+    const ocEffortSel = $("#opencodeReasoningEffort");
+    if (ocEffortVal && !Array.from(ocEffortSel.options).some((o) => o.value === ocEffortVal)) {
+      const opt = document.createElement("option");
+      opt.value = ocEffortVal;
+      opt.textContent = ocEffortVal;
+      ocEffortSel.appendChild(opt);
+    }
+    ocEffortSel.value = ocEffortVal;
+    setOpencodeFormat(ocFormatVal);
+    $("#opencodeTimeoutMs").value = oc.timeoutMs ?? OPENCODE_CLI_DEFAULT_TIMEOUT_MS;
+    $("#opencodeRole").value = ocRoleVal;
+    $("#opencodeExtraArgs").value = formatOpencodeExtraArgs(oc.extraArgs);
+    $("#opencodeEnv").value = formatOpencodeEnv(oc.env);
+    clearOpencodeAdvError();
+
     $("#outCompactDefault").checked = Boolean(c.output.compactDefault);
     $("#outTailLimit").value = c.output.tailLimit ?? 1200;
     $("#outVerboseTailLimit").value = c.output.verboseTailLimit ?? 4000;
@@ -4790,8 +5983,13 @@
     $("#policyGlobalSuffix").value = pol.globalSuffix || "";
     for (const w of POLICY_WORKERS) {
       const wp = (pol.workers && pol.workers[w.key]) || {};
-      $(w.enabledId).checked = wp.enabled !== false;
-      $(w.roleId).value = wp.role || "";
+      if (w.key === "opencode") {
+        $(w.enabledId).checked = ocEnabledVal;
+        $(w.roleId).value = ocRoleVal;
+      } else {
+        $(w.enabledId).checked = wp.enabled !== false;
+        $(w.roleId).value = wp.role || "";
+      }
       $(w.prefixId).value = wp.promptPrefix || "";
       $(w.suffixId).value = wp.promptSuffix || "";
     }
@@ -4845,11 +6043,21 @@
       apiObj.apiKey = typedKey;
     }
 
+    const ocAdv = validateOpencodeAdvanced();
+    const ocModel = ($("#opencodeModel").value || "").trim() || OPENCODE_CLI_DEFAULT_MODEL;
+    const ocAgent = ($("#opencodeAgent").value || "").trim();
+    const ocVariant = ($("#opencodeVariant").value || "").trim();
+    const ocReasoningEffort = ($("#opencodeReasoningEffort").value || "").trim();
+    const ocRole = ($("#opencodeRole").value || "").trim().slice(0, 80);
+    const ocEnabled = $("#opencodeEnabled").checked;
+    const ocTimeoutMs = Math.min(3600000, Math.max(1000, numVal("#opencodeTimeoutMs", OPENCODE_CLI_DEFAULT_TIMEOUT_MS, 1000)));
+    const ocFmt = normalizeOpencodeFormat(opencodeFormat);
+
     const policyWorkers = {};
     for (const w of POLICY_WORKERS) {
       policyWorkers[w.key] = {
-        enabled: $(w.enabledId).checked,
-        role: $(w.roleId).value.trim(),
+        enabled: w.key === "opencode" ? ocEnabled : $(w.enabledId).checked,
+        role: (w.key === "opencode" ? ocRole : $(w.roleId).value.trim()).slice(0, 80),
         promptPrefix: $(w.prefixId).value.trim(),
         promptSuffix: $(w.suffixId).value.trim()
       };
@@ -4874,6 +6082,22 @@
           autoContinueOnToolLimit: $("#geminiAutoContinue").checked,
           maxToolLimitContinues: Math.min(10, Math.max(1, numVal("#geminiMaxContinues", 3, 1))),
           judgeBeforeContinue: $("#geminiJudgeBeforeContinue").checked
+        },
+        opencode: {
+          enabled: ocEnabled,
+          bin: $("#opencodeBin").value.trim(),
+          model: ocModel,
+          defaultModel: ocModel,
+          agent: ocAgent,
+          defaultAgent: ocAgent,
+          variant: ocVariant,
+          reasoningEffort: ocReasoningEffort,
+          format: ocFmt,
+          defaultFormat: ocFmt,
+          timeoutMs: ocTimeoutMs,
+          role: ocRole,
+          extraArgs: ocAdv.extraArgs,
+          env: ocAdv.env
         }
       },
       policy: {
@@ -4916,6 +6140,15 @@
   document.querySelectorAll("#tabPanelSettings input, #tabPanelSettings select, #tabPanelSettings textarea").forEach((el) => {
     if (el.id === "apiKeyInput") return;
     const onChange = () => {
+      if (el.id === "opencodeEnabled") {
+        $("#policyOpencodeEnabled").checked = el.checked;
+      } else if (el.id === "policyOpencodeEnabled") {
+        $("#opencodeEnabled").checked = el.checked;
+      } else if (el.id === "opencodeRole") {
+        $("#policyOpencodeRole").value = el.value;
+      } else if (el.id === "policyOpencodeRole") {
+        $("#opencodeRole").value = el.value;
+      }
       if (el.id === "apiDefaultModel") renderModelChips();
       if (el.id === "apiProvider" || el.id === "apiBaseUrl") updatePresetHighlight();
       syncVisualDimming();
@@ -4962,6 +6195,7 @@
     $("#subGemini").textContent = gw.online ? "CDP 在线" : "离线";
     $("#stGemini").title = gw.online ? "Chrome CDP 已连接 Gemini 网页端" : "未检测到 Gemini 网页端标签";
 
+    renderOpencodeStatusUi(st);
     renderTopologyView(true);
   }
 
@@ -5024,7 +6258,7 @@
     $("#refreshBtn").disabled = true;
     try {
       if (manual && activeMainTab === "flow") {
-        await Promise.all([loadFlowSnapshot(true), loadStatus()]);
+        await Promise.all([loadFlowSnapshot(true), loadStatus(), loadBoardData(true)]);
         if (!flowPaused && flowConnMode !== "live") {
           connectFlowStream();
         }
@@ -5037,6 +6271,7 @@
         }
         if (manual) {
           void loadFlowSnapshot(false);
+          void loadBoardData(false);
         }
       }
     } finally {
@@ -5047,6 +6282,13 @@
 
   async function saveConfig() {
     if (isSaving) return;
+    const ocAdvCheck = syncOpencodeAdvancedUi();
+    if (!ocAdvCheck.ok) {
+      const advDetails = $("#opencodeAdvancedDetails");
+      if (advDetails) advDetails.open = true;
+      showToast("OpenCode 高级参数格式有误：" + ocAdvCheck.error, "err");
+      return;
+    }
     isSaving = true;
     updateDirtyState();
     $("#saveBtn").textContent = "保存中...";
@@ -5062,6 +6304,7 @@
       }
       if (data.configPath) $("#configPathText").textContent = data.configPath;
       if (data.envStatus) loadedEnvStatus = data.envStatus;
+      clearOpencodeAdvError();
       applyConfigToForm(data.config || config);
       $("#lastSyncText").textContent = "保存于 " + new Date().toTimeString().slice(0, 8);
       showToast("配置已保存并立即生效", "ok");
@@ -5145,6 +6388,7 @@
     "gemini-web": "Gemini 网页",
     gemini: "Gemini 网页",
     codex: "Codex",
+    opencode: "OpenCode",
     scout: "Scout",
     judge: "Judge",
     reviewer: "Reviewer",
@@ -6062,7 +7306,7 @@
   function updateWorkerDropdownOptions(flows) {
     const sel = $("#flowWorkerFilter");
     const current = flowWorkerFilter;
-    const seen = new Set(["deepseek", "doubao", "gemini-web", "codex"]);
+    const seen = new Set(["deepseek", "doubao", "gemini-web", "codex", "opencode"]);
     for (const f of flows) {
       const w = resolveFlowWorkerKey(f);
       if (w) seen.add(w);
@@ -6740,75 +7984,81 @@
   // ===================== 3-COLUMN LIVE TOPOLOGY ENGINE (v1.7.0) =====================
   const TOPO_NODE_META = {
     commander: {
-      tag: "COMMANDER",
-      title: "Antigravity 指挥官",
-      desc: "主控调度会话，下发派活命令并接收 Hook / Wake Pump 完工回报。",
+      tag: "主控调度",
+      title: "主控调度（Commander / 总控）",
+      desc: "负责任务拆解、文件边界规划与路由调度，并接收各子代理的完工回报推进后续步骤。",
       edges: ["cmd-mcp", "hook-cmd", "pump-cmd"]
     },
     hook: {
-      tag: "CHANNEL 1",
-      title: "Channel 1 · Plugin Hook",
-      desc: "通过 Pre/PostInvocation / Stop Hook 将完工结果直接 injectSteps 注入运行中会话。",
+      tag: "回报通道 1",
+      title: "实时回调通道（Plugin Hook）",
+      desc: "通过插件 Hook（Pre/Post/Stop）将子代理完工结果实时注入运行中的主控会话。",
       edges: ["inbox-hook", "hook-cmd"]
     },
     mcp: {
-      tag: "MCP CORE",
-      title: "agent-commander-mcp",
-      desc: "stdio JSON-RPC 2.0 统一编排中枢，路由子助手、写入持久化状态并汇总追踪流。",
-      edges: ["cmd-mcp", "mcp-gemini", "mcp-doubao", "mcp-deepseek", "mcp-codex", "mcp-api", "mcp-jobs", "mcp-leases", "mcp-inbox"]
+      tag: "编排中枢",
+      title: "统一编排中枢（agent-commander-mcp）",
+      desc: "基于 MCP stdio 协议负责多代理路由派发、配置热加载、状态持久化与链路追踪汇总。",
+      edges: ["cmd-mcp", "mcp-gemini", "mcp-doubao", "mcp-deepseek", "mcp-codex", "mcp-opencode", "mcp-api", "mcp-jobs", "mcp-leases", "mcp-inbox"]
     },
     jobs: {
-      tag: "STATE STORE",
-      title: "jobs.json 持久化监控",
-      desc: "记录 armed 监听任务、autoGate 重试次数与 tool_limit 续跑状态，重启可恢复。",
+      tag: "任务状态",
+      title: "任务持久化监听（jobs.json）",
+      desc: "持久化记录运行中任务监听、完工核验重试次数与上限续跑状态，服务重启后可自动恢复。",
       edges: ["mcp-jobs", "jobs-inbox"]
     },
     leases: {
-      tag: "MUTEX LEASE",
-      title: "leases.json 跨进程临时租约",
-      desc: "保护并发派活下的共享窗口与会话资源（默认 30m TTL）；异常卡住时可一键释放。",
+      tag: "并发互斥",
+      title: "跨进程互斥租约（leases.json）",
+      desc: "保护并发派活下的共享窗口与会话资源（默认 30 分钟过期），异常卡住时可一键手动释放。",
       edges: ["mcp-leases", "leases-inbox"]
     },
     inbox: {
-      tag: "EXACTLY-ONCE",
-      title: "Completion Inbox 原子收件箱",
-      desc: "锁文件 + 原子重命名保障每条完工/门禁通知精确投递一次，驱动双通道唤醒。",
+      tag: "原子收件箱",
+      title: "完工收件箱（Completion Inbox）",
+      desc: "采用文件锁与原子写入，确保每条完工与核验通知精确送达主控一次，不重复、不丢失。",
       edges: ["mcp-inbox", "jobs-inbox", "leases-inbox", "worker-inbox", "inbox-hook", "inbox-pump"]
     },
     pump: {
-      tag: "CHANNEL 2",
-      title: "Channel 2 · Wake Pump",
-      desc: "负责 4s IDLE agentapi-wake 唤醒、Judge autoGate 自动打回与 tool_limit 续跑。",
+      tag: "回报通道 2",
+      title: "闲置唤醒与自动核验（Wake Pump）",
+      desc: "主控空闲 4 秒后自动唤醒投递回报，并协同 Judge 执行完工核验打回与工具上限自动续跑。",
       edges: ["inbox-pump", "pump-api", "pump-cmd"]
     },
     gemini: {
-      tag: "WORKER · CDP",
-      title: "gemini-web（网页版 Gemini）",
-      desc: "专长前端设计、UI 视觉与代码审核，支持独立 /app/<chatId> 会话与 tool_limit 续跑。",
+      tag: "浏览器代理 · CDP",
+      title: "Gemini（浏览器 CDP）",
+      desc: "负责前端 UI 设计、页面实现与代码审核，通过 Chrome CDP 驱动独立会话并支持自动续跑。",
       edges: ["mcp-gemini", "worker-inbox", "mcp-leases"]
     },
     doubao: {
-      tag: "WORKER · CDP",
-      title: "doubao（豆包桌面端）",
-      desc: "专长画图、图像处理与代码分析，经 Desktop CDP :9223 + doubao-ui 互斥锁执行。",
+      tag: "桌面代理 · CDP",
+      title: "豆包（桌面 CDP）",
+      desc: "负责画图素材、联网调研与文档/代码分析，经桌面端 CDP :9223 配合互斥锁稳定执行。",
       edges: ["mcp-doubao", "worker-inbox", "mcp-leases"]
     },
     deepseek: {
-      tag: "WORKER · BRIDGE",
-      title: "deepseek (dsh · DeepSeek Harness)",
-      desc: "专长后端服务与全量测试，经 DSH Bridge :8788 天然全并发执行。",
+      tag: "本地代理 · DSH",
+      title: "DeepSeek（DSH 桌面桥）",
+      desc: "负责后端开发、终端操作与全量测试，经 DSH Bridge :8788 支持多任务全并发执行。",
       edges: ["mcp-deepseek", "worker-inbox", "mcp-jobs"]
     },
     codex: {
-      tag: "WORKER · CLI",
-      title: "codex（Codex CLI）",
-      desc: "通用编码与重构兜底执行器；策略关闭时自动置灰进入 paused_by_policy 状态。",
+      tag: "本地代理 · CLI",
+      title: "Codex（本地 CLI）",
+      desc: "负责通用编码、疑难排错与代码重构兜底；策略关闭时自动置灰暂停派活。",
       edges: ["mcp-codex", "worker-inbox"]
     },
+    opencode: {
+      tag: "本地代理 · CLI",
+      title: "OpenCode（本地 CLI）",
+      desc: "轻量本地 Agent，负责多跳侦察、小改快速验证与本地代码分析，经本地 OpenCode CLI 执行。",
+      edges: ["mcp-opencode", "worker-inbox"]
+    },
     api: {
-      tag: "MICRO-AGENTS",
-      title: "API 微代理（scout / judge / reviewer）",
-      desc: "低延迟 OpenAI 兼容微代理层，承担只读侦察、autoGate 自动裁判与红队 Diff 审校。",
+      tag: "轻量微代理",
+      title: "API 微代理（Scout / Judge / Reviewer）",
+      desc: "低成本单轮 API 推理层，负责只读侦察（Scout）、diff 审校（Reviewer）与完工核验（Judge）。",
       edges: ["mcp-api", "pump-api"]
     }
   };
@@ -6819,6 +8069,7 @@
     "mcp-doubao": { from: "mcp", to: "doubao" },
     "mcp-deepseek": { from: "mcp", to: "deepseek" },
     "mcp-codex": { from: "mcp", to: "codex" },
+    "mcp-opencode": { from: "mcp", to: "opencode" },
     "mcp-api": { from: "mcp", to: "api" },
     "mcp-jobs": { from: "mcp", to: "jobs" },
     "mcp-leases": { from: "mcp", to: "leases" },
@@ -6859,6 +8110,7 @@
     if (k === "doubao") return "doubao";
     if (k === "deepseek" || k === "dsh") return "deepseek";
     if (k === "codex") return "codex";
+    if (k === "opencode") return "opencode";
     if (k === "api" || k === "api_agent" || k === "scout" || k === "judge" || k === "reviewer" || k === "ask") return "api";
     return "";
   }
@@ -6878,6 +8130,7 @@
     if (nodeId === "doubao") return "doubao";
     if (nodeId === "deepseek") return "deepseek";
     if (nodeId === "codex") return "codex";
+    if (nodeId === "opencode") return "opencode";
     return "";
   }
 
@@ -7028,6 +8281,16 @@
     if (el && el.textContent !== text) el.textContent = text;
   }
 
+  const TOPO_NODE_MAX_UNITS = {
+    commander: 26,
+    hook: 26,
+    jobs: 21,
+    leases: 21,
+    mcp: 38,
+    inbox: 38,
+    pump: 38
+  };
+
   function updateTopoNodeVisual(nodeId, { status = "idle", pill = "0", sub1 = "", sub2 = "", sub3 = null, paused = false, selected = false, dimmed = false }) {
     const g = document.getElementById(`topoNode-${nodeId}`);
     if (!g) return;
@@ -7040,10 +8303,11 @@
     if (selected) g.classList.add("is-selected");
     if (dimmed) g.classList.add("is-dimmed");
 
+    const maxUnits = TOPO_NODE_MAX_UNITS[nodeId] || 35;
     setSvgText(`topoCount-${nodeId}`, String(pill));
-    if (sub1 !== null) setSvgText(`topoSub1-${nodeId}`, truncVisualText(sub1, 26));
-    if (sub2 !== null) setSvgText(`topoSub2-${nodeId}`, truncVisualText(sub2, 26));
-    if (sub3 !== null) setSvgText(`topoSub3-${nodeId}`, truncVisualText(sub3, 26));
+    if (sub1 !== null) setSvgText(`topoSub1-${nodeId}`, truncVisualText(sub1, maxUnits));
+    if (sub2 !== null) setSvgText(`topoSub2-${nodeId}`, truncVisualText(sub2, maxUnits));
+    if (sub3 !== null) setSvgText(`topoSub3-${nodeId}`, truncVisualText(sub3, maxUnits));
   }
 
   function renderTopoParticles(activeEdgeSpecs) {
@@ -7198,7 +8462,7 @@
       if (flow) {
         const stInfo = classifyFlowState(flow);
         const loop = computeFlowClosedLoop(flow, leases);
-        tagEl.textContent = "TASK TRACE";
+        tagEl.textContent = "任务链路";
         tagEl.className = "badge accent";
         titleEl.textContent = truncText(flow.title || flow.key, 38);
         badgeEl.textContent = stInfo.label;
@@ -7216,7 +8480,7 @@
       titleEl.textContent = meta.title;
 
       let nodeFlows = [];
-      if (["gemini", "doubao", "deepseek", "codex", "api"].includes(selectedTopoNode)) {
+      if (["gemini", "doubao", "deepseek", "codex", "opencode", "api"].includes(selectedTopoNode)) {
         nodeFlows = flows.filter((f) => {
           if (selectedTopoNode === "api") return flowToTopoNode(f) === "api" || flowUsesGateOrRetry(f);
           return flowToTopoNode(f) === selectedTopoNode;
@@ -7237,7 +8501,7 @@
       const primary = nodeFlows[0] || null;
       const paused = isWorkerPausedByPolicy(selectedTopoNode, flows);
       if (paused) {
-        badgeEl.textContent = "已暂停 (Policy)";
+        badgeEl.textContent = "策略已暂停";
         badgeEl.className = "badge warn";
       } else if (primary) {
         const stInfo = classifyFlowState(primary);
@@ -7293,29 +8557,29 @@
     const scopePrefix = scoped && scoped.isScoped && scoped.supervisor
       ? `${supervisorProjectTitleLabel(scoped.supervisor)} · `
       : "";
-    tagEl.textContent = scoped && scoped.isScoped ? "SUPERVISOR VIEW" : "LIVE OVERVIEW";
+    tagEl.textContent = scoped && scoped.isScoped ? "主管视图" : "实时总览";
     tagEl.className = counts.running > 0 ? "badge accent" : counts.failed > 0 ? "badge danger" : "badge ok";
     titleEl.textContent = counts.running > 0
       ? `${scopePrefix}${counts.running} 个任务正在执行`
       : counts.pendingSubmit > 0
-      ? `${scopePrefix}${counts.pendingSubmit} 个任务待投递`
+      ? `${scopePrefix}${counts.pendingSubmit} 个任务待送达`
       : flows.length > 0
       ? `${scopePrefix}最近 ${flows.length} 条流转已就绪`
       : scoped && scoped.isScoped
       ? `${scopePrefix}独立实时总览`
-      : "全网实时总览";
+      : "多代理协同总览";
     badgeEl.textContent = leases.length > 0 ? `${leases.length} 活跃租约` : (flowConnMode === "live" ? "SSE 实时" : "轮询同步");
     badgeEl.className = leases.length > 0 ? "badge warn" : "badge";
 
     if (flows.length > 0) {
       bodyEl.innerHTML =
         scopeBannerHtml +
-        `<div class="topo-insp-sub">最新流转快照（点击任意拓扑节点或上方任务胶囊查看完整链路与操作）：</div>` +
+        `<div class="topo-insp-sub">最新流转快照（点击任意拓扑节点查看职责与状态，点击任务胶囊查看完整闭环）：</div>` +
         buildInspectorFlowBlock(flows[0], leases);
     } else {
       bodyEl.innerHTML =
         scopeBannerHtml +
-        `<div class="topo-insp-sub">点击上方任意节点可高亮上下游连线并检查通道/租约状态；总指挥派活后，连线将亮起流动粒子实时追踪全链路。</div>`;
+        `<div class="topo-insp-sub">点击上方任意节点查看其职责定位、上下游链路与实时状态；主控派发任务后，连线将亮起流动粒子实时追踪全链路。</div>`;
     }
   }
 
@@ -7464,18 +8728,18 @@
       cmdSub2 = counts.running > 0
         ? `活跃 ${activeRoutes} 路 · 运行 ${counts.running} · 已达 ${counts.delivered}`
         : `活跃 ${activeRoutes} 路 · 已达 ${counts.delivered} · 异常 ${counts.failed}`;
-      cmdSub3 = counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 条回报待注入` : `独立视图 · 共 ${flows.length} 任务`;
+      cmdSub3 = counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 条回报待送达` : `独立视图 · 共 ${flows.length} 任务`;
     } else {
       const projCount = groupSupervisorsByProject(supervisors).groups.length;
-      cmdSub1 = `多主管 · ${activeRoutes} 路并发`;
+      cmdSub1 = activeRoutes > 0 ? `任务拆解调度 · ${activeRoutes} 路并行` : "任务拆解与路由调度";
       cmdSub2 = supervisors.length > 0
         ? `${projCount > 0 ? projCount + " 项目 · " : ""}${supervisors.length} 位主管 · 已达 ${counts.delivered}`
-        : (counts.running > 0 ? `正在指挥 ${counts.running} 路执行` : `已达 ${counts.delivered} · 异常 ${counts.failed}`);
-      cmdSub3 = counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 条回报待注入` : "点击溯源全部命令";
+        : (counts.running > 0 ? `正在调度 ${counts.running} 路执行` : `已达 ${counts.delivered} · 异常 ${counts.failed}`);
+      cmdSub3 = counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 条回报待送达` : "点击查看调度链路";
     }
     updateTopoNodeVisual("commander", {
       status: cmdStatus,
-      pill: counts.running > 0 ? `${counts.running} 活跃` : counts.pendingSubmit > 0 ? "待收" : counts.delivered > 0 ? "在线" : "IDLE",
+      pill: counts.running > 0 ? `${counts.running} 活跃` : counts.pendingSubmit > 0 ? "待收" : counts.delivered > 0 ? "在线" : "待命",
       sub1: cmdSub1,
       sub2: cmdSub2,
       sub3: cmdSub3,
@@ -7489,8 +8753,8 @@
     updateTopoNodeVisual("hook", {
       status: hookFailed ? "danger" : hookDelivered > 0 ? "ok" : counts.pendingSubmit > 0 ? "warn" : "idle",
       pill: String(hookDelivered),
-      sub1: hookDelivered > 0 ? `injectSteps 已注入 ${hookDelivered}` : "injectSteps 待命",
-      sub2: hookFlows[0] ? `最近: ${flowWorkerDisplayName(hookFlows[0])}` : "Pre/Post/Stop 优先通道",
+      sub1: hookDelivered > 0 ? `实时注入已送达 ${hookDelivered} 次` : "Hook 注入就绪",
+      sub2: hookFlows[0] ? `最近回传: ${flowWorkerDisplayName(hookFlows[0])}` : "完工结果直接回传主控",
       selected: selectedTopoNode === "hook",
       dimmed: Boolean(focusNodes && !focusNodes.has("hook"))
     });
@@ -7499,9 +8763,9 @@
     updateTopoNodeVisual("mcp", {
       status: mcpStatus,
       pill: counts.running > 0 ? `${counts.running} 活跃` : `${flows.length} 总计`,
-      sub1: counts.running > 0 ? `活跃派发中 · ${counts.running} 路并行` : "统一编排中枢 · 热加载配置",
-      sub2: `运行 ${counts.running} · 待提交 ${counts.pendingSubmit} · 已送达 ${counts.delivered}`,
-      sub3: flowSnapshot.version ? `v${String(flowSnapshot.version).replace(/^v/, "")} · recentEvents ${recentEvents.length}` : `recentEvents ${recentEvents.length}`,
+      sub1: counts.running > 0 ? `路由派发中 · ${counts.running} 路并行` : "统一路由派发 · 配置热加载",
+      sub2: `运行 ${counts.running} · 待送达 ${counts.pendingSubmit} · 已送达 ${counts.delivered}`,
+      sub3: flowSnapshot.version ? `v${String(flowSnapshot.version).replace(/^v/, "")} · 近期事件 ${recentEvents.length}` : `近期事件 ${recentEvents.length}`,
       selected: selectedTopoNode === "mcp",
       dimmed: Boolean(focusNodes && !focusNodes.has("mcp"))
     });
@@ -7510,8 +8774,8 @@
     updateTopoNodeVisual("jobs", {
       status: counts.running > 0 ? "running" : counts.pendingSubmit > 0 ? "warn" : flows.length > 0 ? "ok" : "idle",
       pill: `${activeJobsCount}/${flows.length}`,
-      sub1: `活跃 ${activeJobsCount} · 总 ${flows.length}`,
-      sub2: activeJobsCount > 0 ? "轮询监听中" : "重启可自动恢复",
+      sub1: `活跃 ${activeJobsCount} · 总计 ${flows.length}`,
+      sub2: activeJobsCount > 0 ? "持续监听进度中" : "持久化进度 · 可恢复",
       selected: selectedTopoNode === "jobs",
       dimmed: Boolean(focusNodes && !focusNodes.has("jobs"))
     });
@@ -7519,8 +8783,8 @@
     updateTopoNodeVisual("leases", {
       status: leases.length > 0 ? "warn" : "idle",
       pill: String(leases.length),
-      sub1: leases.length > 0 ? `锁定 ${leases.length} 项资源` : "活跃租约 0",
-      sub2: leases[0] ? `${workerDisplayName(leases[0].worker)} · 点此释放` : "并发隔离锁空闲",
+      sub1: leases.length > 0 ? `已锁定 ${leases.length} 项资源` : "活跃租约 0",
+      sub2: leases[0] ? `${workerDisplayName(leases[0].worker)} · 点击释放` : "窗口互斥 · 点击释放",
       selected: selectedTopoNode === "leases",
       dimmed: Boolean(focusNodes && !focusNodes.has("leases"))
     });
@@ -7528,8 +8792,8 @@
     updateTopoNodeVisual("inbox", {
       status: counts.pendingSubmit > 0 ? "warn" : counts.delivered > 0 ? "ok" : counts.failed > 0 ? "danger" : "idle",
       pill: counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 待投` : `${counts.delivered} 已达`,
-      sub1: `pending ${counts.pendingSubmit} · delivered ${counts.delivered}`,
-      sub2: counts.pendingSubmit > 0 ? "等待 Hook/Pump 投递" : "原子收件箱 · Exactly-Once",
+      sub1: `待投递 ${counts.pendingSubmit} · 已送达 ${counts.delivered}`,
+      sub2: counts.pendingSubmit > 0 ? "等待回调/唤醒通道送达" : "原子投递 · 防重复不丢单",
       selected: selectedTopoNode === "inbox",
       dimmed: Boolean(focusNodes && !focusNodes.has("inbox"))
     });
@@ -7542,18 +8806,44 @@
     const pumpDelivered = pumpFlows.filter((f) => String(f?.submit?.via || "").toLowerCase().includes("agentapi")).length;
     updateTopoNodeVisual("pump", {
       status: pumpActiveRetry || counts.pendingSubmit > 0 ? "warn" : pumpDelivered > 0 ? "ok" : "idle",
-      pill: pumpActiveRetry ? "RETRY" : counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 待醒` : pumpDelivered > 0 ? `${pumpDelivered} 唤醒` : "IDLE",
-      sub1: pumpActiveRetry ? "autoGate / tool_limit 重试中" : counts.pendingSubmit > 0 ? "4s IDLE 检测 · 准备唤醒" : "agentapi / autoGate 就绪",
-      sub2: `agentapi 唤醒 ${pumpDelivered} · 门禁触发 ${flows.filter((f) => flowUsesGateOrRetry(f)).length}`,
+      pill: pumpActiveRetry ? "重试中" : counts.pendingSubmit > 0 ? `${counts.pendingSubmit} 待醒` : pumpDelivered > 0 ? `${pumpDelivered} 唤醒` : "待命",
+      sub1: pumpActiveRetry ? "完工核验 / 续跑重试中" : counts.pendingSubmit > 0 ? "空闲 4s 检测 · 准备唤醒" : "空闲唤醒 · 完工核验 · 续跑",
+      sub2: `自动唤醒 ${pumpDelivered} 次 · 核验触发 ${flows.filter((f) => flowUsesGateOrRetry(f)).length} 次`,
       selected: selectedTopoNode === "pump",
       dimmed: Boolean(focusNodes && !focusNodes.has("pump"))
     });
 
+    const ocSt = getOpencodeStatusPayload(lastStatusData);
+    const ocOnline = ocSt
+      ? (typeof ocSt.available === "boolean"
+        ? ocSt.available
+        : typeof ocSt.ok === "boolean"
+        ? ocSt.ok
+        : typeof ocSt.online === "boolean"
+        ? ocSt.online
+        : null)
+      : null;
+    const ocVerTxt = ocSt && typeof ocSt.version === "string" && ocSt.version.trim()
+      ? (ocSt.version.trim().startsWith("v") ? ocSt.version.trim() : `v${ocSt.version.trim()}`)
+      : "";
+    const ocModelShort = shortModelLabel(
+      (ocSt && (ocSt.model || ocSt.defaultModel)) ||
+      loadedConfig?.workers?.opencode?.model ||
+      loadedConfig?.workers?.opencode?.defaultModel ||
+      OPENCODE_CLI_DEFAULT_MODEL
+    );
+    const ocOnlineTxt = [ocVerTxt || "轻量本地 Agent", ocModelShort].filter(Boolean).join(" · ");
+    const ocErrShort = ocSt && ocSt.error ? formatOpencodeErrorLabel(ocSt.error) : "";
+    const ocOffTxt = ocOnline === false
+      ? `CLI 不可用${ocErrShort ? " · " + ocErrShort : ""}`
+      : (ocModelShort ? `轻量本地 Agent · ${ocModelShort}` : "轻量本地 Agent · CLI");
+
     const workerSpecs = [
-      { id: "gemini", defaultSub: "前端设计 + 审核", online: lastStatusData?.geminiWeb?.online, onlineTxt: "Chrome CDP 在线", offTxt: "CDP 离线" },
-      { id: "doubao", defaultSub: "画图 + 代码分析", online: lastStatusData?.doubao?.online, onlineTxt: "Desktop CDP :9223", offTxt: "豆包 CDP 离线" },
-      { id: "deepseek", defaultSub: "后端 + 全量测试", online: lastStatusData?.bridge?.online, onlineTxt: `DSH Bridge :${lastStatusData?.bridge?.port || 8788}`, offTxt: "DSH 桥离线 (headless)" },
-      { id: "codex", defaultSub: "通用重构兜底", online: null, onlineTxt: "CLI exec 就绪", offTxt: "CLI exec 后台作业" }
+      { id: "gemini", defaultSub: "前端 UI 与代码审核 · 待命", online: lastStatusData?.geminiWeb?.online, onlineTxt: "Chrome CDP 在线", offTxt: "浏览器 CDP 离线" },
+      { id: "doubao", defaultSub: "画图素材、联网调研与文档分析", online: lastStatusData?.doubao?.online, onlineTxt: "桌面端 CDP :9223", offTxt: "桌面 CDP 离线" },
+      { id: "deepseek", defaultSub: "后端开发、终端与全量测试", online: lastStatusData?.bridge?.online, onlineTxt: `DSH 桌面桥 :${lastStatusData?.bridge?.port || 8788}`, offTxt: "DSH 桌面桥离线" },
+      { id: "codex", defaultSub: "通用编码与重构兜底 · 待命", online: null, onlineTxt: "本地 CLI 就绪", offTxt: "本地 CLI 后台执行" },
+      { id: "opencode", defaultSub: "轻量本地 Agent · 多跳侦察与快速验证", online: ocOnline, onlineTxt: ocOnlineTxt, offTxt: ocOffTxt }
     ];
     for (const ws of workerSpecs) {
       const wFlows = flows.filter((f) => flowToTopoNode(f) === ws.id);
@@ -7578,18 +8868,18 @@
         : wRunning.length > 0
         ? `${wRunning.length} 运行`
         : wLeases.length > 0
-        ? "LEASE"
+        ? "租约锁"
         : wFailed.length > 0 && wDelivered.length === 0
         ? `${wFailed.length} 异常`
         : String(wFlows.length);
 
       const sub1 = paused
-        ? "策略已暂停 (paused_by_policy)"
+        ? "策略已暂停派活"
         : wRunning[0]
         ? `执行: ${truncText(wRunning[0].title || wRunning[0].key, 20)}`
         : latest
         ? `最近: ${truncText(latest.title || latest.key, 20)}`
-        : `${ws.defaultSub} · 待命`;
+        : ws.defaultSub;
 
       const connText = ws.online === true ? ws.onlineTxt : ws.online === false ? ws.offTxt : ws.offTxt;
       const sub2 = wLeases.length > 0
@@ -7621,9 +8911,9 @@
     const apiStatus = !apiEnabled ? "idle" : apiRunning ? "running" : apiWarn ? "warn" : apiCfg.configured === false ? "danger" : "ok";
     updateTopoNodeVisual("api", {
       status: apiStatus,
-      pill: !apiEnabled ? "关闭" : apiFlows.length > 0 ? `${apiFlows.length} 次` : apiCfg.configured ? "READY" : "未配Key",
-      sub1: latestGateFlow ? `最近判决: ${describeGate(latestGateFlow).text}` : enabledRoles,
-      sub2: apiCfg.model || loadedConfig?.api?.defaultModel || "opencode-go · 微代理",
+      pill: !apiEnabled ? "已停用" : apiFlows.length > 0 ? `${apiFlows.length} 次` : apiCfg.configured ? "就绪" : "未配Key",
+      sub1: latestGateFlow ? `最近核验: ${describeGate(latestGateFlow).text}` : "低成本单轮侦察、diff 审校与完工核验",
+      sub2: apiCfg.model || loadedConfig?.api?.defaultModel || enabledRoles,
       paused: !apiEnabled,
       selected: selectedTopoNode === "api",
       dimmed: Boolean(focusNodes && !focusNodes.has("api"))
@@ -8367,6 +9657,7 @@
 
   $("#flowRefreshBtn").addEventListener("click", () => {
     void loadFlowSnapshot(true);
+    void loadBoardData(false);
     if (flowSubView === "archive") {
       void loadArchiveData(true);
     }
@@ -8440,11 +9731,863 @@
     }
   }, 1000);
 
+  // ===================== AGENT BLACKBOARD (SHARED BATTLE BOARD) =====================
+  function isBoardEndpointMissing(res) {
+    if (!res || typeof res !== "object") return false;
+    if (res._status === 404) return true;
+    const err = String(res.error || "");
+    return /\b404\b/i.test(err) || /not\s*found/i.test(err);
+  }
+
+  function boardRepoShortName(repoRoot) {
+    const raw = String(repoRoot || "").trim();
+    if (!raw) return "默认仓库";
+    return extractProjectFromPath(raw) || raw;
+  }
+
+  function formatBoardTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return String(ts).slice(0, 16);
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const hhmmss = d.toTimeString().slice(0, 8);
+    if (sameDay) return hhmmss;
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${mm}-${dd} ${hhmmss.slice(0, 5)}`;
+  }
+
+  function normalizeBoardPayload(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const boardsArr = Array.isArray(src.boards) ? src.boards.filter((b) => b && typeof b === "object") : [];
+    const tasks = Array.isArray(src.tasks) ? src.tasks.filter((t) => t && typeof t === "object") : [];
+    const claims = Array.isArray(src.claims) ? src.claims.filter((c) => c && typeof c === "object") : [];
+    const protectedFiles = Array.isArray(src.protectedFiles) ? src.protectedFiles.filter((p) => p && typeof p === "object") : [];
+    const handoff = Array.isArray(src.handoff) ? src.handoff.filter((h) => h && typeof h === "object") : [];
+    const revertAlerts = Array.isArray(src.revertAlerts) ? src.revertAlerts.filter((a) => a && typeof a === "object") : [];
+
+    let hasMessagesSupport = Array.isArray(src.messages) || typeof src.counts?.messages === "number";
+    let messages = [];
+    if (Array.isArray(src.messages)) {
+      messages = src.messages.filter((m) => m && typeof m === "object");
+    } else {
+      for (const b of boardsArr) {
+        if (Array.isArray(b.messages)) {
+          hasMessagesSupport = true;
+          for (const m of b.messages) {
+            if (m && typeof m === "object") {
+              messages.push({ repoRoot: b.repoRoot || "", ...m });
+            }
+          }
+        }
+      }
+    }
+
+    const repoSet = new Set();
+    const addRepo = (r) => {
+      const s = String(r || "").trim();
+      if (s) repoSet.add(s);
+    };
+    if (Array.isArray(src.repos)) {
+      for (const r of src.repos) {
+        if (typeof r === "string") addRepo(r);
+        else if (r && typeof r === "object") addRepo(r.repoRoot || r.root || r.path);
+      }
+    }
+    for (const b of boardsArr) addRepo(b.repoRoot);
+    for (const t of tasks) addRepo(t.repoRoot);
+    for (const c of claims) addRepo(c.repoRoot);
+    for (const p of protectedFiles) addRepo(p.repoRoot);
+    for (const h of handoff) addRepo(h.repoRoot);
+    for (const a of revertAlerts) addRepo(a.repoRoot);
+    for (const m of messages) addRepo(m.repoRoot);
+
+    const repos = Array.from(repoSet);
+    const rawCounts = src.counts && typeof src.counts === "object" ? src.counts : {};
+    const runningCount = typeof rawCounts.running === "number"
+      ? rawCounts.running
+      : tasks.filter((t) => String(t.status || "").toLowerCase() === "running").length;
+    const doneCount = typeof rawCounts.done === "number"
+      ? rawCounts.done
+      : tasks.filter((t) => String(t.status || "").toLowerCase() === "done").length;
+    const failedCount = typeof rawCounts.failed === "number"
+      ? rawCounts.failed
+      : tasks.filter((t) => String(t.status || "").toLowerCase() === "failed").length;
+    const protectedCount = typeof rawCounts.protected === "number" ? rawCounts.protected : protectedFiles.length;
+    const alertsCount = typeof rawCounts.revertAlerts === "number"
+      ? rawCounts.revertAlerts
+      : (typeof rawCounts.alerts === "number" ? rawCounts.alerts : revertAlerts.length);
+    const messagesCount = typeof rawCounts.messages === "number" ? rawCounts.messages : messages.length;
+
+    return {
+      ok: src.ok !== false,
+      loaded: true,
+      apiUnavailable: false,
+      hasMessagesSupport,
+      generatedAt: src.generatedAt || new Date().toISOString(),
+      repos,
+      tasks,
+      claims,
+      protectedFiles,
+      handoff,
+      revertAlerts,
+      messages,
+      counts: {
+        repos: typeof rawCounts.repos === "number" ? Math.max(rawCounts.repos, repos.length) : repos.length,
+        running: runningCount,
+        done: doneCount,
+        failed: failedCount,
+        protected: protectedCount,
+        revertAlerts: alertsCount,
+        messages: messagesCount
+      }
+    };
+  }
+
+  function boardTaskStatusMeta(status) {
+    const s = String(status || "").trim().toLowerCase();
+    if (s === "running" || s === "in_progress" || s === "active") {
+      return { label: "运行中", tone: "accent", cls: "st-running", rank: 0 };
+    }
+    if (s === "failed" || s === "error" || s === "aborted" || s === "timeout") {
+      return { label: s === "timeout" ? "超时" : "异常", tone: "danger", cls: "st-failed", rank: 1 };
+    }
+    if (s === "done" || s === "completed" || s === "ok") {
+      return { label: "已完成", tone: "ok", cls: "st-done", rank: 2 };
+    }
+    return { label: s || "未知", tone: "", cls: "", rank: 3 };
+  }
+
+  function boardRevertReasonLabel(reason) {
+    const raw = String(reason || "").trim();
+    const low = raw.toLowerCase();
+    if (!low || low === "content_reverted" || low === "reverted_to_head") return "内容被意外回滚";
+    if (low === "hash_mismatch" || low === "modified") return "内容偏离保护快照";
+    if (low === "deleted" || low === "missing") return "受保护文件被误删";
+    return raw;
+  }
+
+  function boardMsgKindMeta(kind) {
+    const k = String(kind || "note").trim().toLowerCase();
+    if (k === "contract") return { label: "契约 · contract", tone: "accent", cls: "kind-contract" };
+    if (k === "handoff") return { label: "交接 · handoff", tone: "teal", cls: "kind-handoff" };
+    if (k === "warning") return { label: "告警 · warning", tone: "warn", cls: "kind-warning" };
+    return { label: k === "note" ? "便签 · note" : (k || "便签"), tone: "", cls: "kind-note" };
+  }
+
+  function syncBoardRepoSelect(repos) {
+    const sel = $("#boardMsgRepo");
+    const ctrl = $("#boardMsgControls");
+    if (!sel || !ctrl) return;
+    const prevVal = sel.value;
+    if (repos.length <= 1) {
+      sel.style.display = "none";
+      ctrl.classList.add("no-repo");
+      sel.innerHTML = "";
+      if (repos.length === 1) {
+        const opt = document.createElement("option");
+        opt.value = repos[0];
+        opt.textContent = boardRepoShortName(repos[0]);
+        sel.appendChild(opt);
+        sel.value = repos[0];
+      }
+      return;
+    }
+    sel.style.display = "";
+    ctrl.classList.remove("no-repo");
+    const nextVals = repos.slice();
+    const curVals = Array.from(sel.options).map((o) => o.value);
+    if (JSON.stringify(nextVals) !== JSON.stringify(curVals)) {
+      sel.innerHTML = "";
+      for (const r of repos) {
+        const opt = document.createElement("option");
+        opt.value = r;
+        opt.textContent = boardRepoShortName(r);
+        opt.title = r;
+        sel.appendChild(opt);
+      }
+    }
+    if (selectedBoardRepo !== "all" && repos.includes(selectedBoardRepo)) {
+      sel.value = selectedBoardRepo;
+    } else if (prevVal && repos.includes(prevVal)) {
+      sel.value = prevVal;
+    } else if (repos.length > 0) {
+      sel.value = repos[0];
+    }
+  }
+
+  function renderBoardView(force = false) {
+    const b = boardData;
+    const counts = b.counts || {};
+
+    if (selectedBoardRepo !== "all" && !b.repos.includes(selectedBoardRepo)) {
+      selectedBoardRepo = "all";
+    }
+
+    // 1) Header count badges & action buttons
+    const runBadge = $("#boardBadgeRunning");
+    const protBadge = $("#boardBadgeProtected");
+    const alertBadge = $("#boardBadgeAlerts");
+    const msgBadge = $("#boardBadgeMessages");
+
+    const nRun = Number(counts.running) || 0;
+    const nProt = Number(counts.protected) || 0;
+    const nAlerts = Number(counts.revertAlerts) || 0;
+    const nMsgs = Number(counts.messages) || 0;
+
+    runBadge.textContent = `运行中 ${nRun}`;
+    runBadge.className = nRun > 0 ? "badge accent" : "badge";
+
+    protBadge.textContent = `受保护文件 ${nProt}`;
+    protBadge.className = nProt > 0 ? "badge teal" : "badge";
+
+    alertBadge.textContent = `回滚告警 ${nAlerts}`;
+    alertBadge.className = nAlerts > 0 ? "badge danger" : "badge";
+
+    if (b.loaded && !b.hasMessagesSupport && nMsgs === 0) {
+      msgBadge.textContent = "代理留言 待启用";
+      msgBadge.className = "badge";
+    } else {
+      msgBadge.textContent = `代理留言 ${nMsgs}`;
+      msgBadge.className = nMsgs > 0 ? "badge purple" : "badge";
+    }
+
+    const pruneBtn = $("#boardPruneBtn");
+    if (pruneBtn) {
+      pruneBtn.disabled = boardPruneBusy || b.apiUnavailable;
+      pruneBtn.textContent = boardPruneBusy ? "清理中..." : "清理已完成";
+    }
+    const restoreAllBtn = $("#boardRestoreAllBtn");
+    if (restoreAllBtn) {
+      restoreAllBtn.disabled = boardRestoreAllBusy;
+      restoreAllBtn.textContent = boardRestoreAllBusy ? "恢复中..." : "一键无损恢复";
+    }
+
+    const updEl = $("#boardUpdatedText");
+    if (updEl) {
+      if (b.apiUnavailable) {
+        updEl.textContent = "作战板接口暂未启用（HTTP 404）";
+      } else if (b.loaded) {
+        updEl.textContent = `${b.repos.length} 个仓库 · 更新于 ${formatBoardTime(b.generatedAt) || "刚刚"}`;
+      } else {
+        updEl.textContent = "正在同步...";
+      }
+    }
+
+    syncBoardRepoSelect(b.repos);
+
+    const renderSig = JSON.stringify({
+      loaded: b.loaded,
+      unavail: b.apiUnavailable,
+      hasMsg: b.hasMessagesSupport,
+      selectedBoardRepo,
+      repos: b.repos,
+      tasks: b.tasks,
+      claims: b.claims,
+      protectedFiles: b.protectedFiles,
+      handoff: b.handoff,
+      revertAlerts: b.revertAlerts,
+      messages: b.messages,
+      restoring: Array.from(restoringBoardKeys).sort(),
+      restoreAllBusy: boardRestoreAllBusy,
+      expandedProt: Array.from(expandedBoardProtectedRepos).sort()
+    });
+    if (!force && renderSig === lastBoardRenderSig) return;
+    lastBoardRenderSig = renderSig;
+
+    // 2) Repo Filter Pills (only when >= 2 repos)
+    const pillsEl = $("#boardRepoPills");
+    if (pillsEl) {
+      if (b.repos.length >= 2) {
+        const pillsHtml = [
+          `<button type="button" class="board-repo-pill${selectedBoardRepo === "all" ? " active" : ""}" role="tab" aria-selected="${selectedBoardRepo === "all" ? "true" : "false"}" data-board-repo="all">全部仓库 (${b.repos.length})</button>`,
+          ...b.repos.map((r) => {
+            const active = selectedBoardRepo === r;
+            const shortName = boardRepoShortName(r);
+            return `<button type="button" class="board-repo-pill${active ? " active" : ""}" role="tab" aria-selected="${active ? "true" : "false"}" data-board-repo="${escHtml(r)}" title="${escHtml(r)}">${escHtml(shortName)}</button>`;
+          })
+        ].join("");
+        pillsEl.innerHTML = pillsHtml;
+      } else {
+        pillsEl.innerHTML = b.repos.length === 1
+          ? `<span class="badge" title="${escHtml(b.repos[0])}">仓库: ${escHtml(boardRepoShortName(b.repos[0]))}</span>`
+          : "";
+      }
+    }
+
+    const matchRepo = (itemRepo) => {
+      if (selectedBoardRepo === "all") return true;
+      return String(itemRepo || "").trim() === selectedBoardRepo;
+    };
+
+    // 3) Revert Alert Banner
+    const visibleAlerts = b.revertAlerts.filter((a) => matchRepo(a.repoRoot));
+    const revertBanner = $("#boardRevertBanner");
+    const revertTitle = $("#boardRevertTitle");
+    const revertList = $("#boardRevertList");
+    if (revertBanner && revertTitle && revertList) {
+      if (visibleAlerts.length > 0) {
+        revertBanner.classList.add("show");
+        revertTitle.textContent = `⚠ 检测到 ${visibleAlerts.length} 个受保护脏文件被异常回滚或覆盖`;
+        revertList.innerHTML = visibleAlerts.map((a) => {
+          const rRoot = String(a.repoRoot || "").trim();
+          const rPath = String(a.path || "").trim();
+          const lockKey = `${rRoot}::${rPath}`;
+          const busy = restoringBoardKeys.has(lockKey) || boardRestoreAllBusy;
+          const rawReason = String(a.reason || "content_reverted").trim();
+          const reasonLabel = boardRevertReasonLabel(rawReason);
+          return (
+            `<div class="board-revert-item">` +
+              `<div class="board-revert-item-info">` +
+                `<span class="board-revert-path" title="${escHtml(rPath)}">${escHtml(rPath || "未知文件")}</span>` +
+                `<div class="board-revert-meta">` +
+                  (rRoot ? `<span>${escHtml(boardRepoShortName(rRoot))}</span>` : "") +
+                  `<span class="badge danger" title="${escHtml(rawReason)}">${escHtml(reasonLabel)}</span>` +
+                  (a.ownerWorker ? `<span>归属: ${escHtml(workerDisplayName(a.ownerWorker))}</span>` : "") +
+                `</div>` +
+              `</div>` +
+              `<button type="button" class="btn xs danger" data-board-restore-repo="${escHtml(rRoot)}" data-board-restore-path="${escHtml(rPath)}"${busy ? " disabled" : ""}>${busy ? "恢复中..." : "无损恢复"}</button>` +
+            `</div>`
+          );
+        }).join("");
+      } else {
+        revertBanner.classList.remove("show");
+        revertList.innerHTML = "";
+      }
+    }
+
+    // 4) Per-Repo Tasks, Claims, Handoff & Protected Files
+    const reposContainer = $("#boardReposContainer");
+    if (reposContainer) {
+      if (b.apiUnavailable) {
+        reposContainer.innerHTML =
+          `<div class="board-empty-box">` +
+            `<div class="board-empty-title">共享作战板接口未启用（HTTP 404）</div>` +
+            `<div class="board-empty-desc">请重载设置侧边栏服务后点击「刷新」重试，其余实时流与设置功能不受影响。</div>` +
+          `</div>`;
+      } else if (!b.loaded) {
+        reposContainer.innerHTML =
+          `<div class="board-empty-box">` +
+            `<div class="board-empty-title">正在同步共享作战板...</div>` +
+            `<div class="board-empty-desc">聚合各仓库的任务分工、文件边界认领（Claims）与受保护脏文件快照。</div>` +
+          `</div>`;
+      } else {
+        const displayRepos = selectedBoardRepo === "all" ? b.repos : b.repos.filter((r) => r === selectedBoardRepo);
+        if (!displayRepos.length && !b.tasks.length && !b.protectedFiles.length && !b.claims.length && !b.handoff.length) {
+          reposContainer.innerHTML =
+            `<div class="board-empty-box">` +
+              `<div class="board-empty-title">暂无活跃协作记录</div>` +
+              `<div class="board-empty-desc">主控派发多代理任务、声明文件边界认领或开启脏文件快照保护后，将在此按仓库实时呈现。</div>` +
+            `</div>`;
+        } else {
+          const repoKeys = displayRepos.length ? displayRepos : [""];
+          reposContainer.innerHTML = repoKeys.map((repoRoot) => {
+            const matchThis = (itemRepo) => {
+              if (!repoRoot) return !String(itemRepo || "").trim();
+              return String(itemRepo || "").trim() === repoRoot;
+            };
+
+            const rTasks = b.tasks
+              .filter((t) => matchThis(t.repoRoot))
+              .slice()
+              .sort((x, y) => {
+                const rx = boardTaskStatusMeta(x.status).rank;
+                const ry = boardTaskStatusMeta(y.status).rank;
+                if (rx !== ry) return rx - ry;
+                return (Date.parse(String(y.startedAt || "")) || 0) - (Date.parse(String(x.startedAt || "")) || 0);
+              });
+            const rClaims = b.claims.filter((c) => matchThis(c.repoRoot));
+            const rHandoffs = b.handoff.filter((h) => matchThis(h.repoRoot));
+            const rProtected = b.protectedFiles.filter((p) => matchThis(p.repoRoot));
+            const rAlerts = b.revertAlerts.filter((a) => matchThis(a.repoRoot));
+
+            const rRunCount = rTasks.filter((t) => boardTaskStatusMeta(t.status).rank === 0).length;
+            const rClaimPathsCount = new Set([
+              ...rClaims.flatMap((c) => Array.isArray(c.paths) ? c.paths : []),
+              ...rTasks.flatMap((t) => Array.isArray(t.claims) ? t.claims : [])
+            ]).size;
+
+            const shownHandoffKeys = new Set();
+            const shownClaimWorkers = new Set();
+
+            const tasksHtml = rTasks.length
+              ? `<div class="board-task-list">${rTasks.slice(0, 12).map((t) => {
+                  const stMeta = boardTaskStatusMeta(t.status);
+                  const wName = workerDisplayName(t.worker);
+                  const jId = String(t.jobId || t.taskId || "").trim();
+                  const tClaims = Array.isArray(t.claims) && t.claims.length
+                    ? t.claims
+                    : rClaims
+                        .filter((c) => (jId && (c.jobId === jId || c.taskId === jId)) || (!jId && c.worker === t.worker))
+                        .flatMap((c) => Array.isArray(c.paths) ? c.paths : []);
+                  const uniquePaths = Array.from(new Set(tClaims.map((p) => String(p || "").trim()).filter(Boolean)));
+                  if (uniquePaths.length && t.worker) shownClaimWorkers.add(`${t.worker}|${jId}`);
+
+                  const matchedHandoff = rHandoffs.find((h) => (jId && (h.jobId === jId || h.taskId === jId)) || (h.worker === t.worker && h.title === t.title));
+                  const handoffNote = String(t.handoff || matchedHandoff?.note || matchedHandoff?.handoff || "").trim();
+                  if (handoffNote) {
+                    shownHandoffKeys.add(`${t.worker || ""}|${jId}|${handoffNote}`);
+                  }
+
+                  const timeTxt = formatBoardTime(t.startedAt);
+                  return (
+                    `<div class="board-task-item ${stMeta.cls}">` +
+                      `<div class="board-task-top">` +
+                        `<div class="board-task-left">` +
+                          `<span class="badge ${stMeta.tone}">${escHtml(stMeta.label)}</span>` +
+                          `<span class="badge accent">${escHtml(wName)}</span>` +
+                          `<span class="board-task-title">${escHtml(t.title || jId || "未命名任务")}</span>` +
+                        `</div>` +
+                        `<div class="board-task-meta">` +
+                          (jId ? `<span title="${escHtml(jId)}">${escHtml(shortId(jId, 8))}</span>` : "") +
+                          (timeTxt ? `<span>${escHtml(timeTxt)}</span>` : "") +
+                        `</div>` +
+                      `</div>` +
+                      (uniquePaths.length
+                        ? `<div class="board-claims-row">` +
+                            `<span class="board-claims-lbl" title="文件边界认领（Claims）· 防多代理互踩">文件边界认领（Claims）:</span>` +
+                            uniquePaths.map((p) => `<span class="board-path-chip" title="${escHtml(p)}">${escHtml(p)}</span>`).join("") +
+                          `</div>`
+                        : "") +
+                      (handoffNote
+                        ? `<div class="board-handoff-box">` +
+                            `<span class="board-handoff-tag" title="Handoff · 上下游代理交接便签">交接便签</span>` +
+                            `<span>${escHtml(handoffNote)}</span>` +
+                          `</div>`
+                        : "") +
+                    `</div>`
+                  );
+                }).join("")}</div>`
+              : `<div class="field-hint">该仓库暂无运行中或近期任务记录。</div>`;
+
+            // Extra standalone claims not covered by task rows
+            const extraClaims = rClaims.filter((c) => {
+              const paths = Array.isArray(c.paths) ? c.paths.filter(Boolean) : [];
+              if (!paths.length) return false;
+              const jId = String(c.jobId || c.taskId || "").trim();
+              return !shownClaimWorkers.has(`${c.worker || ""}|${jId}`);
+            });
+            const extraClaimsHtml = extraClaims.length
+              ? `<div class="board-task-list">` +
+                  `<div class="board-claims-lbl">文件边界认领（Claims）· 防多代理互踩</div>` +
+                  extraClaims.map((c) => {
+                    const stMeta = boardTaskStatusMeta(c.status);
+                    const paths = Array.isArray(c.paths) ? c.paths.filter(Boolean) : [];
+                    return (
+                      `<div class="board-claims-row">` +
+                        `<span class="badge ${stMeta.tone}">${escHtml(workerDisplayName(c.worker))} · ${escHtml(stMeta.label)}</span>` +
+                        paths.map((p) => `<span class="board-path-chip" title="${escHtml(p)}">${escHtml(p)}</span>`).join("") +
+                      `</div>`
+                    );
+                  }).join("") +
+                `</div>`
+              : "";
+
+            // Extra standalone handoffs not already shown inside tasks
+            const extraHandoffs = rHandoffs.filter((h) => {
+              const note = String(h.note || h.handoff || h.text || "").trim();
+              if (!note) return false;
+              const jId = String(h.jobId || h.taskId || "").trim();
+              return !shownHandoffKeys.has(`${h.worker || ""}|${jId}|${note}`);
+            });
+            const extraHandoffsHtml = extraHandoffs.length
+              ? `<div class="board-task-list">${extraHandoffs.map((h) => {
+                  const note = String(h.note || h.handoff || h.text || "").trim();
+                  return (
+                    `<div class="board-handoff-box">` +
+                      `<span class="board-handoff-tag" title="Handoff · 代理交接便签">交接 · ${escHtml(workerDisplayName(h.worker || "代理"))}</span>` +
+                      `<span>${escHtml(note)}</span>` +
+                    `</div>`
+                  );
+                }).join("")}</div>`
+              : "";
+
+            // Protected dirty files collapsible drawer
+            const protKey = repoRoot || "__default__";
+            const protOpen = expandedBoardProtectedRepos.has(protKey);
+            const protectedHtml = rProtected.length
+              ? `<details class="prompt-details" data-board-prot-repo="${escHtml(protKey)}"${protOpen ? " open" : ""}>` +
+                  `<summary class="prompt-summary">` +
+                    `<span class="prompt-summary-left">` +
+                      `<span class="prompt-chevron" aria-hidden="true">▸</span>` +
+                      `<span class="prompt-summary-text">受保护脏文件 · 自动快照防误回滚</span>` +
+                    `</span>` +
+                    `<span class="badge teal">${rProtected.length} 个快照</span>` +
+                  `</summary>` +
+                  `<div class="prompt-details-body">` +
+                    `<div class="board-protected-list">${rProtected.map((pf) => {
+                      const pPath = String(pf.path || "").trim();
+                      const lockKey = `${repoRoot}::${pPath}`;
+                      const busy = restoringBoardKeys.has(lockKey) || boardRestoreAllBusy;
+                      return (
+                        `<div class="board-protected-row">` +
+                          `<div class="board-protected-info">` +
+                            `<span class="board-protected-path" title="${escHtml(pPath)}">${escHtml(pPath)}</span>` +
+                            (pf.ownerWorker ? `<span class="badge">${escHtml(workerDisplayName(pf.ownerWorker))}</span>` : "") +
+                          `</div>` +
+                          `<button type="button" class="btn xs ghost" data-board-restore-repo="${escHtml(repoRoot)}" data-board-restore-path="${escHtml(pPath)}" title="从自动防回滚快照无损还原此文件"${busy ? " disabled" : ""}>${busy ? "恢复中..." : "恢复快照"}</button>` +
+                        `</div>`
+                      );
+                    }).join("")}</div>` +
+                  `</div>` +
+                `</details>`
+              : "";
+
+            return (
+              `<div class="sub-panel board-repo-panel">` +
+                `<div class="board-repo-head">` +
+                  `<div class="board-repo-title-wrap">` +
+                    `<span class="board-repo-name">${escHtml(boardRepoShortName(repoRoot))}</span>` +
+                    (repoRoot ? `<span class="board-repo-root" title="${escHtml(repoRoot)}">${escHtml(repoRoot)}</span>` : "") +
+                  `</div>` +
+                  `<div class="board-repo-counts">` +
+                    (rRunCount > 0 ? `<span class="badge accent">${rRunCount} 运行中</span>` : `<span class="badge">${rTasks.length} 任务</span>`) +
+                    (rClaimPathsCount > 0 ? `<span class="badge">${rClaimPathsCount} 认领文件</span>` : "") +
+                    (rAlerts.length > 0 ? `<span class="badge danger">${rAlerts.length} 告警</span>` : "") +
+                  `</div>` +
+                `</div>` +
+                tasksHtml +
+                extraClaimsHtml +
+                extraHandoffsHtml +
+                protectedHtml +
+              `</div>`
+            );
+          }).join("");
+        }
+      }
+    }
+
+    // 5) Agent Inter-Communication Messages Channel
+    const msgListEl = $("#boardMsgList");
+    const msgStatusBadge = $("#boardMsgStatusBadge");
+    if (msgListEl && msgStatusBadge) {
+      const visibleMessages = b.messages
+        .filter((m) => !m.repoRoot || matchRepo(m.repoRoot))
+        .slice()
+        .sort((x, y) => (Date.parse(String(y.createdAt || "")) || 0) - (Date.parse(String(x.createdAt || "")) || 0));
+
+      if (b.apiUnavailable) {
+        msgStatusBadge.textContent = "接口未启用";
+        msgStatusBadge.className = "badge";
+        msgListEl.innerHTML = `<div class="board-msg-empty">共享作战板后端暂未就绪，留言通道等待连接。</div>`;
+      } else if (!b.loaded) {
+        msgStatusBadge.textContent = "加载中";
+        msgStatusBadge.className = "badge";
+        msgListEl.innerHTML = `<div class="board-msg-empty">正在读取代理间留言...</div>`;
+      } else if (!b.hasMessagesSupport && visibleMessages.length === 0) {
+        msgStatusBadge.textContent = "待后端启用";
+        msgStatusBadge.className = "badge";
+        msgListEl.innerHTML = `<div class="board-msg-empty">后端暂未启用留言通道（messages 接口上线后自动同步），作战板其余功能正常可用。</div>`;
+      } else if (visibleMessages.length === 0) {
+        msgStatusBadge.textContent = "0 条";
+        msgStatusBadge.className = "badge";
+        msgListEl.innerHTML = `<div class="board-msg-empty">暂无代理间留言，可在下方发送接口契约、交接说明或风险告警。</div>`;
+      } else {
+        msgStatusBadge.textContent = `${visibleMessages.length} 条`;
+        msgStatusBadge.className = "badge purple";
+        msgListEl.innerHTML = visibleMessages.slice(0, 40).map((m) => {
+          const km = boardMsgKindMeta(m.kind);
+          const fromLabel = workerDisplayName(m.from || "commander");
+          const toRaw = String(m.to || "*").trim();
+          const toLabel = toRaw === "*" ? "全体 (*)" : workerDisplayName(toRaw);
+          const timeTxt = formatBoardTime(m.createdAt);
+          const repoTag = m.repoRoot && b.repos.length >= 2
+            ? `<span class="badge" title="${escHtml(m.repoRoot)}">${escHtml(boardRepoShortName(m.repoRoot))}</span>`
+            : "";
+          return (
+            `<div class="board-msg-item ${km.cls}">` +
+              `<div class="board-msg-head">` +
+                `<div class="board-msg-route">` +
+                  `<span class="badge ${km.tone}">${escHtml(km.label)}</span>` +
+                  `<span>${escHtml(fromLabel)}</span>` +
+                  `<span class="board-msg-arrow">→</span>` +
+                  `<span>${escHtml(toLabel)}</span>` +
+                  repoTag +
+                `</div>` +
+                (timeTxt ? `<span class="board-msg-time">${escHtml(timeTxt)}</span>` : "") +
+              `</div>` +
+              `<div class="board-msg-text">${escHtml(m.text || "")}</div>` +
+            `</div>`
+          );
+        }).join("");
+      }
+    }
+  }
+
+  async function loadBoardData(manual = false) {
+    if (boardLoading) return false;
+    boardLoading = true;
+    const icon = $("#boardRefreshIcon");
+    const btn = $("#boardRefreshBtn");
+    if (manual && icon) icon.classList.add("spin");
+    if (manual && btn) btn.disabled = true;
+    try {
+      const data = await fetchJson("/api/board");
+      if (isBoardEndpointMissing(data)) {
+        boardData = {
+          ...boardData,
+          loaded: true,
+          apiUnavailable: true
+        };
+        renderBoardView(true);
+        if (manual) showToast("作战板接口尚未启用（HTTP 404）", "warn");
+        return false;
+      }
+      if (!data || data.ok === false) {
+        throw new Error(data?.error || "读取共享作战板失败");
+      }
+      boardData = normalizeBoardPayload(data);
+      renderBoardView(false);
+      if (manual) showToast("共享作战板已刷新", "ok");
+      return true;
+    } catch (err) {
+      if (!boardData.loaded) {
+        boardData = { ...boardData, loaded: true };
+        renderBoardView(true);
+      }
+      if (manual) showToast("作战板刷新失败：" + (err.message || "网络异常"), "err");
+      return false;
+    } finally {
+      boardLoading = false;
+      if (icon) icon.classList.remove("spin");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function restoreBoardFiles({ repoRoot = "", path = "", all = false } = {}) {
+    const cleanRepo = String(repoRoot || "").trim();
+    const cleanPath = String(path || "").trim();
+    const isAll = Boolean(all) || !cleanPath;
+    const lockKey = `${cleanRepo}::${cleanPath}`;
+
+    if (isAll) {
+      if (boardRestoreAllBusy) return;
+      boardRestoreAllBusy = true;
+    } else {
+      if (restoringBoardKeys.has(lockKey)) return;
+      restoringBoardKeys.add(lockKey);
+    }
+    renderBoardView(true);
+
+    try {
+      const payload = {};
+      if (cleanRepo) payload.repoRoot = cleanRepo;
+      if (cleanPath) payload.path = cleanPath;
+      if (isAll) payload.all = true;
+
+      const data = await fetchJson("/api/board/restore", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (isBoardEndpointMissing(data)) {
+        showToast("无损恢复接口暂未启用（HTTP 404）", "warn");
+        return;
+      }
+      const restoredArr = Array.isArray(data?.restored) ? data.restored : [];
+      const failedArr = Array.isArray(data?.failed) ? data.failed : [];
+      if (data && data.board && typeof data.board === "object") {
+        boardData = normalizeBoardPayload(data.board);
+      } else {
+        await loadBoardData(false);
+      }
+      if (data && data.ok === false && restoredArr.length === 0) {
+        const firstReason = failedArr[0]?.reason || data.error || "恢复失败";
+        throw new Error(firstReason);
+      }
+      if (failedArr.length > 0) {
+        showToast(`已恢复 ${restoredArr.length} 个文件，${failedArr.length} 个失败`, "warn");
+      } else if (restoredArr.length > 0) {
+        showToast(`已无损恢复 ${restoredArr.length} 个受保护文件`, "ok");
+      } else {
+        showToast("当前没有需要恢复的被回滚文件", "ok");
+      }
+    } catch (err) {
+      showToast("无损恢复失败：" + (err.message || "未知错误"), "err");
+    } finally {
+      if (isAll) boardRestoreAllBusy = false;
+      else restoringBoardKeys.delete(lockKey);
+      renderBoardView(true);
+    }
+  }
+
+  async function pruneBoardRecords() {
+    if (boardPruneBusy) return;
+    boardPruneBusy = true;
+    renderBoardView(true);
+    try {
+      const payload = {};
+      if (selectedBoardRepo !== "all") payload.repoRoot = selectedBoardRepo;
+      const data = await fetchJson("/api/board/prune", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (isBoardEndpointMissing(data)) {
+        showToast("清理接口暂未启用（HTTP 404）", "warn");
+        return;
+      }
+      if (!data || data.ok === false) {
+        throw new Error(data?.error || "清理失败");
+      }
+      if (data.board && typeof data.board === "object") {
+        boardData = normalizeBoardPayload(data.board);
+      } else {
+        await loadBoardData(false);
+      }
+      const nPruned = Number(data.prunedTasks) || 0;
+      showToast(nPruned > 0 ? `已清理 ${nPruned} 条已完成记录` : "已完成记录已是最简状态", "ok");
+    } catch (err) {
+      showToast("清理失败：" + (err.message || "未知错误"), "err");
+    } finally {
+      boardPruneBusy = false;
+      renderBoardView(true);
+    }
+  }
+
+  async function sendBoardMessage() {
+    if (boardMsgSending) return;
+    const inputEl = $("#boardMsgInput");
+    const text = String(inputEl?.value || "").trim();
+    if (!text) {
+      showToast("请先输入留言内容", "warn");
+      if (inputEl) inputEl.focus();
+      return;
+    }
+    const to = ($("#boardMsgTo")?.value || "*").trim() || "*";
+    const kind = ($("#boardMsgKind")?.value || "note").trim() || "note";
+    const repoSelVal = ($("#boardMsgRepo")?.value || "").trim();
+    const repoRoot = repoSelVal || (selectedBoardRepo !== "all" ? selectedBoardRepo : (boardData.repos[0] || ""));
+
+    boardMsgSending = true;
+    const sendBtn = $("#boardMsgSendBtn");
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "发送中...";
+    }
+    try {
+      const payload = {
+        ...(repoRoot ? { repoRoot } : {}),
+        from: "commander",
+        to,
+        kind,
+        text
+      };
+      const data = await fetchJson("/api/board/message", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (isBoardEndpointMissing(data)) {
+        showToast("后端留言接口尚未就绪（HTTP 404），待后端同步完成后重试", "warn");
+        return;
+      }
+      if (!data || data.ok === false) {
+        throw new Error(data?.error || "发送留言失败");
+      }
+      if (inputEl) inputEl.value = "";
+      if (data.board && typeof data.board === "object") {
+        boardData = normalizeBoardPayload(data.board);
+      } else if (data.message && typeof data.message === "object") {
+        boardData = {
+          ...boardData,
+          hasMessagesSupport: true,
+          messages: [data.message, ...boardData.messages],
+          counts: {
+            ...boardData.counts,
+            messages: (Number(boardData.counts?.messages) || 0) + 1
+          }
+        };
+      } else {
+        await loadBoardData(false);
+      }
+      renderBoardView(true);
+      showToast("已发布协作留言", "ok");
+    } catch (err) {
+      showToast("发送失败：" + (err.message || "网络异常"), "err");
+    } finally {
+      boardMsgSending = false;
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "发送";
+      }
+    }
+  }
+
+  $("#boardRefreshBtn").addEventListener("click", () => {
+    void loadBoardData(true);
+  });
+  $("#boardPruneBtn").addEventListener("click", () => {
+    void pruneBoardRecords();
+  });
+  $("#boardRestoreAllBtn").addEventListener("click", () => {
+    void restoreBoardFiles({
+      repoRoot: selectedBoardRepo !== "all" ? selectedBoardRepo : "",
+      all: true
+    });
+  });
+  $("#boardRepoPills").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-board-repo]");
+    if (!btn) return;
+    const nextRepo = btn.dataset.boardRepo || "all";
+    if (nextRepo === selectedBoardRepo) return;
+    selectedBoardRepo = nextRepo;
+    renderBoardView(true);
+  });
+  $("#boardRevertList").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-board-restore-path]");
+    if (!btn) return;
+    void restoreBoardFiles({
+      repoRoot: btn.dataset.boardRestoreRepo || "",
+      path: btn.dataset.boardRestorePath || "",
+      all: false
+    });
+  });
+  $("#boardReposContainer").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-board-restore-path]");
+    if (!btn) return;
+    e.stopPropagation();
+    void restoreBoardFiles({
+      repoRoot: btn.dataset.boardRestoreRepo || "",
+      path: btn.dataset.boardRestorePath || "",
+      all: false
+    });
+  });
+  $("#boardReposContainer").addEventListener("toggle", (e) => {
+    const detailsEl = e.target;
+    if (!detailsEl || detailsEl.tagName !== "DETAILS") return;
+    const key = detailsEl.getAttribute("data-board-prot-repo");
+    if (!key) return;
+    if (detailsEl.open) expandedBoardProtectedRepos.add(key);
+    else expandedBoardProtectedRepos.delete(key);
+  }, true);
+  $("#boardMsgForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    void sendBoardMessage();
+  });
+
+  function startBoardPolling() {
+    if (boardPollTimer) return;
+    boardPollTimer = setInterval(() => {
+      if (activeMainTab === "flow" && !flowPaused && !boardLoading) {
+        void loadBoardData(false);
+      }
+    }, 8000);
+  }
+  function stopBoardPolling() {
+    if (boardPollTimer) {
+      clearInterval(boardPollTimer);
+      boardPollTimer = null;
+    }
+  }
+
   // ===================== ACTION BINDINGS =====================
   $("#refreshBtn").addEventListener("click", () => refreshAll(true));
   $("#retryLoadBtn").addEventListener("click", () => refreshAll(false));
   $("#saveBtn").addEventListener("click", saveConfig);
   $("#resetBtn").addEventListener("click", () => {
+    clearOpencodeAdvError();
     applyConfigToForm(loadedConfig);
     showToast("已还原为上次保存的配置");
   });
@@ -8465,6 +10608,7 @@
   window.addEventListener("beforeunload", (e) => {
     closeFlowEventSource();
     stopFlowPolling();
+    stopBoardPolling();
     clearSseRetryTimer();
     if (isDirty()) {
       e.preventDefault();
@@ -8480,12 +10624,15 @@
   renderModelChips();
   updateFlowConnUi();
   updateArchiveControlsUi();
+  renderBoardView(true);
   renderSupervisorBar(getScopedFlowData());
   renderTopologyView(true);
   refreshAll(false);
   void loadFlowSnapshot(false);
   void loadArchiveData(true);
+  void loadBoardData(false);
   connectFlowStream();
+  startBoardPolling();
 })();
 </script>
 </body>
