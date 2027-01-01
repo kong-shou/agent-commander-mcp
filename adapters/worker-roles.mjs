@@ -9,20 +9,32 @@ export const WORKER_PROFILES = {
   deepseek: {
     label: "DeepSeek 助手 (dsh)",
     short: "dsh",
-    role: "写后端代码 + 全量测试",
-    duties: ["后端接口、服务与数据层实现", "脚本/自动化", "编写并跑全量测试与回归"],
+    role: "B 站视频/深度联动 + DSH 专属插件按需调用",
+    duties: [
+      "B 站视频处理与深度联动（dsh-bili-whale / dsh-bili-dm 等）",
+      "按需调用 DSH 专属插件（Blender 3D、无水印出图等）",
+      "不再承担常规后端开发与测试（保留完整调用能力）",
+    ],
   },
   "gemini-web": {
     label: "Gemini（网页版）",
     short: "Gemini",
-    role: "前端设计与代码审核",
-    duties: ["前端页面设计、布局与交互实现", "UI 细节打磨", "代码审核与评审意见"],
+    role: "前端 UI 视觉设计与页面实现 + 复杂架构攻坚 + 代码终审",
+    duties: [
+      "前端 UI 视觉设计、布局与交互实现",
+      "复杂架构攻坚与关键方案落地",
+      "代码终审与最终质量把关",
+    ],
   },
   doubao: {
     label: "豆包",
     short: "豆包",
-    role: "画图 + 分析代码",
-    duties: ["画图、配图、图像处理与创意草图", "阅读代码做逻辑/问题分析", "把分析写成要点清单"],
+    role: "画图/配图/图像处理 + 外部大代码库深度分析与联网调研",
+    duties: [
+      "画图、配图、图像处理与创意草图",
+      "免费深度读取外部大代码库并输出分析清单",
+      "联网调研与资料汇总",
+    ],
   },
   codex: {
     label: "Codex 助手",
@@ -33,11 +45,12 @@ export const WORKER_PROFILES = {
   opencode: {
     label: "OpenCode CLI",
     short: "OpenCode",
-    role: "轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析",
+    role: "日常本地开发绝对主力：后端开发、API/CLI/脚本、修 Bug、全量单元测试、跨目录运维安装、代码体检与提交",
     duties: [
-      "多跳只读侦察与代码定位",
-      "小改动实现与快速验证",
-      "本地代码分析（轻量、低成本任务）",
+      "后端开发与数据层实现、API/CLI/脚本编写",
+      "修 Bug 与编写/跑通全量单元测试",
+      "跨目录运维安装、代码体检与 git 提交",
+      "多跳只读侦察、小改验证与本地代码分析",
     ],
   },
 };
@@ -55,13 +68,9 @@ export function workerProfile(name) {
 
 /** Compact routing table for INSTRUCTIONS / rules. */
 export const ROUTING_TABLE = [
-  { worker: "doubao", label: "豆包", role: "画图、配图/图像处理 + 代码分析" },
-  { worker: "deepseek", label: "DeepSeek (dsh)", role: "写后端代码 + 全量测试" },
-  { worker: "gemini-web", label: "Gemini（网页版）", role: "前端设计与前端实现 + 代码审核" },
+  { worker: "opencode", label: "OpenCode CLI", role: "日常本地开发绝对主力：后端开发、API/CLI/脚本、修 Bug、全量单元测试、跨目录运维安装、代码体检与提交" },
+  { worker: "gemini-web", label: "Gemini（网页版）", role: "前端 UI 视觉设计与页面实现 + 复杂架构攻坚 + 代码终审" },
+  { worker: "doubao", label: "豆包", role: "画图/配图/图像处理 + 外部大代码库深度分析与联网调研" },
+  { worker: "deepseek", label: "DeepSeek (dsh)", role: "B 站视频/深度联动（dsh-bili-whale / dsh-bili-dm 等）+ DSH 专属插件按需调用" },
   { worker: "codex", label: "Codex", role: "通用编码、重构、命令行杂项（兜底）" },
-  {
-    worker: "opencode",
-    label: "OpenCode CLI",
-    role: "轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析",
-  },
 ];

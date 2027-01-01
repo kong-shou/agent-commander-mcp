@@ -10,7 +10,7 @@ Zero-dependency unified local stdio MCP server for orchestrating multiple AI har
 | `doubao` | Doubao Desktop CDP (`9223` default) | Start Doubao with `"D:\Doubao\app\Doubao.exe" --remote-debugging-port=9223` (or set `DOUBAO_WS_URL`). Supports projects/workspaces bound to local folders, new task/chat conversations, conversation switching, and compact status (`sessionId` / `workspaceId` / `inWorkspace`). `worker_send` defaults to a fresh task chat (`newChat=true`, `chatMode="task"`) so the user's open chat is not polluted. Completion notices carry text output (`lastResponseTail`); generated images stay in the Doubao conversation (no image export yet). |
 | `deepseek` | DSH desktop bridge (`dsh-commander-bridge` plugin), `dsh headless` fallback | Preferred: drives the running DeepSeek Harness desktop app (same profile/models/plugins) through a loopback HTTP bridge — visible DSH sessions, model switching (including `provider/model` shorthand), workspaces, slash commands, subagent settings. Falls back to `dsh headless "<prompt>"` only when the bridge is not reachable (headless needs its provider credential). |
 | `codex` | Native CLI (`codex exec`) | Auto-activates once `codex` is installed in `PATH` (or `CODEX_BIN` is set). |
-| `opencode` | OpenCode CLI (`cli-exec`, 1.19.6) | Lightweight local all-round agent: multi-hop recon, small edits with verification, local code analysis. Binary lookup order: `OPENCODE_BIN` → `workers.opencode.bin` → `opencode` on `PATH` → Windows fallback `D:\Tools\opencode\opencode.cmd`. Default model `opencode-go/deepseek-v4.1-flash` (ds flash). Keeps `OPENCODE_DISABLE_MODELS_FETCH=1` and `OPENCODE_DISABLE_AUTOUPDATE=1` unless explicitly overridden; stdin is always isolated (`stdio: ["ignore","pipe","pipe"]`) to avoid hangs. On Windows, `.cmd` launch first statically parses the shim, spawns the underlying `opencode.exe` directly and replicates the shim's `set` environment (avoiding `cmd.exe` escaping/injection issues with `%`, `^`, `"`), falling back to `cmd.exe /d /s /c` only when static parsing fails. |
+| `opencode` | OpenCode CLI (`cli-exec`, 1.19.6) | Daily-driver local development worker (~2s full-permission CLI): backend development, API/CLI/scripts, bug fixes, full unit tests, cross-directory ops installs, code health checks and commits. Binary lookup order: `OPENCODE_BIN` → `workers.opencode.bin` → `opencode` on `PATH` → Windows fallback `D:\Tools\opencode\opencode.cmd`. Default model `opencode-go/deepseek-v4.1-flash` (ds flash). Keeps `OPENCODE_DISABLE_MODELS_FETCH=1` and `OPENCODE_DISABLE_AUTOUPDATE=1` unless explicitly overridden; stdin is always isolated (`stdio: ["ignore","pipe","pipe"]`) to avoid hangs. On Windows, `.cmd` launch first statically parses the shim, spawns the underlying `opencode.exe` directly and replicates the shim's `set` environment (avoiding `cmd.exe` escaping/injection issues with `%`, `^`, `"`), falling back to `cmd.exe /d /s /c` only when static parsing fails. |
 
 ## Worker Roles (按专长派活)
 
@@ -19,10 +19,11 @@ Zero-dependency unified local stdio MCP server for orchestrating multiple AI har
 | Worker | 专长（默认分工） | 说明 |
 | --- | --- | --- |
 | `doubao`（豆包） | 画图、配图/图像处理 + 分析代码 | 桌面端项目工作区 + 会话控制；默认新开工作任务，不污染当前聊天 |
-| `deepseek`（dsh） | 写后端代码 + 全量测试 | 直接驱动 DSH 桌面端桥（可见会话、模型/工作区切换），桥不可用才回退 `dsh headless` |
-| `gemini-web`（网页版 Gemini） | 前端设计与页面实现 + 代码审核 | 通过 Chrome CDP 操控，适合页面设计与评审 |
+| `opencode`（OpenCode CLI） | 日常本地开发绝对主力：后端开发、API/CLI/脚本、修 Bug、全量单元测试、跨目录运维安装、代码体检与提交 | `cli-exec` worker；`~2s` 全权限本地 CLI，默认模型 `opencode-go/deepseek-v4.1-flash`（ds flash） |
+| `gemini-web`（网页版 Gemini） | 前端 UI 视觉设计与页面实现 + 复杂架构攻坚 + 代码终审 | 双号原生最强 Gemini + 1.27 MB Rust 桥 + 离屏 9333；通过 Chrome CDP 操控 |
+| `doubao`（豆包） | 画图/配图/图像处理 + 免费深度读外部大代码库出分析清单与联网调研 | 免费 + 多 View 并发 |
+| `deepseek`（dsh） | B 站视频/深度联动（`dsh-bili-whale` / `dsh-bili-dm` 等）+ DSH 专属插件按需调用（Blender 3D、无水印出图等） | 保留完整调用能力，不再承担常规后端开发与测试；直接驱动 DSH 桌面端桥（可见会话、模型/工作区切换），桥不可用才回退 `dsh headless` |
 | `codex`（Codex） | 通用编码、重构、命令行杂项（兜底） | 未指定专长或以上都不匹配/不可用时使用；需本机已安装 Codex CLI |
-| `opencode`（OpenCode CLI） | 轻量本地全能 Agent：多跳侦察、小改验证、本地代码分析 | `cli-exec` worker；默认模型 `opencode-go/deepseek-v4.1-flash`（ds flash）；适合把零散小任务、改后验证和本地代码分析交给本地 CLI |
 
 Modify `adapters/worker-roles.mjs` to change duties, then re-run the plugin installer so the plugin rule and hook copy stay in sync.
 

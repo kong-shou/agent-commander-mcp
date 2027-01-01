@@ -6,7 +6,7 @@
 
 - `mcp_config.json` — 接入 `agent-commander` MCP（`worker_list` / `worker_status` / `worker_send` / `worker_wait` / `dsh_control` / `doubao_control` / `api_agent`）。
 - `sidecars/commander_settings/` — Antigravity 原生插件设置页后端（`sidecar.json`、`main.mjs`、`web/index.html`）：统一配置读写（Key 脱敏/保留/清空）、API 连通性测试、DSH 桥/豆包/Chrome/API 状态探测。独立开发：`npm run settings`（默认 `127.0.0.1:4789`）。
-- `rules/AGENTS.md` — 常驻规则：按专长直接派活（豆包 = 画图 + 代码分析；DeepSeek/dsh = 后端 + 全量测试；Gemini = 前端设计 + 代码审核；Codex = 通用兜底）。
+- `rules/AGENTS.md` — 常驻规则：按专长直接派活（OpenCode = 日常本地开发/后端/全量测试主力；Gemini = 前端 UI 视觉设计/复杂架构攻坚/代码终审；豆包 = 画图 + 外部大代码库分析/联网调研；DeepSeek/dsh = B 站视频联动与 DSH 专属插件；Codex = 通用兜底）。
 - `hooks.json` + `scripts/inbox-hook.mjs` — 完工通知直接注入上下文：
   - `PreInvocation` / `PostInvocation`：通过 `injectSteps.systemMessage` 注入；`PostInvocation` 带 `force_continue`。
   - `Stop`：返回 `decision: "continue"` + `reason`，把通知作为系统消息继续这一轮。

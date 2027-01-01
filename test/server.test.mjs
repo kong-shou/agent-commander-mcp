@@ -272,7 +272,7 @@ test("server instructions, worker_send description, and rule files enforce speci
   assert.match(workerSend.description, /严禁派给 deepseek/);
   assert.match(workerSend.description, /paused_by_policy/);
   assert.match(workerSend.description, /后端\/API\/CLI\/脚本\/数据层/);
-  assert.match(workerSend.description, /必须派 deepseek/);
+  assert.match(workerSend.description, /必须派 opencode/);
   assert.match(workerSend.description, /必须派 doubao/);
   assert.match(workerSend.description, /大源码侦察先调 api_agent\(role='scout'\)/);
 
@@ -1950,9 +1950,9 @@ test("worker_list exposes opencode as cli-exec with default model and specialty 
   assert.equal(oc.mode, "cli-exec");
   assert.equal(oc.defaultModel, "opencode-go/deepseek-v4.1-flash");
   assert.equal(typeof oc.available, "boolean");
-  assert.match(oc.role, /轻量本地全能 Agent/);
-  assert.match(oc.role, /多跳侦察/);
-  assert.match(oc.role, /本地代码分析/);
+  assert.match(oc.role, /日常本地开发绝对主力/);
+  assert.match(oc.role, /后端开发/);
+  assert.match(oc.role, /全量单元测试/);
   const verbose = await handleToolCall("worker_list", { verbose: true });
   const ocVerbose = verbose.workers.find((w) => w.worker === "opencode");
   assert.ok(ocVerbose);

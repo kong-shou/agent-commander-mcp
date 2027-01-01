@@ -3,13 +3,13 @@
   "name": "agent-commander",
   "displayName": "Agent Commander · 多助手协作",
   "version": "1.7.1",
-  "description": "让反重力当总指挥：按专长把活分给 DeepSeek、Gemini、豆包、Codex，低 Token API 微代理（scout/judge/reviewer/ask），完工通知直接注入上下文，内置原生设置页。",
+  "description": "让反重力当总指挥：按专长把活分给 OpenCode、Gemini、豆包、DeepSeek、Codex，低 Token API 微代理（scout/judge/reviewer/ask），完工通知直接注入上下文，内置原生设置页。",
   "author": { "name": "kong-shou" },
   "license": "MIT",
   "keywords": ["agent", "commander", "mcp", "multi-agent", "subagent"],
   "suggestedPrompts": [
-    "看看各助手状态，然后把当前任务按专长分给 DeepSeek、Gemini 和豆包",
-    "豆包画一张图，同时让 DeepSeek 写后端并跑全量测试",
-    "让 Gemini 做前端设计和代码审核，完工后汇总给我"
+    "看看各助手状态，然后把当前任务按专长分给 OpenCode、Gemini 和豆包",
+    "豆包画一张图，同时让 OpenCode 写后端并跑全量测试",
+    "让 Gemini 做前端设计和代码终审，完工后汇总给我"
   ]
 }
