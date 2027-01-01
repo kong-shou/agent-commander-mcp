@@ -254,8 +254,6 @@ async (action, args = {}) => {
       return { editor: null, selector: null };
     };
     const findEditor = () => resolveEditor().editor;
-    const waitForEditor = async (timeoutMs = 6000) =>
-      Boolean(await waitFor(() => findEditor(), timeoutMs, 120));
 
     const navigate = (path) => {
       try {

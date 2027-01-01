@@ -235,8 +235,7 @@ async (prompt, options = {}) => {
     return sendBtn;
   };
 
-  let isMultiline = false;
-  isMultiline = text.includes("\n");
+  const isMultiline = text.includes("\n");
   if (isMultiline) {
     if (clearExisting) clearEditor();
     writeParagraphs(text, "insertFromPaste", undefined, !clearExisting);

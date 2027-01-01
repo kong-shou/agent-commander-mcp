@@ -25,7 +25,6 @@ const DEFAULT_DOUBAO_EXE = "D:\\Doubao\\app\\Doubao.exe";
  * only CDP launch/restart keeps a global lock (`doubao-cdp-launch`).
  */
 export const DOUBAO_VIEW_LOCK_NAMESPACE = "doubao-view";
-export const DOUBAO_GLOBAL_LOCK_NAMESPACE = "doubao-cdp-launch";
 
 export const DOUBAO_ACTIONS = [
   "workspaces",
