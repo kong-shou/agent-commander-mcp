@@ -145,6 +145,9 @@ async (options = {}) => {
   ];
   const isThinkingTriggerText = (text) =>
     /thinking\s*(level|mode)|思考等级|思考强度|思考深度/i.test(text);
+  const NON_MODEL_OPTION_RE =
+    /\b(upload(?:\s*&\s*tools)?|add\s*files?|tools?|settings?|thinking\s*(?:level|mode))\b|上传|添加文件|工具|设置|思考等级|思考强度|思考深度/i;
+  const isNonModelOptionText = (text) => NON_MODEL_OPTION_RE.test(String(text || ""));
   const modelKeyFromText = (text) => {
     for (const def of MODEL_DEFS) {
       if (def.re.test(text)) return def;
@@ -362,7 +365,8 @@ async (options = {}) => {
     const roots = safeQueryAll(document, MENU_ROOT_SELECTOR).filter(isVisible);
     return roots;
   };
-  const collectOptions = () => {
+  const collectOptions = (collectOpts = {}) => {
+    const requireRoot = collectOpts && collectOpts.requireRoot === true;
     const roots = getMenuRoots();
     const candidates = [];
     const seen = new Set();
@@ -386,6 +390,8 @@ async (options = {}) => {
           }
         }
       }
+    } else if (requireRoot) {
+      return [];
     } else {
       for (const el of safeQueryAll(document, ITEM_SELECTOR)) add(el);
     }
@@ -412,25 +418,13 @@ async (options = {}) => {
   const modelOptionInfo = (item, index) => {
     if (!item) return null;
     if (isThinkingTriggerText(item.text)) return null;
+    if (isNonModelOptionText(item.text)) return null;
     const known = modelKeyFromText(item.text);
-    if (known) {
-      return {
-        key: known.key,
-        label: known.label,
-        rank: known.rank,
-        order: index,
-        el: item.el,
-        available: isAvailableOption(item.el),
-        locked: !!hasLockIcon(item.el),
-        disabled: isDisabled(item.el),
-      };
-    }
-    const looksLikeModel = item.text.length <= 80;
-    if (!looksLikeModel) return null;
+    if (!known) return null;
     return {
-      key: `unknown:${normalize(item.text).toLowerCase()}`,
-      label: normalize(item.text),
-      rank: -1,
+      key: known.key,
+      label: known.label,
+      rank: known.rank,
       order: index,
       el: item.el,
       available: isAvailableOption(item.el),
@@ -439,7 +433,7 @@ async (options = {}) => {
     };
   };
   const collectModelOptions = () => {
-    const items = collectOptions();
+    const items = collectOptions({ requireRoot: true });
     const out = [];
     for (let i = 0; i < items.length; i += 1) {
       const info = modelOptionInfo(items[i], i);

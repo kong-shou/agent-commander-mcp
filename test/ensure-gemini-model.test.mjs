@@ -412,6 +412,41 @@ test("ensure_gemini_model: abnormal menu returns ok:false with current state and
   assert.ok(env.state.escapeCount >= 1, "menu must still be dismissed on failure");
 });
 
+test("ensure_gemini_model: non-model menu items (Upload & tools / Add files) are never selected", async () => {
+  const env = makeModelEnv({
+    model: "neon",
+    thinking: "medium",
+    models: [
+      { key: "auto", label: "Auto", sub: "Adapts to your needs" },
+      { key: "upload", label: "Upload & tools", sub: "" },
+      { key: "addfiles", label: "Add files", sub: "" },
+      { key: "helium", label: "Helium", sub: "Everyday help" },
+      { key: "neon", label: "Neon", sub: "Deeper analysis" },
+      { key: "carbon", label: "Carbon", sub: "Code & complex work", locked: true },
+    ],
+  });
+  const res = await runModel(env);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.model, "Neon");
+  assert.equal(res.thinking, "High");
+  assert.equal(res.targetModel, "neon");
+  assert.equal(res.before.model, "Neon");
+  assert.equal(res.after.model, "Neon");
+  assert.equal(res.after.thinking, "High");
+  assert.equal(env.state.model, "neon");
+  assert.equal(env.state.thinking, "high");
+  assert.equal(
+    env.state.modelOptionClicks.upload || 0,
+    0,
+    "Upload & tools must never be treated as a model or clicked"
+  );
+  assert.equal(env.state.modelOptionClicks.addfiles || 0, 0, "Add files must never be clicked");
+  assert.equal(env.state.modelOptionClicks.carbon || 0, 0, "locked Carbon must never be clicked");
+  assert.equal(env.state.thinkingClicks.high, 1);
+  assert.equal(env.state.menuOpen, false);
+});
+
 function makeAdapterFake({ modelHandler = null } = {}) {
   const calls = { order: [], eval: [], scripts: [] };
   const cdp = {
