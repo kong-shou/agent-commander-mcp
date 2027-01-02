@@ -74,6 +74,12 @@ async (options = {}) => {
     if (attr(el, "aria-hidden") === "true") return false;
     const style = el.style || {};
     if (style.display === "none" || style.visibility === "hidden") return false;
+    try {
+      if (typeof el.getClientRects === "function") {
+        const rects = el.getClientRects();
+        if (!rects || rects.length === 0) return false;
+      }
+    } catch {}
     return true;
   };
   const dispatch = (el, event) => {
@@ -116,14 +122,36 @@ async (options = {}) => {
   };
   const hoverElement = (el) => {
     if (!el) return;
-    dispatch(el, makeEvent("mouseenter"));
-    dispatch(el, makeEvent("mouseover"));
+    const coords = {};
     try {
-      if (typeof el.dispatchEvent === "function" && typeof PointerEvent === "function") {
-        el.dispatchEvent(new PointerEvent("pointerenter", { bubbles: true }));
-        el.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect) {
+          coords.clientX = Math.round(rect.left + rect.width / 2);
+          coords.clientY = Math.round(rect.top + rect.height / 2);
+        }
       }
     } catch {}
+    const pointerInit = { bubbles: true, cancelable: true, pointerType: "mouse", isPrimary: true, ...coords };
+    try {
+      if (typeof PointerEvent === "function" && typeof el.dispatchEvent === "function") {
+        el.dispatchEvent(new PointerEvent("pointerover", pointerInit));
+        el.dispatchEvent(new PointerEvent("pointerenter", { ...pointerInit, bubbles: false }));
+        el.dispatchEvent(new PointerEvent("pointermove", pointerInit));
+      }
+    } catch {}
+    dispatch(el, makeEvent("mouseover", coords));
+    dispatch(el, makeEvent("mouseenter", coords));
+    dispatch(el, makeEvent("mousemove", coords));
+    const labelEl = safeQueryOne(el, ".label");
+    if (labelEl && labelEl !== el) {
+      try {
+        if (typeof PointerEvent === "function" && typeof labelEl.dispatchEvent === "function") {
+          labelEl.dispatchEvent(new PointerEvent("pointerover", pointerInit));
+        }
+      } catch {}
+      dispatch(labelEl, makeEvent("mouseover", coords));
+    }
   };
 
   // --- Model / thinking vocabulary -----------------------------------------
@@ -204,10 +232,24 @@ async (options = {}) => {
   const targetThinkingKey = parseTargetThinking(rawTargetThinking);
   const targetThinkingDef = thinkingDefByKey(targetThinkingKey);
 
+  // Real Gemini (2026+) renders the model picker as:
+  //   .cdk-overlay-pane > .container > .popover-menu >
+  //     gem-menu[role="menu"][data-test-id="gem-mode-menu"]
+  //       > gem-menu-item[role="menuitemradio"] (label .label + .sublabel)
+  //       > gem-menu-item[role="menuitem"][aria-haspopup="true"] "Thinking level"
+  // The "Thinking level" submenu is a second gem-menu[role="menu"] referenced by
+  // the trigger's aria-controls, rendered lazily on hover.
+  const MODEL_MENU_SELECTOR = [
+    'gem-menu[data-test-id="gem-mode-menu"]',
+    '[data-test-id="gem-mode-menu"]',
+    '.popover-menu gem-menu[role="menu"]',
+    '.popover-menu [role="menu"]',
+  ].join(", ");
   const MENU_ROOT_SELECTOR = [
     '[role="menu"]',
     '[role="listbox"]',
     '[role="dialog"]',
+    "gem-menu",
     ".cdk-overlay-pane",
     ".mat-mdc-menu-panel",
     ".mat-menu-panel",
@@ -216,6 +258,7 @@ async (options = {}) => {
     '[class*="mode-menu"]',
   ].join(", ");
   const ITEM_SELECTOR = [
+    "gem-menu-item",
     '[role="menuitemradio"]',
     '[role="menuitemcheckbox"]',
     '[role="menuitem"]',
@@ -225,7 +268,9 @@ async (options = {}) => {
   ].join(", ");
 
   const MODEL_BUTTON_SELECTORS = [
+    'button[data-test-id="bard-mode-menu-button"]',
     'button[aria-label*="模式选择器"]',
+    'button[aria-label*="mode picker" i]',
     'button[aria-label*="model" i]',
     'button[aria-label*="模型" i]',
     '[role="button"][aria-label*="模式选择器"]',
@@ -359,15 +404,77 @@ async (options = {}) => {
     return false;
   };
   const isAvailableOption = (el) => !!el && isVisible(el) && !isDisabled(el) && !hasLockIcon(el);
+  const isSelectedOption = (el) => {
+    if (!el) return false;
+    const ariaChecked = attr(el, "aria-checked");
+    if (ariaChecked === "true") return true;
+    if (attr(el, "aria-selected") === "true") return true;
+    if (/(?:^|\s)selected(?:\s|$)/.test(classText(el))) return true;
+    for (const node of collectDescendants(el)) {
+      if (/^selected$/i.test(attr(node, "aria-label"))) return true;
+      const iconName = attr(node, "data-mat-icon-name") || attr(node, "fonticon");
+      if (iconName === "check") return true;
+    }
+    return false;
+  };
+  const hasSecondaryThinkingText = (btn) => {
+    if (!btn) return false;
+    const secondary = safeQueryOne(btn, ".picker-secondary-text");
+    if (secondary && normalize(txt(secondary))) return true;
+    return false;
+  };
 
   // --- Menu inspection -----------------------------------------------------
+  const rawItemsInRoot = (root) => {
+    if (!root) return [];
+    const found = safeQueryAll(root, ITEM_SELECTOR);
+    if (found.length) return found;
+    const out = [];
+    for (const el of collectDescendants(root)) {
+      const role = attr(el, "role");
+      const tag = String(el.tagName || "").toLowerCase();
+      if (role || tag === "button" || tag === "li" || typeof el.click === "function") {
+        out.push(el);
+      }
+    }
+    return out;
+  };
+  const isRelevantMenuText = (text) => {
+    if (!text) return false;
+    if (isThinkingTriggerText(text)) return true;
+    if (isNonModelOptionText(text)) return false;
+    return !!(modelKeyFromText(text) || thinkingKeyFromText(text));
+  };
   const getMenuRoots = () => {
-    const roots = safeQueryAll(document, MENU_ROOT_SELECTOR).filter(isVisible);
+    const roots = [];
+    const seen = new Set();
+    const add = (root) => {
+      if (!root || seen.has(root) || !isVisible(root)) return;
+      seen.add(root);
+      roots.push(root);
+    };
+    for (const root of safeQueryAll(document, MODEL_MENU_SELECTOR)) add(root);
+    for (const root of safeQueryAll(document, MENU_ROOT_SELECTOR)) {
+      if (!root || seen.has(root) || !isVisible(root)) continue;
+      let relevant = false;
+      for (const el of rawItemsInRoot(root)) {
+        if (el === modelBtn) continue;
+        const text = normalize(`${txt(el)} ${attr(el, "aria-label")}`);
+        if (isRelevantMenuText(text)) {
+          relevant = true;
+          break;
+        }
+      }
+      // Ignore unrelated always-visible menus (e.g. Gemini's persistent
+      // "Upload files / Add from Drive" MAT-ACTION-LIST with role="menu").
+      if (relevant) add(root);
+    }
     return roots;
   };
   const collectOptions = (collectOpts = {}) => {
     const requireRoot = collectOpts && collectOpts.requireRoot === true;
     const roots = getMenuRoots();
+    if (!roots.length) return [];
     const candidates = [];
     const seen = new Set();
     const add = (el) => {
@@ -375,26 +482,10 @@ async (options = {}) => {
       seen.add(el);
       candidates.push(el);
     };
-    if (roots.length) {
-      for (const root of roots) {
-        const found = safeQueryAll(root, ITEM_SELECTOR);
-        if (found.length) {
-          for (const el of found) add(el);
-        } else {
-          for (const el of collectDescendants(root)) {
-            const role = attr(el, "role");
-            const tag = String(el.tagName || "").toLowerCase();
-            if (role || tag === "button" || tag === "li" || typeof el.click === "function") {
-              add(el);
-            }
-          }
-        }
-      }
-    } else if (requireRoot) {
-      return [];
-    } else {
-      for (const el of safeQueryAll(document, ITEM_SELECTOR)) add(el);
+    for (const root of roots) {
+      for (const el of rawItemsInRoot(root)) add(el);
     }
+    if (requireRoot && !candidates.length) return [];
     const items = [];
     for (const el of candidates) {
       if (el === modelBtn) continue;
@@ -404,7 +495,7 @@ async (options = {}) => {
     }
     return items;
   };
-  const menuIsOpen = () => collectOptions().length > 0;
+  const menuIsOpen = () => getMenuRoots().length > 0 && collectOptions({ requireRoot: true }).length > 0;
   const waitFor = async (predicate, timeoutMs = menuWaitMs) => {
     const deadline = Date.now() + timeoutMs;
     let value = predicate();
@@ -470,27 +561,61 @@ async (options = {}) => {
   };
 
   const openMainMenu = async () => {
-    if (menuIsOpen()) return collectOptions();
+    if (menuIsOpen()) {
+      const items = collectOptions({ requireRoot: true });
+      if (items.length) return items;
+    }
     clickElement(modelBtn);
     menuOpened = true;
-    return await waitFor(() => {
-      const items = collectOptions();
-      return items.length ? items : null;
-    });
+    const waitForItems = () =>
+      waitFor(() => {
+        const items = collectOptions({ requireRoot: true });
+        return items.length ? items : null;
+      });
+    let items = await waitForItems();
+    if (!items && attr(modelBtn, "aria-expanded") !== "true") {
+      clickElement(modelBtn);
+      items = await waitForItems();
+    }
+    return items;
   };
 
   function collectThinkingOptions(triggerEl) {
-    const items = collectOptions();
+    const subRoot = (() => {
+      if (!triggerEl) return null;
+      const id = attr(triggerEl, "aria-controls");
+      if (!id) return null;
+      let el = null;
+      try {
+        if (typeof document.getElementById === "function") el = document.getElementById(id);
+      } catch {}
+      if (!el) el = safeQueryOne(document, `[id="${String(id).replace(/"/g, '\\"')}"]`);
+      return el && isVisible(el) ? el : null;
+    })();
+    const items = subRoot
+      ? rawItemsInRoot(subRoot)
+          .filter(isVisible)
+          .map((el) => ({ el, text: normalize(`${txt(el)} ${attr(el, "aria-label")}`) }))
+      : collectOptions({ requireRoot: true });
     const out = [];
+    const seen = new Set();
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
-      if (!item || item.el === modelBtn || item.el === triggerEl) continue;
+      if (!item || !item.el || seen.has(item.el)) continue;
+      if (item.el === modelBtn || item.el === triggerEl) continue;
       if (isThinkingTriggerText(item.text)) continue;
+      if (isNonModelOptionText(item.text)) continue;
+      if (modelKeyFromText(item.text)) continue;
       const def = thinkingKeyFromText(item.text);
       if (!def) continue;
-      if (modelKeyFromText(item.text) && !/^\s*(high|medium|low|高|中|低)\b/i.test(item.text)) {
-        continue;
+      const labelEl = safeQueryOne(item.el, ".label");
+      if (labelEl) {
+        const labelText = normalize(txt(labelEl));
+        const labelDef = thinkingKeyFromText(labelText);
+        if (!labelDef || labelDef.key !== def.key) continue;
+        if (modelKeyFromText(labelText)) continue;
       }
+      seen.add(item.el);
       out.push({
         key: def.key,
         label: def.label,
@@ -663,22 +788,23 @@ async (options = {}) => {
         };
       }
     } else {
-      hoverElement(trigger.el);
-      let thinkingOptions = collectThinkingOptions(trigger.el);
-      if (!thinkingOptions.length) {
-        clickElement(trigger.el);
+      const triggerEl = trigger.el;
+      const collectSub = () => {
+        const list = collectThinkingOptions(triggerEl);
+        return list.length ? list : null;
+      };
+      // Real Gemini renders the "Thinking level" submenu lazily (hover or
+      // click). Try a short hover window first, then click the trigger.
+      hoverElement(triggerEl);
+      let thinkingOptions = await waitFor(collectSub, Math.min(menuWaitMs, 250));
+      if (!thinkingOptions) {
+        clickElement(triggerEl);
         menuOpened = true;
-        thinkingOptions = await waitFor(() => {
-          const list = collectThinkingOptions(trigger.el);
-          return list.length ? list : null;
-        });
+        thinkingOptions = await waitFor(collectSub);
       }
-      if (!thinkingOptions || !thinkingOptions.length) {
-        clickElement(trigger.el);
-        thinkingOptions = await waitFor(() => {
-          const list = collectThinkingOptions(trigger.el);
-          return list.length ? list : null;
-        });
+      if (!thinkingOptions) {
+        clickElement(triggerEl);
+        thinkingOptions = await waitFor(collectSub);
       }
       if (!thinkingOptions || !thinkingOptions.length) {
         return {
@@ -715,7 +841,10 @@ async (options = {}) => {
       chosenThinking = availableThinking[0];
       thinkingFallback = true;
     }
-    const thinkingAlreadyCurrent = chosenThinking.key === current.thinkingKey;
+    const selectedThinkingKnown = availableThinking.some((opt) => isSelectedOption(opt.el));
+    const thinkingAlreadyCurrent = selectedThinkingKnown
+      ? isSelectedOption(chosenThinking.el)
+      : chosenThinking.key === current.thinkingKey;
     if (!thinkingAlreadyCurrent) {
       if (!clickElement(chosenThinking.el)) {
         return {
@@ -746,9 +875,14 @@ async (options = {}) => {
         const btn = findModelButton();
         if (!btn) return null;
         const parsed = parseCurrent(btn);
-        return parsed.modelKey === bestModel.key && parsed.thinkingKey === chosenThinking.key
-          ? parsed
-          : null;
+        if (parsed.modelKey !== bestModel.key) return null;
+        if (parsed.thinkingKey === chosenThinking.key) return parsed;
+        // Gemini hides the secondary thinking text on the trigger button when
+        // thinking level is "Low", so an absent secondary label means Low.
+        if (chosenThinking.key === "low" && !parsed.thinkingKey && !hasSecondaryThinkingText(btn)) {
+          return { ...parsed, thinkingKey: "low", thinkingLabel: "Low" };
+        }
+        return null;
       },
       Math.max(200, Math.min(menuWaitMs, 1500))
     );
@@ -767,7 +901,11 @@ async (options = {}) => {
     }
     const after = snapshot(afterState);
     const verified =
-      afterState.modelKey === bestModel.key && afterState.thinkingKey === chosenThinking.key;
+      afterState.modelKey === bestModel.key &&
+      (afterState.thinkingKey === chosenThinking.key ||
+        (chosenThinking.key === "low" &&
+          !afterState.thinkingKey &&
+          !hasSecondaryThinkingText(findModelButton())));
 
     if (targetModel.mode !== "specific") {
       writeCache({
