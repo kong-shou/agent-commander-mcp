@@ -808,31 +808,64 @@ function makeCreateFixture(opts = {}) {
   return { document, location, counts, project, triggerNode, confirmNode, folderList };
 }
 
-test("doubao_control create_workspace refuses to create when projects expose no folder bindings", async () => {
+test("doubao_control create_workspace creates despite unexposed folder bindings and returns a reusable binding", async () => {
   const env = makeCreateFixture({ dirPath: "D:\\NoFolders", withFolders: false });
 
   const res = await runControl("create_workspace", { path: "D:\\NoFolders" }, env);
 
-  assert.equal(res.ok, false);
-  assert.equal(res.error, "workspace_path_unavailable");
+  assert.equal(res.ok, true);
+  assert.equal(res.existed, false);
+  assert.equal(res.matchedBy, "created");
   assert.equal(res.workspace, "D:\\NoFolders");
-  assert.equal(res.projectCount, 1);
-  assert.ok(Array.isArray(res.candidates));
-  assert.equal(res.candidates.length, 1);
-  for (const c of res.candidates) {
-    assert.equal(typeof c.workspaceId, "string");
-    assert.equal(typeof c.title, "string");
-    assert.ok(c.workspaceId.length > 0);
-  }
-  assert.equal(res.candidates[0].workspaceId, "p1");
-  assert.equal(res.candidates[0].projectId, "p1");
-  assert.equal(res.candidates[0].title, "Alpha");
-  assert.equal(res.url, "chrome://doubao-chat/chat/");
-  assert.equal(res.sidebarVisible, true);
-  assert.equal(typeof res.hint, "string");
-  // The create trigger was never even probed, let alone clicked.
+  assert.equal(res.workspaceId, "p1");
+  assert.equal(res.pathBindingUnverified, true);
+  assert.ok(Array.isArray(res.warnings));
+  assert.ok(res.warnings.includes("workspace_path_binding_unverified"));
+  assert.ok(res.workspaceBinding);
+  assert.equal(res.workspaceBinding.normPath, "d:/nofolders");
+  assert.equal(res.workspaceBinding.path, "D:\\NoFolders");
+  assert.equal(res.workspaceBinding.workspaceId, "p1");
+  assert.equal(env.counts.triggerClicks, 1);
+  assert.equal(env.counts.confirmClicks, 1);
+});
+
+test("doubao_control create_workspace matches an unbound path to a project by normalized basename", async () => {
+  const env = makeCreateFixture({ dirPath: "D:\\Work\\Alpha\\", withFolders: false });
+
+  const res = await runControl("create_workspace", { path: "D:\\Work\\Alpha\\" }, env);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.existed, true);
+  assert.equal(res.matchedBy, "name");
+  assert.equal(res.workspaceId, "p1");
+  assert.equal(res.title, "Alpha");
+  assert.ok(res.workspaceBinding);
+  assert.equal(res.workspaceBinding.workspaceId, "p1");
+  // No dialog was opened: the existing project was reused.
   assert.equal(env.counts.triggerClicks, 0);
-  assert.equal(env.counts.menuTrigger, 0);
+  assert.equal(env.counts.confirmClicks, 0);
+});
+
+test("doubao_control create_workspace reuses a cached path -> workspaceId mapping when bindings are unavailable", async () => {
+  const env = makeCreateFixture({ dirPath: "D:\\Cache\\Zeta", withFolders: false });
+
+  const res = await runControl(
+    "create_workspace",
+    {
+      path: "D:\\Cache\\Zeta",
+      workspaceMap: {
+        "d:/cache/zeta": { workspaceId: "p1", path: "D:\\Cache\\Zeta", title: "Alpha" },
+      },
+    },
+    env
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.existed, true);
+  assert.equal(res.matchedBy, "cache");
+  assert.equal(res.workspaceId, "p1");
+  assert.equal(res.workspace, "D:\\Cache\\Zeta");
+  assert.equal(env.counts.triggerClicks, 0);
   assert.equal(env.counts.confirmClicks, 0);
 });
 

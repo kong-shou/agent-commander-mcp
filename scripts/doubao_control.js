@@ -33,6 +33,99 @@ async (action, args = {}) => {
       if (windowsLike) s = s.toLowerCase();
       return s;
     };
+    const normalizeName = (value) =>
+      String(value || "")
+        .trim()
+        .toLowerCase()
+        .replace(/\.[a-z0-9]{1,8}$/i, "")
+        .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+    const pathBaseName = (p) =>
+      String(p || "")
+        .replace(/[\\/]+$/g, "")
+        .split(/[\\/]/)
+        .filter(Boolean)
+        .pop() || "";
+
+    // The live Doubao client does not expose folderPath anywhere in the sidebar
+    // fiber or project-detail panel (only projectId/name and a display-only
+    // work-directory label). A lightweight local path -> workspaceId cache keeps
+    // repeat dispatches from creating duplicate projects, and every view also
+    // mirrors the binding in localStorage (same-origin fallback).
+    const WORKSPACE_MAP_KEY = "agent-commander:doubao:workspace-map:v1";
+    const normalizeWorkspaceMapEntry = (key, value) => {
+      const norm = normalizePath(key);
+      if (!norm) return null;
+      if (
+        value &&
+        typeof value === "object" &&
+        value.workspaceId !== undefined &&
+        value.workspaceId !== null &&
+        String(value.workspaceId).trim() !== ""
+      ) {
+        return {
+          normPath: norm,
+          workspaceId: String(value.workspaceId).trim(),
+          path: String(value.path || key || ""),
+          title: String(value.title || value.name || ""),
+        };
+      }
+      if (typeof value === "string" || typeof value === "number") {
+        const id = String(value).trim();
+        if (id) return { normPath: norm, workspaceId: id, path: String(key || ""), title: "" };
+      }
+      return null;
+    };
+    const normalizeWorkspaceMap = (input) => {
+      const out = {};
+      if (!input || typeof input !== "object" || Array.isArray(input)) return out;
+      for (const [key, value] of Object.entries(input)) {
+        const entry = normalizeWorkspaceMapEntry(key, value);
+        if (entry) out[entry.normPath] = entry;
+      }
+      return out;
+    };
+    const readStoredWorkspaceMap = () => {
+      try {
+        if (
+          typeof localStorage === "undefined" ||
+          !localStorage ||
+          typeof localStorage.getItem !== "function"
+        ) {
+          return {};
+        }
+        const raw = localStorage.getItem(WORKSPACE_MAP_KEY);
+        if (!raw) return {};
+        return normalizeWorkspaceMap(JSON.parse(raw));
+      } catch {
+        return {};
+      }
+    };
+    const getWorkspaceMap = (incoming) => {
+      const stored = readStoredWorkspaceMap();
+      const supplied = normalizeWorkspaceMap(incoming);
+      return { ...stored, ...supplied };
+    };
+    const rememberWorkspaceBinding = (pathValue, workspaceId, title) => {
+      const entry = normalizeWorkspaceMapEntry(pathValue, {
+        workspaceId,
+        path: pathValue,
+        title,
+      });
+      if (!entry) return null;
+      try {
+        if (
+          typeof localStorage !== "undefined" &&
+          localStorage &&
+          typeof localStorage.getItem === "function" &&
+          typeof localStorage.setItem === "function"
+        ) {
+          const current = readStoredWorkspaceMap();
+          current[entry.normPath] = entry;
+          localStorage.setItem(WORKSPACE_MAP_KEY, JSON.stringify(current));
+        }
+      } catch {}
+      return entry;
+    };
     const parseSessionId = (href = location.href) => {
       const m = String(href || "").match(/\/chat\/(\d+)(?:[/?#]|$)/);
       return m ? m[1] : null;
@@ -376,7 +469,24 @@ async (action, args = {}) => {
       const forceCreate = opts.forceCreate === true;
       const title = String(opts.title || opts.name || "").trim();
       const targetNorm = normalizePath(dirPath);
+      const baseName = pathBaseName(dirPath);
+      const baseNameNorm = normalizeName(baseName);
+      const titleNorm = normalizeName(title);
       const projects = collectProjects();
+      const workspaceMap = getWorkspaceMap(opts.workspaceMap);
+      const projectNameMatches = (project) => {
+        const nameNorm = normalizeName(project && project.name);
+        if (!nameNorm) return false;
+        return Boolean(
+          (baseNameNorm && nameNorm === baseNameNorm) || (titleNorm && nameNorm === titleNorm)
+        );
+      };
+      const hasPathBindings = projects.some((p) => {
+        const folders = Array.isArray(p.folders) ? p.folders : [];
+        if (folders.some((f) => String((f && f.workspace) || "").trim())) return true;
+        return Boolean(String(p.workspacePath || "").trim());
+      });
+      let pathBindingUnverified = false;
 
       if (!forceCreate) {
         const existing = projects.find((p) =>
@@ -384,39 +494,98 @@ async (action, args = {}) => {
         );
         if (existing) {
           const folder = existing.folders.find((f) => normalizePath(f.workspace) === targetNorm);
+          const boundPath = (folder && folder.workspace) || dirPath;
           return {
             ok: true,
             existed: true,
-            workspace: (folder && folder.workspace) || dirPath,
+            matchedBy: "folderPath",
+            workspace: boundPath,
             workspaceId: existing.projectId,
             projectId: existing.projectId,
             title: existing.name,
             name: existing.name,
+            workspaceBinding: rememberWorkspaceBinding(
+              boundPath,
+              existing.projectId,
+              existing.name
+            ),
           };
         }
 
-        // P0-2: with zero folder/workspace bindings on the list we cannot prove
-        // the project is missing, so opening the create dialog would manufacture
-        // a duplicate project. Report the precise, actionable error instead.
-        const hasPathBindings = projects.some((p) => {
-          const folders = Array.isArray(p.folders) ? p.folders : [];
-          if (folders.some((f) => String((f && f.workspace) || "").trim())) return true;
-          return Boolean(String(p.workspacePath || "").trim());
-        });
-        if (projects.length > 0 && !hasPathBindings) {
+        // Local path -> workspaceId cache (adapter-supplied or localStorage).
+        const cached = workspaceMap[targetNorm];
+        if (cached && cached.workspaceId) {
+          const byCache = projects.find(
+            (p) => String(p.projectId) === String(cached.workspaceId)
+          );
+          if (byCache) {
+            const boundPath = cached.path || dirPath;
+            return {
+              ok: true,
+              existed: true,
+              matchedBy: "cache",
+              workspace: boundPath,
+              workspaceId: byCache.projectId,
+              projectId: byCache.projectId,
+              title: byCache.name || cached.title,
+              name: byCache.name || cached.title,
+              workspaceBinding: rememberWorkspaceBinding(
+                boundPath,
+                byCache.projectId,
+                byCache.name || cached.title
+              ),
+            };
+          }
+        }
+
+        // Sidebar fibers expose project names but not folderPath. When the
+        // folder path cannot be matched, fall back to a normalized name match
+        // (path basename or requested title) before creating anything.
+        const nameMatched = projects.filter(projectNameMatches);
+        if (nameMatched.length === 1) {
+          const match = nameMatched[0];
+          const folder =
+            match.folders.find((f) => normalizePath(f.workspace) === targetNorm) ||
+            match.folders.find((f) => f && f.isPrimary) ||
+            match.folders[0] ||
+            null;
+          const boundPath = (folder && folder.workspace) || dirPath;
+          return {
+            ok: true,
+            existed: true,
+            matchedBy: "name",
+            workspace: boundPath,
+            workspaceId: match.projectId,
+            projectId: match.projectId,
+            title: match.name,
+            name: match.name,
+            workspaceBinding: rememberWorkspaceBinding(boundPath, match.projectId, match.name),
+          };
+        }
+        if (nameMatched.length > 1) {
           const scene = probeScene();
           return {
             ok: false,
-            error: "workspace_path_unavailable",
+            error: "workspace_name_ambiguous",
             workspace: dirPath,
             path: dirPath,
             projectCount: projects.length,
-            candidates: candidateList(projects),
+            matchedBy: "name",
+            candidates: candidateList(nameMatched),
             url: scene.url,
             sidebarVisible: scene.sidebarVisible,
             hint:
-              "Project list exposes no folder/workspace bindings; refusing to create a duplicate project. Pass workspaceId directly, set forceCreate:true to create anyway, or wait for the project list to render folders.",
+              "Multiple projects share the normalized name of this path; pass workspaceId directly or forceCreate:true to create a separate project deliberately.",
           };
+        }
+
+        // No match and the list exposes no folder bindings: we cannot prove the
+        // path is unbound, but refusing forever deadlocks every new workspace.
+        // Proceed with creation and flag the unverified binding so the caller can
+        // see it was a best-effort dedupe decision.
+        if (projects.length > 0 && !hasPathBindings) {
+          pathBindingUnverified = true;
+          warnings.push("workspace_path_binding_unverified");
         }
       }
 
@@ -494,15 +663,10 @@ async (action, args = {}) => {
         }
       }
 
-      const baseName =
-        dirPath
-          .replace(/[\\/]+$/g, "")
-          .split(/[\\/]/)
-          .filter(Boolean)
-          .pop() || dirPath;
+      const folderDisplayName = baseName || dirPath;
       const folderObj = {
         workspace: dirPath,
-        folderName: baseName,
+        folderName: folderDisplayName,
         isPrimary: true,
         folderDeviceId: currentDeviceId,
         folderDeviceName: currentDeviceName,
@@ -593,6 +757,9 @@ async (action, args = {}) => {
       }
 
       await sleep(150);
+      const beforeCreateIds = new Set(
+        collectProjects().map((p) => String(p.projectId))
+      );
       const confirmBtn = await waitFor(
         () => document.querySelector('[data-testid="project-shared-create-project-confirm"]'),
         1500,
@@ -617,14 +784,33 @@ async (action, args = {}) => {
         await sleep(120);
       }
 
+      const findCreatedProject = (list) => {
+        if (!Array.isArray(list)) return null;
+        const byPath = list.find((p) =>
+          p.folders.some((f) => normalizePath(f.workspace) === targetNorm)
+        );
+        if (byPath) return byPath;
+        const fresh = list.filter((p) => !beforeCreateIds.has(String(p.projectId)));
+        const freshTitle = title
+          ? fresh.find((p) => String(p.name || "").trim() === title)
+          : null;
+        if (freshTitle) return freshTitle;
+        const freshBase = baseName
+          ? fresh.find((p) => normalizeName(p.name) === baseNameNorm)
+          : null;
+        if (freshBase) return freshBase;
+        if (fresh.length === 1) return fresh[0];
+        if (fresh.length > 1) {
+          return fresh.find((p) => projectNameMatches(p)) || fresh[0];
+        }
+        return (
+          (title ? list.find((p) => String(p.name || "").trim() === title) : null) || null
+        );
+      };
       let createdProject = null;
       const foundDeadline = now() + 3000;
       while (now() < foundDeadline) {
-        const projects = collectProjects();
-        createdProject =
-          projects.find((p) => p.folders.some((f) => normalizePath(f.workspace) === targetNorm)) ||
-          (title ? projects.find((p) => p.name === title) : null) ||
-          null;
+        createdProject = findCreatedProject(collectProjects());
         if (createdProject) break;
         await sleep(150);
       }
@@ -651,17 +837,25 @@ async (action, args = {}) => {
           workspace: dirPath,
           workspaceId: null,
           projectId: null,
+          ...(pathBindingUnverified ? { pathBindingUnverified: true } : {}),
           warnings,
         };
       }
       return {
         ok: true,
         existed: false,
+        matchedBy: "created",
         workspace: dirPath,
         workspaceId: createdProject.projectId,
         projectId: createdProject.projectId,
         title: createdProject ? createdProject.name : title || baseName,
         name: createdProject ? createdProject.name : title || baseName,
+        ...(pathBindingUnverified ? { pathBindingUnverified: true } : {}),
+        workspaceBinding: rememberWorkspaceBinding(
+          dirPath,
+          createdProject.projectId,
+          createdProject.name || title || baseName
+        ),
         ...(warnings.length ? { warnings } : {}),
       };
     };
@@ -688,11 +882,22 @@ async (action, args = {}) => {
         };
       }
       const projectId = String(project.projectId);
+      const resolvedWorkspacePath =
+        project.workspacePath || String(opts.path || opts.workspacePath || "");
       const base = {
         workspaceId: projectId,
         projectId,
         title: project.name || String(opts.title || opts.workspaceTitle || ""),
-        workspacePath: project.workspacePath || String(opts.path || opts.workspacePath || ""),
+        workspacePath: resolvedWorkspacePath,
+        ...(resolvedWorkspacePath
+          ? {
+              workspaceBinding: rememberWorkspaceBinding(
+                resolvedWorkspacePath,
+                projectId,
+                project.name || String(opts.title || opts.workspaceTitle || "")
+              ),
+            }
+          : {}),
       };
       if (parseWorkspaceId(location.href) === projectId && findEditor()) {
         return { ok: true, method: "already", ...base, url: location.href, editorReady: true };
@@ -781,6 +986,104 @@ async (action, args = {}) => {
       return Array.from(seen.values());
     };
 
+    const hasClickHandler = (el) => {
+      if (!el) return false;
+      try {
+        if (typeof el.onclick === "function") return true;
+      } catch {}
+      try {
+        const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+        if (key) {
+          const props = el[key];
+          if (props && typeof props.onClick === "function") return true;
+        }
+      } catch {}
+      return false;
+    };
+    const clickableSubtree = (root) => {
+      const out = [];
+      if (!root) return out;
+      const queue = [root];
+      const seen = new Set();
+      let guard = 0;
+      while (queue.length && guard++ < 500) {
+        const el = queue.shift();
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+        let children = [];
+        try {
+          children = Array.from(el.children || []);
+        } catch {
+          children = [];
+        }
+        for (const child of children) queue.push(child);
+      }
+      return out;
+    };
+    // Live Doubao wraps the sidebar row in a plain
+    // `[data-testid="create_conversation_button"]` div: the outer wrapper has no
+    // onClick, the first child row carries the React handler. Clicking the
+    // wrapper is a silent no-op, so resolve the real handler node first.
+    const resolveNewChatClickTarget = (root) => {
+      if (!root) return null;
+      const nodes = clickableSubtree(root);
+      const handlerNode = nodes.find((el) => isVisible(el) && hasClickHandler(el));
+      if (handlerNode) return { el: handlerNode, reason: "click_handler" };
+      const interactive = nodes.find((el) => {
+        if (!isVisible(el)) return false;
+        try {
+          const tag = String(el.tagName || "").toUpperCase();
+          const role = String(
+            (el.getAttribute && el.getAttribute("role")) || ""
+          ).toLowerCase();
+          const tabIndex = el.getAttribute && el.getAttribute("tabindex");
+          return (
+            tag === "BUTTON" ||
+            tag === "A" ||
+            role === "button" ||
+            (tabIndex !== null && tabIndex !== undefined)
+          );
+        } catch {
+          return false;
+        }
+      });
+      if (interactive) return { el: interactive, reason: "interactive_role" };
+      return { el: root, reason: "root_fallback" };
+    };
+    const editorDraftText = (editor) => {
+      if (!editor) return "";
+      try {
+        if (editor.value !== undefined && editor.value !== null) return String(editor.value).trim();
+      } catch {}
+      try {
+        return String(editor.innerText || editor.textContent || "").trim();
+      } catch {
+        return "";
+      }
+    };
+    const oldMessageNodes = () => {
+      try {
+        const explicit = Array.from(document.querySelectorAll('[data-testid="receive_message"]'));
+        if (explicit.length) return explicit;
+        return Array.from(
+          document.querySelectorAll('[class*="message-content"], [class*="markdown"]')
+        );
+      } catch {
+        return [];
+      }
+    };
+    const nodeStillMounted = (node) => {
+      if (!node) return false;
+      try {
+        if (node.isConnected === false) return false;
+        if (document && typeof document.contains === "function") {
+          return document.contains(node);
+        }
+      } catch {}
+      return true;
+    };
+
     const newChat = async (opts) => {
       const chatMode = opts.chatMode === "chat" ? "chat" : "task";
       const wsQuery = {
@@ -798,11 +1101,17 @@ async (action, args = {}) => {
         let workspaceTitle = String(wsQuery.title || "").trim();
         let workspaceCreated = false;
         let existed = null;
-        if (workspacePath) {
+        let workspaceBinding = null;
+        const hasExplicitWorkspaceId =
+          workspaceId !== undefined &&
+          workspaceId !== null &&
+          String(workspaceId).trim() !== "";
+        if (workspacePath && !hasExplicitWorkspaceId) {
           const created = await createWorkspace({
             path: workspacePath,
             title: workspaceTitle,
             forceCreate: opts.forceCreate,
+            workspaceMap: opts.workspaceMap,
           });
           if (!created.ok) return created;
           workspaceId = created.workspaceId || created.projectId || workspaceId;
@@ -810,6 +1119,7 @@ async (action, args = {}) => {
           workspaceTitle = created.title || workspaceTitle;
           workspaceCreated = created.existed === false;
           existed = created.existed;
+          workspaceBinding = created.workspaceBinding || null;
         }
         if (!workspaceId && workspaceTitle) {
           const match = findProject(collectProjects(), { title: workspaceTitle });
@@ -822,7 +1132,10 @@ async (action, args = {}) => {
         if (workspaceId === undefined || workspaceId === null || String(workspaceId).trim() === "") {
           return { ok: false, error: "workspace_not_found", workspacePath, workspaceTitle };
         }
-        const opened = await openWorkspace({ workspaceId });
+        const opened = await openWorkspace({
+          workspaceId,
+          ...(workspacePath ? { path: workspacePath } : {}),
+        });
         if (!opened.ok && !opened.navigating) return opened;
         return {
           ok: true,
@@ -836,6 +1149,9 @@ async (action, args = {}) => {
           existed,
           newChat: true,
           url: opened.url || location.href,
+          ...(workspaceBinding || opened.workspaceBinding
+            ? { workspaceBinding: workspaceBinding || opened.workspaceBinding }
+            : {}),
           ...(opened.navigating ? { navigating: true } : {}),
         };
       }
@@ -855,20 +1171,63 @@ async (action, args = {}) => {
         };
       }
       const beforeSession = parseSessionId(location.href);
-      try {
-        btn.click();
-      } catch (err) {
-        return { ok: false, error: "new_chat_click_failed", chatMode };
+      const beforeUrl = location.href;
+      const staleMessages = oldMessageNodes().slice(0, 20);
+      const target = resolveNewChatClickTarget(btn);
+      if (!target || !target.el) {
+        return {
+          ok: false,
+          error: "new_chat_click_target_not_found",
+          chatMode,
+          selector,
+          url: location.href,
+        };
       }
+      let clickedEl = target.el;
+      try {
+        clickedEl.click();
+      } catch (err) {
+        // Some nested rows only react to a bubbling click event.
+        try {
+          btn.click();
+          clickedEl = btn;
+        } catch {
+          return { ok: false, error: "new_chat_click_failed", chatMode };
+        }
+      }
+      const routeChanged = () => {
+        const curSession = parseSessionId(location.href);
+        if (isPlainChatPath()) return true;
+        if (curSession && curSession !== beforeSession) return true;
+        if (location.href !== beforeUrl) {
+          return !curSession || curSession !== beforeSession;
+        }
+        return false;
+      };
+      let lastState = "waiting";
       const ready = await waitFor(
         () => {
           const editor = findEditor();
-          if (!editor) return null;
-          const curSession = parseSessionId(location.href);
-          if (isPlainChatPath() || (curSession && curSession !== beforeSession)) return editor;
-          return null;
+          if (!editor) {
+            lastState = "editor_missing";
+            return null;
+          }
+          if (!routeChanged()) {
+            lastState = "route_unchanged";
+            return null;
+          }
+          if (editorDraftText(editor) !== "") {
+            lastState = "editor_not_empty";
+            return null;
+          }
+          if (staleMessages.some(nodeStillMounted)) {
+            lastState = "old_messages_present";
+            return null;
+          }
+          lastState = "ready";
+          return editor;
         },
-        6000,
+        8000,
         120
       );
       return {
@@ -880,7 +1239,14 @@ async (action, args = {}) => {
         previousSessionId: beforeSession,
         url: location.href,
         editorReady: Boolean(ready),
+        editorEmpty: Boolean(ready) && lastState === "ready",
+        waitState: lastState,
         clicked: selector,
+        clickTarget: {
+          reason: target.reason,
+          tag: String((clickedEl && clickedEl.tagName) || ""),
+          role: (clickedEl && clickedEl.getAttribute && clickedEl.getAttribute("role")) || "",
+        },
       };
     };
 

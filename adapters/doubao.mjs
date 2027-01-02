@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CdpClient, evalInTarget, readScript } from "./gemini-web.mjs";
 import { isProvisionalSessionId } from "./antigravity-wake.mjs";
-import { loadConfig } from "./commander-config.mjs";
+import { loadConfig, resolveConfigPath } from "./commander-config.mjs";
 import {
   withOperationLock,
   listActiveLeases,
@@ -466,6 +466,54 @@ export function normalizeWorkspacePath(value) {
   s = s.replace(/\\/g, "/").replace(/\/+$/, "");
   if (windowsLike) s = s.toLowerCase();
   return s;
+}
+
+export function normalizeDoubaoWorkspaceName(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.[a-z0-9]{1,8}$/i, "")
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+}
+
+export function doubaoWorkspaceBaseName(value) {
+  return String(value || "")
+    .replace(/[\\/]+$/g, "")
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop() || "";
+}
+
+export function resolveDoubaoWorkspaceMapPath(env = process.env) {
+  const override = env && env.DOUBAO_WORKSPACE_MAP_PATH;
+  if (typeof override === "string" && override.trim()) return override.trim();
+  return path.join(path.dirname(resolveConfigPath(env)), "doubao-workspaces.json");
+}
+
+function normalizeWorkspaceMapFile(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    const norm = normalizeWorkspacePath(key);
+    if (!norm) continue;
+    if (
+      value &&
+      typeof value === "object" &&
+      value.workspaceId !== undefined &&
+      value.workspaceId !== null &&
+      String(value.workspaceId).trim() !== ""
+    ) {
+      out[norm] = {
+        workspaceId: String(value.workspaceId).trim(),
+        path: String(value.path || key || ""),
+        title: String(value.title || value.name || ""),
+      };
+    } else if (typeof value === "string" || typeof value === "number") {
+      const id = String(value).trim();
+      if (id) out[norm] = { workspaceId: id, path: String(key || ""), title: "" };
+    }
+  }
+  return out;
 }
 
 function looksLikeLocalPath(value) {
@@ -1126,6 +1174,11 @@ export function pickDoubaoControlDiagnostics(data) {
     "message",
     "editorSelector",
     "editorEditable",
+    "warnings",
+    "matchedBy",
+    "pathBindingUnverified",
+    "waitState",
+    "clickTarget",
   ]) {
     if (data[key] !== undefined) picked[key] = data[key];
   }
@@ -1509,6 +1562,75 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
   const dropLease = typeof deps.releaseLease === "function" ? deps.releaseLease : releaseLease;
   const envVars =
     deps.env && typeof deps.env === "object" ? deps.env : process.env;
+  const workspaceMapPath =
+    (typeof deps.workspaceMapPath === "string" && deps.workspaceMapPath.trim()) ||
+    resolveDoubaoWorkspaceMapPath(envVars);
+
+  function readWorkspaceMap() {
+    if (typeof deps.readWorkspaceMap === "function") {
+      try {
+        return normalizeWorkspaceMapFile(deps.readWorkspaceMap());
+      } catch {
+        return {};
+      }
+    }
+    try {
+      const text = fs.readFileSync(workspaceMapPath, "utf8");
+      return normalizeWorkspaceMapFile(JSON.parse(text));
+    } catch {
+      return {};
+    }
+  }
+
+  function writeWorkspaceMap(map) {
+    const tmpPath = `${workspaceMapPath}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2, 8)}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(workspaceMapPath), { recursive: true });
+      fs.writeFileSync(tmpPath, `${JSON.stringify(map, null, 2)}\n`, "utf8");
+      fs.renameSync(tmpPath, workspaceMapPath);
+    } catch {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  }
+
+  function persistWorkspaceBinding(binding) {
+    if (!binding || typeof binding !== "object") return;
+    const norm = normalizeWorkspacePath(
+      binding.normPath || binding.path || binding.workspace || binding.workspacePath
+    );
+    const workspaceId =
+      binding.workspaceId !== undefined && binding.workspaceId !== null
+        ? String(binding.workspaceId).trim()
+        : binding.projectId !== undefined && binding.projectId !== null
+        ? String(binding.projectId).trim()
+        : "";
+    if (!norm || !workspaceId) return;
+    const entry = {
+      workspaceId,
+      path: String(binding.path || binding.workspace || binding.workspacePath || norm),
+      title: String(binding.title || binding.name || ""),
+    };
+    if (typeof deps.saveWorkspaceMap === "function") {
+      try {
+        deps.saveWorkspaceMap(entry, norm);
+      } catch {}
+      return;
+    }
+    const current = readWorkspaceMap();
+    current[norm] = entry;
+    writeWorkspaceMap(current);
+  }
+
+  function persistWorkspaceBindingsFromControl(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.workspaceBinding && typeof data.workspaceBinding === "object") {
+      persistWorkspaceBinding(data.workspaceBinding);
+    }
+  }
 
   async function listTabs() {
     const result = await cdp.send("Target.getTargets");
@@ -1865,12 +1987,27 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
 
   async function finishControl(action, args, target) {
     const fnSrc = read(controlScriptPath);
+    const scriptArgs = args && typeof args === "object" ? { ...args } : {};
+    const workspaceScoped =
+      action === "create_workspace" ||
+      action === "open_workspace" ||
+      (action === "new_chat" &&
+        (scriptArgs.workspacePath ||
+          scriptArgs.path ||
+          scriptArgs.workspaceId !== undefined ||
+          scriptArgs.projectId !== undefined ||
+          scriptArgs.workspaceTitle ||
+          scriptArgs.title));
+    if (workspaceScoped && scriptArgs.workspaceMap === undefined) {
+      const map = readWorkspaceMap();
+      if (Object.keys(map).length) scriptArgs.workspaceMap = map;
+    }
     let data = null;
     try {
       data = await evaluate(
         cdp,
         target.targetId,
-        `(${fnSrc})(${JSON.stringify(action)}, ${JSON.stringify(args)})`,
+        `(${fnSrc})(${JSON.stringify(action)}, ${JSON.stringify(scriptArgs)})`,
         15000
       );
     } catch (err) {
@@ -1893,6 +2030,7 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
     if (!data || typeof data !== "object") {
       return { ok: false, error: "control_not_ready", url: null, sessionId: null, workspaceId: null };
     }
+    persistWorkspaceBindingsFromControl(data);
     if (data.ok === false) return data;
     if (!DOUBAO_NAV_ACTIONS.has(action)) return data;
 
@@ -2110,13 +2248,11 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
       const key = workspaceArg;
       const keyLower = key.toLowerCase();
       const keyNorm = normalizeWorkspacePath(key);
-      let match = projects.find(
-        (p) => String(p.projectId ?? p.workspaceId ?? p.id ?? "") === key
-      );
+      const projectIdOf = (p) => String(p.projectId ?? p.workspaceId ?? p.id ?? "");
+      const projectNameOf = (p) => String(p.title ?? p.name ?? "");
+      let match = projects.find((p) => projectIdOf(p) === key);
       if (!match) {
-        match = projects.find(
-          (p) => String(p.title ?? p.name ?? "").trim().toLowerCase() === keyLower
-        );
+        match = projects.find((p) => projectNameOf(p).trim().toLowerCase() === keyLower);
       }
       if (!match) {
         match = projects.find((p) => {
@@ -2125,41 +2261,53 @@ export function createDoubaoAdapter(scriptsDir, deps = {}) {
           return normalizeWorkspacePath(p.workspacePath) === keyNorm;
         });
       }
+      if (!match) {
+        const workspaceMap = readWorkspaceMap();
+        const cached = workspaceMap[keyNorm];
+        if (cached && cached.workspaceId) {
+          match = projects.find((p) => projectIdOf(p) === String(cached.workspaceId)) || null;
+        }
+      }
+      if (!match) {
+        const baseNorm = normalizeDoubaoWorkspaceName(doubaoWorkspaceBaseName(key));
+        if (baseNorm) {
+          const nameMatches = projects.filter(
+            (p) => normalizeDoubaoWorkspaceName(projectNameOf(p)) === baseNorm
+          );
+          if (nameMatches.length === 1) {
+            match = nameMatches[0];
+          } else if (nameMatches.length > 1) {
+            return {
+              worker: "doubao",
+              targetId: target.targetId,
+              ok: false,
+              reason: "workspace_name_ambiguous",
+              error: "workspace_name_ambiguous",
+              workspace: key,
+              projectCount: projects.length,
+              matchedBy: "name",
+              candidates: projects.slice(0, 20).map((p) => ({
+                workspaceId: projectIdOf(p),
+                title: projectNameOf(p),
+              })),
+              hint:
+                "Multiple projects share the normalized name of this path; pass workspaceId or forceCreate:true to create a separate project deliberately.",
+            };
+          }
+        }
+      }
       if (match) {
-        workspaceIdArg = String(match.projectId ?? match.workspaceId ?? match.id ?? "");
-        if (!workspaceTitleArg) workspaceTitleArg = String(match.title ?? match.name ?? "");
+        workspaceIdArg = projectIdOf(match);
+        if (!workspaceTitleArg) workspaceTitleArg = projectNameOf(match);
         if (!workspacePathArg) {
           const folders = Array.isArray(match.folders) ? match.folders : [];
           const primary = folders.find((f) => f && f.isPrimary) || folders[0] || null;
           workspacePathArg = String(match.workspacePath || (primary && primary.workspace) || "");
         }
       } else if (looksLikeLocalPath(key)) {
-        // P0-2: without folder/workspace bindings on the project list there is
-        // no evidence the path is unbound — creating a project here is exactly
-        // how duplicate projects appeared in the real client. Refuse with the
-        // candidate list so the caller can pick a real workspaceId instead.
-        const hasPathBindings = projects.some((p) => {
-          const folders = Array.isArray(p.folders) ? p.folders : [];
-          if (folders.some((f) => String((f && f.workspace) || "").trim())) return true;
-          return Boolean(String(p.workspacePath || "").trim());
-        });
-        if (projects.length > 0 && !hasPathBindings && args.forceCreate !== true) {
-          return {
-            worker: "doubao",
-            targetId: target.targetId,
-            ok: false,
-            reason: "workspace_path_unavailable",
-            error: "workspace_path_unavailable",
-            workspace: key,
-            projectCount: projects.length,
-            candidates: projects.slice(0, 20).map((p) => ({
-              workspaceId: String(p.projectId ?? p.workspaceId ?? p.id ?? ""),
-              title: String(p.title ?? p.name ?? ""),
-            })),
-            hint:
-              "Project list exposes no folder/workspace bindings, so a path match cannot be proven missing. Pass workspaceId, or set forceCreate:true to create a new project deliberately.",
-          };
-        }
+        // The live sidebar never exposes folderPath; a local path that matches
+        // no cached/name binding is passed through so create_workspace can make
+        // a verified decision instead of deadlocking with an unavailable error.
         workspacePathArg = workspacePathArg || key;
       } else {
         return {

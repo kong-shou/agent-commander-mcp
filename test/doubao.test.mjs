@@ -30,6 +30,15 @@ import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../adapters/commander-co
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
+const tempWorkspaceMapDir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-doubao-test-"));
+process.on("exit", () => {
+  try {
+    fs.rmSync(tempWorkspaceMapDir, { recursive: true, force: true });
+  } catch {}
+});
+let workspaceMapCounter = 0;
+const nextWorkspaceMapPath = () =>
+  path.join(tempWorkspaceMapDir, `workspace-map-${++workspaceMapCounter}.json`);
 const controlScriptSrc = fs.readFileSync(path.join(scriptsDir, "doubao_control.js"), "utf8");
 const statusScriptSrc = fs.readFileSync(path.join(scriptsDir, "check_doubao_status.js"), "utf8");
 const sendScriptSrc = fs.readFileSync(path.join(scriptsDir, "send_doubao_prompt.js"), "utf8");
@@ -297,13 +306,20 @@ function createHarness(overrides = {}) {
     );
   };
 
+  const adapterDeps = {
+    workspaceMapPath: nextWorkspaceMapPath(),
+    ...(overrides.workspaceMap
+      ? { readWorkspaceMap: () => overrides.workspaceMap }
+      : {}),
+    ...(overrides.adapterDeps && typeof overrides.adapterDeps === "object"
+      ? overrides.adapterDeps
+      : {}),
+  };
   const adapter = createDoubaoAdapter(scriptsDir, {
     cdp,
     evalInTarget,
     readScript,
-    ...(overrides.adapterDeps && typeof overrides.adapterDeps === "object"
-      ? overrides.adapterDeps
-      : {}),
+    ...adapterDeps,
   });
   return { adapter, calls, cdpCalls, tabs };
 }
@@ -1844,6 +1860,205 @@ test("P2-4 doubao_control new_chat reads beforeSession before click and is immed
   assert.equal(timer.clock.now, 0);
 });
 
+test("P2-4 doubao_control new_chat clicks the inner handler row (not the wrapper) for both chat and task modes", async () => {
+  for (const [chatMode, selector] of [
+    ["chat", '[data-testid="create_conversation_button"]'],
+    ["task", '[data-testid="create_office_task_button"]'],
+  ]) {
+    const location = {
+      href: "chrome://doubao-chat/chat/38463548810002178",
+      pathname: "/chat/38463548810002178",
+      origin: "",
+    };
+    const editor = {
+      tagName: "DIV",
+      innerText: "",
+      isContentEditable: true,
+      getAttribute(name) {
+        if (name === "contenteditable") return "true";
+        if (name === "data-testid") return "chat_input_input";
+        return "";
+      },
+    };
+    const clicks = [];
+    const oldBubble = { isConnected: true };
+    const inner = {
+      tagName: "DIV",
+      getAttribute(name) {
+        return name === "role" ? "button" : "";
+      },
+      getClientRects() {
+        return [{}];
+      },
+      click() {
+        clicks.push("inner");
+        oldBubble.isConnected = false;
+        location.href = "chrome://doubao-chat/chat";
+        location.pathname = "/chat";
+      },
+    };
+    inner.__reactProps$test = { onClick() {} };
+    const outer = {
+      tagName: "DIV",
+      children: [inner],
+      getAttribute(name) {
+        return name === "data-testid" ? "create_conversation_button" : "";
+      },
+      getClientRects() {
+        return [{}];
+      },
+      click() {
+        clicks.push("outer");
+      },
+    };
+    const document = {
+      title: "豆包",
+      querySelector(sel) {
+        if (sel === selector) return outer;
+        if (/ProseMirror|chat_input_input/.test(sel)) return editor;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes("receive_message")) return [oldBubble];
+        return [];
+      },
+    };
+    const timer = makeControlTimer();
+    const res = await timer.run("new_chat", { chatMode }, { document, location });
+    assert.equal(res.ok, true, chatMode);
+    assert.equal(res.editorReady, true, chatMode);
+    assert.equal(res.sessionId, null, chatMode);
+    assert.equal(res.previousSessionId, "38463548810002178", chatMode);
+    assert.equal(res.clickTarget.reason, "click_handler", chatMode);
+    assert.deepEqual(clicks, ["inner"], chatMode);
+  }
+});
+
+test("P2-4 doubao_control new_chat waits for a delayed route change, cleared editor and removed old bubbles", async () => {
+  const location = {
+    href: "chrome://doubao-chat/chat/38463548810002178",
+    pathname: "/chat/38463548810002178",
+    origin: "",
+  };
+  const editor = {
+    tagName: "DIV",
+    innerText: "",
+    isContentEditable: true,
+    getAttribute(name) {
+      if (name === "contenteditable") return "true";
+      return "";
+    },
+  };
+  const oldBubble = { isConnected: true };
+  let checks = 0;
+  const applyNavigation = () => {
+    if (location.pathname === "/chat") return;
+    oldBubble.isConnected = false;
+    location.href = "chrome://doubao-chat/chat";
+    location.pathname = "/chat";
+  };
+  const inner = {
+    tagName: "DIV",
+    getClientRects() {
+      return [{}];
+    },
+    click() {},
+  };
+  inner.__reactProps$test = { onClick() {} };
+  const outer = {
+    tagName: "DIV",
+    children: [inner],
+    getAttribute() {
+      return "";
+    },
+    getClientRects() {
+      return [{}];
+    },
+    click() {},
+  };
+  const document = {
+    title: "豆包",
+    querySelector(sel) {
+      if (sel.includes("create_conversation_button")) return outer;
+      if (/ProseMirror|chat_input_input/.test(sel)) {
+        checks += 1;
+        // Route + editor clear + bubble unmount land a few polls after the click.
+        if (checks > 3) applyNavigation();
+        return editor;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("receive_message")) return [oldBubble];
+      return [];
+    },
+  };
+  const timer = makeControlTimer();
+  const res = await timer.run("new_chat", { chatMode: "chat" }, { document, location });
+  assert.equal(res.ok, true);
+  assert.equal(res.editorReady, true);
+  assert.equal(res.url, "chrome://doubao-chat/chat");
+  assert.equal(res.waitState, "ready");
+  assert.ok(checks > 3);
+  assert.ok(timer.clock.now > 0);
+});
+
+test("P2-4 doubao_control new_chat does not report ready while stale message bubbles remain mounted", async () => {
+  const location = {
+    href: "chrome://doubao-chat/chat/38463548810002178",
+    pathname: "/chat/38463548810002178",
+    origin: "",
+  };
+  const editor = {
+    tagName: "DIV",
+    innerText: "",
+    isContentEditable: true,
+    getAttribute(name) {
+      return name === "contenteditable" ? "true" : "";
+    },
+  };
+  const oldBubble = { isConnected: true };
+  const inner = {
+    tagName: "DIV",
+    getClientRects() {
+      return [{}];
+    },
+    click() {
+      location.href = "chrome://doubao-chat/chat";
+      location.pathname = "/chat";
+    },
+  };
+  inner.__reactProps$test = { onClick() {} };
+  const outer = {
+    tagName: "DIV",
+    children: [inner],
+    getAttribute() {
+      return "";
+    },
+    getClientRects() {
+      return [{}];
+    },
+    click() {},
+  };
+  const document = {
+    title: "豆包",
+    querySelector(sel) {
+      if (sel.includes("create_office_task_button")) return outer;
+      if (/ProseMirror|chat_input_input/.test(sel)) return editor;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("receive_message")) return [oldBubble];
+      return [];
+    },
+  };
+  const timer = makeControlTimer();
+  const res = await timer.run("new_chat", { chatMode: "task" }, { document, location });
+  assert.equal(res.ok, true);
+  assert.equal(res.editorReady, false);
+  assert.equal(res.waitState, "old_messages_present");
+});
+
 function makeCreateWorkspaceEnv({ projectAfterCreate = null } = {}) {
   const clicked = { value: false };
   const handlerFiber = {
@@ -1985,24 +2200,116 @@ const WRITE_FAILED_SIGNALS = {
 
 const EDITOR_SELECTOR_STRICT = '[data-testid="chat_input"] .ProseMirror';
 
-test("P0-2 workspace shortcut refuses an unbound local path with candidates instead of creating a duplicate project", async () => {
+test("P0-2 workspace shortcut proceeds to create when projects expose no folder bindings instead of hard-blocking", async () => {
   const projects = [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p2", "Beta")];
   const h = createHarness({ workspaces: { ok: true, workspaces: projects, projects } });
   const res = await h.adapter.send({ prompt: "task", workspace: "D:\\Missing" });
-  assert.equal(res.ok, false);
-  assert.equal(res.reason, "workspace_path_unavailable");
-  assert.equal(res.error, "workspace_path_unavailable");
-  assert.equal(res.workspace, "D:\\Missing");
-  assert.equal(res.projectCount, 2);
-  assert.deepEqual(res.candidates, [
-    { workspaceId: "p1", title: "Alpha" },
-    { workspaceId: "p2", title: "Beta" },
-  ]);
-  assert.match(res.hint, /forceCreate:true/);
-  // the guard must fail before any control navigation or prompt write
-  assert.equal(h.calls.some((c) => c.kind === "control" && c.action === "create_workspace"), false);
-  assert.equal(h.calls.some((c) => c.kind === "control" && c.action === "open_workspace"), false);
-  assert.equal(h.calls.some((c) => c.kind === "send"), false);
+  assert.equal(res.ok, true);
+  assert.equal(res.route, "workspace");
+  assert.equal(res.workspaceId, "p-new");
+  assert.equal(res.workspaceCreated, true);
+  const createCall = h.calls.find((c) => c.kind === "control" && c.action === "create_workspace");
+  assert.ok(createCall, "create_workspace must be invoked");
+  assert.equal(createCall.args.path, "D:\\Missing");
+  assert.equal(h.calls.some((c) => c.kind === "control" && c.action === "open_workspace"), true);
+  assert.equal(h.calls.some((c) => c.kind === "send"), true);
+});
+
+test("P0-2 workspace shortcut resolves a cached path -> workspaceId mapping without recreating", async () => {
+  const projects = [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p2", "Beta")];
+  const h = createHarness({
+    workspaces: { ok: true, workspaces: projects, projects },
+    workspaceMap: {
+      "d:/missing": { workspaceId: "p2", path: "D:\\Missing", title: "Beta" },
+    },
+  });
+  const res = await h.adapter.send({ prompt: "task", workspace: "D:\\Missing" });
+  assert.equal(res.ok, true);
+  assert.equal(res.workspaceId, "p2");
+  assert.equal(res.workspaceTitle, "Beta");
+  assert.equal(res.workspaceCreated, false);
+  assert.equal(
+    h.calls.some((c) => c.kind === "control" && c.action === "create_workspace"),
+    false
+  );
+  const openCall = h.calls.find((c) => c.kind === "control" && c.action === "open_workspace");
+  assert.equal(openCall.args.workspaceId, "p2");
+});
+
+test("P0-2 workspace shortcut falls back to normalized project-name matching for unbound paths", async () => {
+  const projects = [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p2", "Beta")];
+  const h = createHarness({ workspaces: { ok: true, workspaces: projects, projects } });
+  const res = await h.adapter.send({ prompt: "task", workspace: "D:\\work\\alpha\\" });
+  assert.equal(res.ok, true);
+  assert.equal(res.workspaceId, "p1");
+  assert.equal(res.workspaceTitle, "Alpha");
+  assert.equal(res.workspaceCreated, false);
+  assert.equal(
+    h.calls.some((c) => c.kind === "control" && c.action === "create_workspace"),
+    false
+  );
+  const openCall = h.calls.find((c) => c.kind === "control" && c.action === "open_workspace");
+  assert.equal(openCall.args.workspaceId, "p1");
+});
+
+test("P0-2 adapter persists a created workspaceBinding and reuses it on later dispatches", async () => {
+  const mapPath = nextWorkspaceMapPath();
+  const projects = [makeUnboundProject("p1", "Alpha")];
+  const first = createHarness({
+    adapterDeps: { workspaceMapPath: mapPath },
+    workspaces: { ok: true, workspaces: projects, projects },
+    createWorkspace: (args) => ({
+      ok: true,
+      existed: false,
+      workspace: args.path,
+      workspaceId: "p8",
+      projectId: "p8",
+      title: "New",
+      workspaceBinding: {
+        normPath: "d:/new",
+        path: args.path,
+        workspaceId: "p8",
+        title: "New",
+      },
+    }),
+    openWorkspace: (args) => ({
+      ok: true,
+      workspaceId: args.workspaceId,
+      projectId: args.workspaceId,
+      title: "New",
+      workspacePath: "D:\\New",
+      editorReady: true,
+    }),
+  });
+  const created = await first.adapter.send({ prompt: "task", workspacePath: "D:\\New" });
+  assert.equal(created.ok, true);
+  assert.equal(created.workspaceId, "p8");
+  const saved = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+  assert.equal(saved["d:/new"].workspaceId, "p8");
+
+  const second = createHarness({
+    adapterDeps: { workspaceMapPath: mapPath },
+    workspaces: {
+      ok: true,
+      workspaces: [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p8", "New")],
+      projects: [makeUnboundProject("p1", "Alpha"), makeUnboundProject("p8", "New")],
+    },
+    openWorkspace: (args) => ({
+      ok: true,
+      workspaceId: args.workspaceId,
+      projectId: args.workspaceId,
+      title: "New",
+      editorReady: true,
+    }),
+  });
+  // The second harness reads the persisted file map; no create_workspace call.
+  const reused = await second.adapter.send({ prompt: "task", workspace: "D:\\New" });
+  assert.equal(reused.ok, true);
+  assert.equal(reused.workspaceId, "p8");
+  assert.equal(
+    second.calls.some((c) => c.kind === "control" && c.action === "create_workspace"),
+    false
+  );
 });
 
 test("P0-2 forceCreate:true bypasses the workspace path guard and creates the project deliberately", async () => {
