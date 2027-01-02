@@ -39,6 +39,7 @@ const PENDING_SUBMIT_STATES = new Set([
   "retrying",
 ]);
 const HISTORICAL_JOB_STATES = new Set(["done", "observed", "expired"]);
+const DEFAULT_ZOMBIE_TTL_MS = 2 * 60 * 60 * 1000;
 const CONVERSATION_META_CACHE_TTL_MS = 5000;
 const CONVERSATION_META_SQLITE_BATCH = 500;
 const RENAME_RETRY_CODES = new Set([
@@ -1130,6 +1131,11 @@ function buildFlowSnapshotUnsafe(opts) {
     Number.isFinite(limitRaw) && limitRaw > 0
       ? Math.min(5000, Math.floor(limitRaw))
       : DEFAULT_FLOW_LIMIT;
+  const zombieTtlRaw = Number(opts.zombieTtlMs);
+  const zombieTtlMs =
+    Number.isFinite(zombieTtlRaw) && zombieTtlRaw >= 0
+      ? zombieTtlRaw
+      : DEFAULT_ZOMBIE_TTL_MS;
 
   const jobs = toList(
     opts.jobs !== undefined
@@ -1232,7 +1238,10 @@ function buildFlowSnapshotUnsafe(opts) {
   });
 
   traces.forEach((event, index) => {
-    const key = textOf(event.jobKey) || textOf(event.id) || `trace:${index}`;
+    const callId = textOf(event?.meta?.callId);
+    const key = callId
+      ? `api:${callId}`
+      : textOf(event.jobKey) || textOf(event.id) || `trace:${index}`;
     const flow = getFlow(key);
     if (flow) flow._traces.push(event);
   });
@@ -1249,7 +1258,28 @@ function buildFlowSnapshotUnsafe(opts) {
     const inboxRows = flow._inbox
       .map((event, index) => ({ event, index, stamp: parseStamp(event.createdAt) ?? 0 }))
       .sort((a, b) => a.stamp - b.stamp || a.index - b.index);
-    const latestInbox = inboxRows.length ? inboxRows[inboxRows.length - 1].event : null;
+    // A jobKey can be reused across server restarts. Events from an earlier
+    // round of the same jobKey must not settle or fail the current round, so
+    // everything from the current round is anchored at the latest dispatch or
+    // the current job's creation time (whichever is newer).
+    let latestDispatchRow = null;
+    for (let i = traceRows.length - 1; i >= 0; i -= 1) {
+      if (traceRows[i].event.kind === "dispatch") {
+        latestDispatchRow = traceRows[i];
+        break;
+      }
+    }
+    const roundAnchors = [parseStamp(job?.createdAt), latestDispatchRow?.stamp ?? null].filter(
+      (value) => value !== null && Number.isFinite(value)
+    );
+    const roundStartMs = roundAnchors.length ? Math.max(...roundAnchors) : null;
+    const withinRound = (stamp) =>
+      roundStartMs === null || (Number.isFinite(stamp) && stamp >= roundStartMs);
+    const scopedTraceRows = traceRows.filter((row) => withinRound(row.stamp));
+    const scopedInboxRows = inboxRows.filter((row) => withinRound(row.stamp));
+    const latestInbox = scopedInboxRows.length
+      ? scopedInboxRows[scopedInboxRows.length - 1].event
+      : null;
 
     let worker =
       knownWorker(job?.worker) ||
@@ -1329,7 +1359,7 @@ function buildFlowSnapshotUnsafe(opts) {
 
     // ---- submit state (inbox delivery + submit trace events) ----
     let submit = { target: conversationId || "", via: "", state: "none" };
-    for (const row of inboxRows) {
+    for (const row of scopedInboxRows) {
       const ev = row.event;
       const state = ev.consumedAt ? "consumed" : ev.deliveredAt ? "delivered" : "pending";
       const via =
@@ -1343,7 +1373,7 @@ function buildFlowSnapshotUnsafe(opts) {
       };
     }
     let submitTraceStatus = "";
-    for (const row of traceRows) {
+    for (const row of scopedTraceRows) {
       const ev = row.event;
       if (ev.kind !== "submit") continue;
       const target = textOf(ev.to) || textOf(ev.conversationId) || submit.target || "";
@@ -1382,7 +1412,7 @@ function buildFlowSnapshotUnsafe(opts) {
     const submitFailed = submitStateNorm === "failed" || submitStateNorm === "error";
 
     let latestTerminalTrace = null;
-    for (const row of traceRows) {
+    for (const row of scopedTraceRows) {
       if (
         row.event.kind === "complete" ||
         row.event.kind === "error" ||
@@ -1399,7 +1429,17 @@ function buildFlowSnapshotUnsafe(opts) {
         ev.kind === "error" ||
         ["failed", "error", "timeout", "expired"].includes(st);
     }
-    const failed = Boolean(jobFailed || inboxFailed || traceFailed || submitFailed);
+    // Historical complete:error/timeout or inbox error/timeout must not keep a
+    // task failed once the submit pipeline already settled it as delivered/consumed.
+    const submitSettled =
+      !jobFailed &&
+      !submitFailed &&
+      (submitStateNorm === "delivered" || submitStateNorm === "consumed");
+    const failed = Boolean(
+      jobFailed ||
+        submitFailed ||
+        (!submitSettled && (inboxFailed || traceFailed))
+    );
 
     const hasCompletion =
       jobTerminal ||
@@ -1422,14 +1462,60 @@ function buildFlowSnapshotUnsafe(opts) {
         (textOf(lastLifecycle.event.status) === "running" ||
           !textOf(lastLifecycle.event.status))
     );
+    const lastLifecycleStamp = lastLifecycle ? lastLifecycle.stamp : null;
+    const traceOnly = !job;
+    const hasTraceJobKey = traceRows.some((row) => Boolean(textOf(row.event.jobKey)));
+    const hasTraceCallId = traceRows.some((row) => Boolean(textOf(row.event.meta?.callId)));
+    const isApiAgentFlow = traceRows.some((row) => Boolean(apiAgentRoleOf(row.event)));
+    // Legacy api_agent dispatch records (no jobKey, no callId, no active lease)
+    // never close on their own, so they must not linger as independent running flows.
+    const legacyApiOrphan =
+      traceOnly &&
+      !hasActiveLease &&
+      isApiAgentFlow &&
+      !hasTraceJobKey &&
+      !hasTraceCallId;
+    // A trace-only dispatch with no lease and no pending job that is older than
+    // the zombie TTL is a dead leftover, not a live running task.
+    const zombieDispatch = Boolean(
+      traceOnly &&
+        !hasActiveLease &&
+        traceRunning &&
+        !legacyApiOrphan &&
+        lastLifecycleStamp !== null &&
+        nowMs - lastLifecycleStamp > zombieTtlMs
+    );
+    const jobCreatedMs = parseStamp(job?.createdAt);
+    const jobUpdatedMs = parseStamp(job?.updatedAt);
+    const jobActivityMs = jobUpdatedMs !== null ? jobUpdatedMs : jobCreatedMs;
+    const jobFresh =
+      jobActivityMs === null ? true : nowMs - jobActivityMs <= zombieTtlMs;
+    const jobRecentTrace =
+      lastLifecycleStamp !== null &&
+      jobCreatedMs !== null &&
+      lastLifecycleStamp >= jobCreatedMs &&
+      nowMs - lastLifecycleStamp <= zombieTtlMs;
+    const jobStale =
+      Boolean(job) &&
+      jobPending &&
+      !latestInbox &&
+      !latestTerminalTrace &&
+      !hasActiveLease &&
+      !jobFresh &&
+      !jobRecentTrace;
+    const staleFlow =
+      zombieDispatch ||
+      (legacyApiOrphan && !hasCompletion) ||
+      jobStale;
 
     let running = false;
     if (!failed) {
       if (job) {
-        running = jobPending && !latestInbox && !latestTerminalTrace;
+        running =
+          jobPending && !latestInbox && !latestTerminalTrace && !jobStale;
       } else {
         running =
-          !hasCompletion && (traceRunning || hasActiveLease);
+          !hasCompletion && !staleFlow && (traceRunning || hasActiveLease);
       }
     }
 
@@ -1443,6 +1529,7 @@ function buildFlowSnapshotUnsafe(opts) {
     else if (delivered) state = "delivered";
     else if (submitPending) state = "pendingSubmit";
     else if (running) state = "running";
+    else if (staleFlow) state = "stale";
     else if (hasCompletion) state = "delivered";
     else {
       // Standalone trace-only gate/auth event (e.g. api_agent judge/reviewer):
@@ -1481,7 +1568,7 @@ function buildFlowSnapshotUnsafe(opts) {
     }
 
     let gate = null;
-    for (const row of traceRows) {
+    for (const row of scopedTraceRows) {
       if (row.event.kind === "gate" && textOf(row.event.status)) {
         gate = textOf(row.event.status);
       }
@@ -1527,7 +1614,12 @@ function buildFlowSnapshotUnsafe(opts) {
       submit: cleanSubmit,
       events,
     };
-    if (historicalNoSubmitRecord) outFlow.meta = { noSubmitRecord: true };
+    if (historicalNoSubmitRecord || staleFlow) {
+      outFlow.meta = {
+        ...(historicalNoSubmitRecord ? { noSubmitRecord: true } : {}),
+        ...(staleFlow ? { stale: true } : {}),
+      };
+    }
 
     if (liveProbeEnabled && String(outFlow.worker).toLowerCase() === "gemini-web") {
       const flowChatId = extractGeminiChatId(outFlow.sessionId);

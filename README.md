@@ -6,7 +6,7 @@ Zero-dependency unified local stdio MCP server for orchestrating multiple AI har
 
 | Worker | Transport | Notes |
 | --- | --- | --- |
-| `gemini-web` | Chrome CDP (`DevToolsActivePort`) | Pairs with [Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) for local file/command execution, plus built-in official GraphQL quota lookup (zero extension dependency). |
+| `gemini-web` | Chrome CDP (dedicated Chrome `9333`) | Pairs with [Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) for local file/command execution, plus built-in official GraphQL quota lookup (zero extension dependency). Never connects to the user's main Chrome (`DevToolsActivePort` / `9222`). |
 | `doubao` | Doubao Desktop CDP (`9223` default) | Start Doubao with `"D:\Doubao\app\Doubao.exe" --remote-debugging-port=9223` (or set `DOUBAO_WS_URL`). Supports projects/workspaces bound to local folders, new task/chat conversations, conversation switching, and compact status (`sessionId` / `workspaceId` / `inWorkspace`). `worker_send` defaults to a fresh task chat (`newChat=true`, `chatMode="task"`) so the user's open chat is not polluted. Completion notices carry text output (`lastResponseTail`); generated images stay in the Doubao conversation (no image export yet). |
 | `deepseek` | DSH desktop bridge (`dsh-commander-bridge` plugin), `dsh headless` fallback | Preferred: drives the running DeepSeek Harness desktop app (same profile/models/plugins) through a loopback HTTP bridge — visible DSH sessions, model switching (including `provider/model` shorthand), workspaces, slash commands, subagent settings. Falls back to `dsh headless "<prompt>"` only when the bridge is not reachable (headless needs its provider credential). |
 | `codex` | Native CLI (`codex exec`) | Auto-activates once `codex` is installed in `PATH` (or `CODEX_BIN` is set). |
@@ -34,7 +34,7 @@ Modify `adapters/worker-roles.mjs` to change duties, then re-run the plugin inst
 | `worker_list` | Compact worker list (includes `opencode`): `{ workers: [{ worker, available, enabled, policyEnabled, mode, defaultModel?, role, activeJobs?, note? }], apiAgent: { available, configured, keySource, provider, model, enabledRoles } }` (`defaultModel` is shown for workers that expose it, e.g. `opencode`; worker note only when unavailable; `apiAgent` is masked). `verbose:true` returns full worker descriptors, duties, and routing table. |
 | `api_agent` | Unified low-token API micro-proxy (`opencode-go` / `deepseek-v4.1-flash` by default, or any OpenAI-compatible gateway). Roles: `scout` (safe cwd file/pattern snippets → ≤350-char coordinate card with `file:line` + signature + constraints), `judge` (`git diff --stat` + goal/workerOutput/testOutput → compact JSON `{verdict:"PASS"|"WARN"|"NEEDS_FIX",summary,issues,nextAction?}`; non-git safely degrades; `mode:"continue_check"` with `goal`/`workerOutput`/`reason:"tool_limit"` → compact `{verdict:"DONE"|"CONTINUE"|"ABORT",summary}` ignoring polite expansion offers, fail-open `ABORT`), `reviewer` (capped `git diff` or safe files → JSON `{status:"clean"|"issues",p0,p1,p2,summary}`), `ask` (quick direct answer `{ok,role,model,text,usage?}`), `status` (masked API status), `test` (short `/chat/completions` ping → `{ok,latencyMs,provider,model,replyPreview?,error?}`). API keys are never echoed or logged. |
 | `worker_status` | Compact status for any worker (`gemini-web`, `doubao`, `deepseek`, `codex`, `opencode`); accepts `jobId` or `sessionId` for deepseek, and `verbose:true` for full diagnostics + 4000-char tails. For `opencode` it reports `sessionId`, `state` (`running`/`idle`/`error`/`timeout`/`aborted`), `reply` / `lastReply.text` (final reply text parsed from `--format json`; `raw`/`default` mode keeps raw text in `stdoutTail` and leaves `reply` empty), `usage` (token totals `input`/`output`/`reasoning`/`cacheRead`/`cacheWrite`/`total`), `cost`, `tools` (tool-call summary), `events` (JSON event count), `stdoutTail`, `stderrTail`, `exitCode`, etc. |
-| `worker_send` | Dispatch a task prompt to any worker. Unified `workspace` shortcut (name / id / local path, auto-creates a missing local path in one step) for deepseek & doubao; deepseek `model` accepts `provider/model` shorthand and new sessions default to `permission: "danger-full-access"` (override with `permission: "read-only"|"workspace-write"|"auto"|"default"`; continuation only switches when explicitly passed); doubao defaults to a new task chat (`newChat=true`, `chatMode="task"|"chat"`, optional `sessionId` / `workspaceId` / `workspacePath`+`workspaceTitle`, `newChat:false` stays in current chat). For `opencode` (`worker:"opencode"`): `prompt` (required), `cwd`/`workspace`/`workspacePath`, `model` (`"provider/model"` shorthand or `provider`+`model`, default `opencode-go/deepseek-v4.1-flash`), `reasoningEffort`/`variant` (→ `--variant`), `agent`/`agentPreset` (→ `--agent`, e.g. `build`/`plan`/custom), `sessionId` (→ `--session`), `continueLast` (→ `--continue`), `fork` (→ `--fork`; needs session/continue, auto-adds `--continue` when passed alone), `title` (→ `--title`), `files` (array, each → `--file`), `format` (default `"json"` → `--format json`; `"raw"`/`"default"` → `--format default` raw text), `timeoutMs` (default `600000`; on expiry terminates the child process and marks `timeout`), optional `thinking:true` (→ `--thinking`), plus `dryRun`, `goal`, `noWake`, `conversationId`, `verbose`; all CLI options are separated from the prompt by `--`. Returns `jobId` (`opencode_N`) with `state:"running"` for opencode, and compact `wake: { armed:true }` or `{ armed:false, reason }` for wake-capable workers. |
+| `worker_send` | Dispatch a task prompt to any worker. Unified `workspace` shortcut (name / id / local path, auto-creates a missing local path in one step) for deepseek & doubao; deepseek `model` accepts `provider/model` shorthand and new sessions default to `permission: "danger-full-access"` (override with `permission: "read-only"|"workspace-write"|"auto"|"default"`; continuation only switches when explicitly passed); doubao defaults to a new task chat (`newChat=true`, `chatMode="task"|"chat"`, optional `sessionId` / `workspaceId` / `workspacePath`+`workspaceTitle`, `newChat:false` stays in current chat). For `opencode` (`worker:"opencode"`): `prompt` (required), `cwd`/`workspace`/`workspacePath`, `model` (`"provider/model"` shorthand or `provider`+`model`, default `opencode-go/deepseek-v4.1-flash`), `reasoningEffort`/`variant` (→ `--variant`), `agent`/`agentPreset` (→ `--agent`, e.g. `build`/`plan`/custom), `sessionId` (→ `--session`), `continueLast` (→ `--continue`), `fork` (→ `--fork`; needs session/continue, auto-adds `--continue` when passed alone), `title` (→ `--title`), `files` (array, each → `--file`), `format` (default `"json"` → `--format json`; `"raw"`/`"default"` → `--format default` raw text), `timeoutMs` (initial deadline, default `1800000`; kept alive while output is still flowing, only killed after `idleTimeoutMs` = `300000` of no progress or at `maxTimeoutMs` = `3600000` hard ceiling, with `timeoutReason` = `stalled_no_progress` | `hard_ceiling_reached`), optional `idleTimeoutMs` / `maxTimeoutMs`, optional `thinking:true` (→ `--thinking`), plus `dryRun`, `goal`, `noWake`, `conversationId`, `verbose`; all CLI options are separated from the prompt by `--`. Returns `jobId` (`opencode_N`) with `state:"running"` for opencode, and compact `wake: { armed:true }` or `{ armed:false, reason }` for wake-capable workers. |
 | `worker_wait` | Block until a worker finishes (default 60s, max 150s) or return `done:false` to keep waiting. Accepts `jobId` or `sessionId`; natively supports `opencode` jobs (`opencode_N`). `verbose:true` keeps full fields/tails. |
 | `dsh_control` | DeepSeek Harness desktop bridge control: `health` / `models` / `set_model` / `workspaces` / `create_workspace` / `create_session` / `commands` / `run_command` / `permission_get` / `permission_set` / `subagent_get` / `subagent_set` / `abort`. Query actions return compact defaults (`models` groups with model ids + efforts, `workspaces` with session counts + 3 recent, `commands` as `"/name: desc"` strings); pass `verbose:true` for full catalog/sessionIds/raw objects and `limit?` to cap lists. `model` accepts `provider/model` shorthand in `set_model` / `create_session`. `permission_get(sessionId)` returns `{ current, defaultPreset?, options }`; `permission_set(sessionId, permission)` applies presets (`full`/`all`/`完全权限`/`danger-full-access`, `workspace`/`workspace-write`, `readonly`/`read-only`, `auto`), with automatic `/permission` slash-command fallback on old bridges. |
 | `doubao_control` | Doubao desktop workspace/session control: `workspaces` (alias `projects`), `create_workspace` (alias `create_project`; `path`/`cwd`, `title`/`name`, `forceCreate?`), `open_workspace` (alias `open_project`), `new_chat` (`chatMode`, optional workspace), `conversations` (default recent 8 → `[{sessionId,title}]`), `open_conversation`, `inspect`, `tabs` (alias `views` → per-view list with `targetId`/`viewId`/`state`/`editorEditable`/`textboxReady`/`sessionId`/`leased`). `health:false` skips the live editor probe; `verbose:true` returns full metadata/hrefs; `limit?` caps lists. |
@@ -97,7 +97,9 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
       "defaultModel": "opencode-go/deepseek-v4.1-flash",
       "defaultFormat": "json",
       "defaultAgent": "",
-      "timeoutMs": 600000
+      "timeoutMs": 1800000,
+      "idleTimeoutMs": 300000,
+      "maxTimeoutMs": 3600000
     }
   },
   "policy": {
@@ -119,7 +121,9 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
 | `workers.opencode.defaultModel` | `"opencode-go/deepseek-v4.1-flash"` | 未传 `model` / `provider` 时的默认模型。 |
 | `workers.opencode.defaultFormat` | `"json"` | 默认输出格式（`--format json`）；调用级 `format: "raw"` / `"default"` 可切到 `--format default` 原始文本模式。 |
 | `workers.opencode.defaultAgent` | `""` | 未传 `agent` / `agentPreset` 时的默认 `--agent`（如 `build`、`plan` 或自定义 agent）；留空用 CLI 默认。 |
-| `workers.opencode.timeoutMs` | `600000` | 默认超时毫秒数；超时杀进程树并把 job 标为 `timeout`。 |
+| `workers.opencode.timeoutMs` | `1800000` | 初始超时毫秒数（30 分钟）；到点若仍有进展则按 `idleTimeoutMs` 顺延宽限窗口，仅卡死或到硬上限才杀进程树并标 `timeout`。 |
+| `workers.opencode.idleTimeoutMs` | `300000` | 无任何输出进展超过该毫秒数判定卡死（`timeoutReason:"stalled_no_progress"`）。 |
+| `workers.opencode.maxTimeoutMs` | `3600000` | 从任务开始的硬上限毫秒数（60 分钟），到点必杀（`timeoutReason:"hard_ceiling_reached"`）。 |
 | `policy.workers.opencode.enabled` | `true` | 是否允许向 `opencode` 派活。 |
 | `policy.workers.opencode.role` | `""` | 可选的角色覆盖；留空使用内置专长标签。 |
 | `policy.workers.opencode.promptPrefix` | `""` | 每次发送给 opencode 的 prompt 前缀（留空不添加）。 |
@@ -140,7 +144,9 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
 | `title` | 会话标题，传给 CLI `--title`。 |
 | `files` | 字符串数组，每一项生成一个 `--file`。 |
 | `format` | 默认 `"json"` → `--format json`；`"raw"` / `"default"` → `--format default`，走原始文本模式。 |
-| `timeoutMs` | 默认 `600000`；超时杀进程树并把 job 标为 `timeout`。 |
+| `timeoutMs` | 初始截止时间，默认 `1800000`（30 分钟）。到点若近期仍有 stdout/stderr 进展（`< idleTimeoutMs`）且未超过 `maxTimeoutMs`，自动顺延宽限窗口（`timeoutExtensions += 1`）绝不中断；仅在真正无进展超过 `idleTimeoutMs`（`timeoutReason:"stalled_no_progress"`）或达到硬上限 `maxTimeoutMs`（`timeoutReason:"hard_ceiling_reached"`）时杀进程树并把 job 标为 `timeout`。 |
+| `idleTimeoutMs` | 可选，默认 `300000`（5 分钟）；无任何输出进展超过该值才判定卡死。 |
+| `maxTimeoutMs` | 可选，默认 `3600000`（60 分钟）；从任务开始的硬上限，到点必杀。 |
 | `thinking` | 可选，`thinking:true` → `--thinking`。 |
 | 通用控制参数 | `dryRun`、`goal`、`noWake`、`conversationId`、`verbose`（由适配器 / 唤醒层处理）。 |
 
@@ -152,7 +158,7 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
   "prompt": "梳理 project-routing 的入口和调用链，给出 file:line 坐标，不要改文件",
   "cwd": "D:\\work\\project",
   "goal": "定位路由入口与调用链",
-  "timeoutMs": 600000
+  "timeoutMs": 1800000
 }
 ```
 
@@ -209,7 +215,7 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
 
 ### 专用 Chrome（9333）+ Rust `gemini-bridge.exe`
 
-`gemini-web` 默认优先连接一台**专用轻量 Chrome**（CDP 端口 `9333`、独立 profile，当前真机上已在跑），并通过 Rust 单文件版 `gemini-bridge` 获得原生的**中途插话**能力：不抢窗口焦点、不占标签页租约、会话正在 `running` 时也能插入。关闭时（`enabled: false`）走完整旧路径，行为与旧版一致。
+`gemini-web` 默认优先连接一台**专用轻量 Chrome**（CDP 端口 `9333`、独立 profile，当前真机上已在跑），并通过 Rust 单文件版 `gemini-bridge` 获得原生的**中途插话**能力：不抢窗口焦点、不占标签页租约、会话正在 `running` 时也能插入。关闭或不可达时返回清晰错误（不会再回退用户主浏览器）。
 
 默认 CLI 是 **`gemini-bridge-rs` 的 release 单文件 `.exe`**（`D:\Gemini work\gemini-bridge-rs\target\release\gemini-bridge.exe`）：`.exe` 由适配器**直接 `execFile`**，不经 `cmd.exe`，所有 flag 与 prompt 都以原始 argv 逐个送达；旧的 Python Fork（`gemini-bridge-cli.cmd`）仍作为**回退**支持，配置里把 `bridgeCliPath` 指回去即可。
 
@@ -255,11 +261,11 @@ Environment: `OPENCODE_GO_API_KEY` (preferred), `OPENCODE_API_KEY` (fallback). K
 
 **CDP 端点优先级**
 
-1. `CHROME_WS_URL` —— 最高优先级，行为不变的向后兼容入口。
-2. 专用 Chrome —— `dedicatedChrome.enabled` 为真且 `GET http://127.0.0.1:<port>/json/version` 探测成功时，用它的 `webSocketDebuggerUrl`（探测约 1.5s 超时，从不抛错）。
-3. 回落主 Chrome —— 原有 `DevToolsActivePort` / `CHROME_DEVTOOLS_ACTIVE_PORT` 逻辑与错误信息完全不变。
+1. `GEMINI_CHROME_CDP_URL` / `CHROME_WS_URL` —— 显式覆盖入口（`http(s)://` 基址或 `ws(s)://` 调试地址）。
+2. 专用 Chrome —— `dedicatedChrome.enabled` 为真且 `GET http://127.0.0.1:<port>/json/version` 探测成功时，用它的 `webSocketDebuggerUrl`（探测约 1.5s 超时，从不抛错）；不可达时返回清晰错误（可按需调用 `gemini-bridge-rs` 专用 launcher 拉起 9333）。
+3. 已彻底移除主浏览器回退 —— 不读取 `DevToolsActivePort` / `CHROME_DEVTOOLS_ACTIVE_PORT`，绝不连接用户主浏览器的 `9222`。
 
-解析是惰性异步的（在 `CdpClient.ensureConnected` 的 `await` 里完成），不增加启动开销；`dedicatedChrome.enabled: false` 时只走 1 → 3，等价旧行为。`describe()` 附带 `bridgeCliPath` 与 `dedicatedChrome`（`enabled` / `port` / `profile`，探测可用时再加 `ready`）。
+解析是惰性异步的（在 `CdpClient.ensureConnected` 的 `await` 里完成），不增加启动开销；`dedicatedChrome.enabled: false` 且未设置显式覆盖时直接给出清晰错误。`describe()` 附带 `bridgeCliPath` 与 `dedicatedChrome`（`enabled` / `port` / `profile`，探测可用时再加 `ready`）。
 
 **冷启动：什么时候会拉起浏览器**
 
@@ -357,7 +363,7 @@ Open a second Doubao chat view (another launcher/chat surface — `viewId=102` i
 
 Antigravity native plugin settings page backend (`sidecar.json` + `main.mjs`, HTML in `web/index.html`):
 
-- `GET /`, `GET /index.html` → `web/index.html`; `GET /api/config` → masked config + `configPath` + `envStatus { envName, hasEnvKey }`; `POST /api/config` (`{ config, clearApiKey? }`) → saved masked config + `savedAt`; `POST /api/test-api` → `apiWorker.testConnection(...)`; `GET /api/status` → concurrent ≤1200ms probes for DSH bridge (`127.0.0.1:8788/health` + `/workspaces`), Doubao CDP, Chrome `DevToolsActivePort`, and API status (`version: "1.6.3"`). The card 03 Gemini Web section exposes the 3 auto-continue controls with the same deep/light theme, narrow-screen layout, dirty detection, reset and save behavior.
+- `GET /`, `GET /index.html` → `web/index.html`; `GET /api/config` → masked config + `configPath` + `envStatus { envName, hasEnvKey }`; `POST /api/config` (`{ config, clearApiKey? }`) → saved masked config + `savedAt`; `POST /api/test-api` → `apiWorker.testConnection(...)`; `GET /api/status` → concurrent ≤1200ms probes for DSH bridge (`127.0.0.1:8788/health` + `/workspaces`), Doubao CDP, dedicated Gemini Chrome (`127.0.0.1:9333/json/version`), and API status (`version: "1.6.3"`). The card 03 Gemini Web section exposes the 3 auto-continue controls with the same deep/light theme, narrow-screen layout, dirty detection, reset and save behavior.
 - Managed mode (`ANTIGRAVITY_SIDECAR_WEB_PORT` set): dynamic `import('sidecar_sdk')` + `new SidecarApp()` (`app.page` / `app.api` / `app.run`). Standalone dev mode: `npm run settings` (`--dev`, defaults to `127.0.0.1:4789`).
 
 ## Zero-Reminder Commander Mode
@@ -458,7 +464,7 @@ Add to `~/.gemini/config/mcp_config.json`:
 
 ### Environment Variables
 
-- `CHROME_DEVTOOLS_ACTIVE_PORT` / `CHROME_WS_URL`: Override Chrome CDP discovery for `gemini-web`.
+- `GEMINI_CHROME_CDP_URL` / `CHROME_WS_URL`: Explicit dedicated-Chrome CDP endpoint for `gemini-web` (`http(s)://` base or `ws(s)://` debugger URL). The main Chrome `DevToolsActivePort` / `9222` is never discovered or used.
 - `DOUBAO_DEVTOOLS_ACTIVE_PORT` / `DOUBAO_CDP_PORT` / `DOUBAO_WS_URL`: Override Doubao desktop CDP discovery (`9223` default).
 - `DSH_BIN`: Override DeepSeek Harness CLI (`dsh`) executable path.
 - `CODEX_BIN`: Override Codex CLI (`codex`) executable path.

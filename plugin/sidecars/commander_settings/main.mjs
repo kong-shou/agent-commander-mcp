@@ -12,7 +12,7 @@
  *   GET  /api/flow/snapshot      -> { ok, version, updatedAt, counts, flows, activeLeases, recentEvents, archive }
  *   GET  /api/flow/stream        -> SSE snapshot stream (standalone node:http only)
  *   POST /api/flow/release-lease -> { jobKey?, resourceKey? } -> { ok, released }
- *   GET  /api/archive            -> { ok, items, tree, count, archivableCount }
+ *   GET  /api/archive            -> { ok, items, tree, count, archivableCount, probeOk, probeError, probeSource, liveTabCount }
  *   POST /api/archive            -> { keys? , sessions?, autoEligible?, reason? } -> { ok, archivedCount, items, tree, count, archivableCount }
  *   POST /api/archive/restore    -> { key } -> { ok, restored, key, items, tree, count, archivableCount }
  *   GET  /api/board              -> { ok, generatedAt, boards, tasks, claims, handoff, protectedFiles, revertAlerts, messages, counts }
@@ -41,6 +41,11 @@ import {
   resolveConfigPath,
   saveConfig,
 } from "../../lib/commander-config.mjs";
+import {
+  probeGeminiLiveTabs,
+  resolveGeminiBridgeSettings,
+  resolveGeminiCdpEnvUrl,
+} from "../../lib/gemini-chrome.mjs";
 import { createApiWorker } from "../../lib/api-worker.mjs";
 import { releaseLease, resolveLeasesPath } from "../../lib/commander-leases.mjs";
 import {
@@ -68,7 +73,7 @@ const DEFAULT_HOST = "127.0.0.1";
 const VERSION = "1.7.1";
 const DEFAULT_OPENCODE_MODEL = "opencode-go/deepseek-v4.1-flash";
 const DEFAULT_OPENCODE_BIN_WIN = "D:\\Tools\\opencode\\opencode.cmd";
-const DEFAULT_OPENCODE_TIMEOUT_MS = 600000;
+const DEFAULT_OPENCODE_TIMEOUT_MS = 1800000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const FLOW_DEFAULT_LIMIT = 80;
 const SSE_DEFAULT_DEBOUNCE_MS = 150;
@@ -159,25 +164,6 @@ function isAllowedStandaloneRequest(req, localPort) {
     if (normalized && normalized !== "same-origin" && normalized !== "none") return false;
   }
   return true;
-}
-
-function resolveChromeActivePortPath(env) {
-  if (env.CHROME_DEVTOOLS_ACTIVE_PORT) return env.CHROME_DEVTOOLS_ACTIVE_PORT;
-  if (process.platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "Google", "Chrome", "User Data", "DevToolsActivePort");
-  }
-  if (process.platform === "darwin") {
-    return path.join(
-      os.homedir(),
-      "Library",
-      "Application Support",
-      "Google",
-      "Chrome",
-      "DevToolsActivePort"
-    );
-  }
-  return path.join(os.homedir(), ".config", "google-chrome", "DevToolsActivePort");
 }
 
 function normalizeBodyInput(input) {
@@ -467,8 +453,6 @@ export function createSettingsController(options = {}) {
   try {
     bridgePort = Number(new URL(bridgeBaseUrl).port) || 8788;
   } catch {}
-  const chromeActivePortPath =
-    options.chromeDevToolsActivePortPath || resolveChromeActivePortPath(env);
 
   function envStatusFor(cfg) {
     const envName =
@@ -660,65 +644,66 @@ export function createSettingsController(options = {}) {
     }
   }
 
-  function resolveCdpHttpBase() {
-    const wsUrl = String(env.CHROME_WS_URL || "").trim();
-    if (wsUrl) {
+  async function probeLiveGeminiTabsDetailed() {
+    const diagnostics = (probe) => ({
+      probeOk: probe.probeOk === true,
+      probeError: probe.probeOk ? null : probe.probeError || "probe_failed",
+      probeSource: probe.probeSource || null,
+      liveTabCount: probe.probeOk ? probe.liveTabCount : null,
+    });
+    if (typeof options.liveGeminiTabsProvider === "function") {
       try {
-        const parsed = new URL(wsUrl);
-        if (
-          (parsed.protocol === "ws:" ||
-            parsed.protocol === "wss:" ||
-            parsed.protocol === "http:" ||
-            parsed.protocol === "https:") &&
-          parsed.host
-        ) {
-          const scheme =
-            parsed.protocol === "wss:" || parsed.protocol === "https:" ? "https" : "http";
-          return `${scheme}://${parsed.host}`;
+        const provided = await options.liveGeminiTabsProvider();
+        if (Array.isArray(provided)) {
+          const tabs = provided.filter(isPlainObject);
+          return {
+            tabs,
+            ...diagnostics({
+              probeOk: true,
+              probeSource: "provider",
+              liveTabCount: tabs.length,
+            }),
+          };
         }
-      } catch {}
-    }
-    try {
-      const lines = fs
-        .readFileSync(chromeActivePortPath, "utf8")
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      const portRaw = Number(lines[0]);
-      if (Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535) {
-        return `http://127.0.0.1:${Math.floor(portRaw)}`;
+        return {
+          tabs: null,
+          ...diagnostics({
+            probeOk: false,
+            probeError: "provider_invalid",
+            probeSource: "provider",
+          }),
+        };
+      } catch (err) {
+        return {
+          tabs: null,
+          ...diagnostics({
+            probeOk: false,
+            probeError: errorText(err),
+            probeSource: "provider",
+          }),
+        };
       }
+    }
+    let cfg = {};
+    try {
+      cfg = (await Promise.resolve(loadConfigFn())) || {};
     } catch {}
-    return null;
-  }
-
-  async function probeLiveGeminiTabs() {
-    try {
-      if (typeof options.liveGeminiTabsProvider === "function") {
-        try {
-          const provided = await options.liveGeminiTabsProvider();
-          return Array.isArray(provided) ? provided : null;
-        } catch {
-          return null;
-        }
-      }
-      const base = resolveCdpHttpBase();
-      if (!base) return null;
-      const probe = await fetchJsonWithTimeout(`${base}/json/list`);
-      if (!probe || !probe.ok || !Array.isArray(probe.data)) return null;
-      const tabs = [];
-      for (const item of probe.data) {
-        if (!isPlainObject(item)) continue;
-        if (item.type !== undefined && item.type !== null && item.type !== "page") continue;
-        const targetId = queryText(item.id || item.targetId || item.target_id);
-        if (!targetId) continue;
-        const url = queryText(item.url);
-        tabs.push({ targetId, url });
-      }
-      return tabs;
-    } catch {
-      return null;
-    }
+    const result = await probeGeminiLiveTabs({
+      cfg,
+      env,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      timeoutMs: probeTimeoutMs,
+    });
+    const tabs = result.ok ? result.tabs : null;
+    return {
+      tabs,
+      ...diagnostics({
+        probeOk: result.ok === true,
+        probeError: result.ok ? null : result.error,
+        probeSource: result.source,
+        liveTabCount: result.ok ? result.tabs.length : null,
+      }),
+    };
   }
 
   async function probeBridge() {
@@ -772,33 +757,45 @@ export function createSettingsController(options = {}) {
     };
   }
 
-  async function probeGeminiWeb() {
-    let exists = false;
+  async function probeGeminiWeb(cfg) {
+    const explicit = resolveGeminiCdpEnvUrl(env);
+    let baseUrl = "";
     let port = null;
-    let wsPath = null;
-    try {
-      const lines = fs
-        .readFileSync(chromeActivePortPath, "utf8")
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      exists = true;
-      if (lines.length >= 2) {
-        const parsed = Number(lines[0]);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          port = Math.floor(parsed);
-          wsPath = lines[1];
+    if (explicit) {
+      try {
+        const parsed = new URL(explicit.value);
+        if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) {
+          return { online: false, ok: false, dedicatedChrome: false, error: "invalid_gemini_cdp_url" };
         }
+        const scheme = parsed.protocol === "wss:" || parsed.protocol === "https:" ? "https" : "http";
+        baseUrl = `${scheme}://${parsed.host}`;
+        port = Number(parsed.port) || (scheme === "https" ? 443 : 80);
+      } catch {
+        return { online: false, ok: false, dedicatedChrome: false, error: "invalid_gemini_cdp_url" };
       }
-    } catch {}
-    const hasWsUrl = Boolean(String(env.CHROME_WS_URL || "").trim());
-    const online = Boolean(hasWsUrl || (exists && port));
+    } else {
+      const settings = resolveGeminiBridgeSettings(cfg || {}, env);
+      const chrome = settings.dedicatedChrome;
+      port = chrome.port;
+      if (chrome.enabled !== true) {
+        return {
+          online: false,
+          ok: false,
+          port,
+          dedicatedChrome: false,
+          error: "dedicated_chrome_disabled",
+        };
+      }
+      baseUrl = `http://127.0.0.1:${port}`;
+    }
+    const probe = await fetchJsonWithTimeout(`${baseUrl}/json/version`);
+    const online = Boolean(probe.ok && probe.data);
     return {
       online,
       ok: online,
-      devToolsActivePort: exists,
-      ...(port ? { port } : {}),
-      ...(wsPath ? { wsPath } : {}),
+      port,
+      dedicatedChrome: online,
+      ...(online ? {} : { error: probe.error || "dedicated_chrome_unreachable" }),
     };
   }
 
@@ -971,7 +968,7 @@ export function createSettingsController(options = {}) {
     const [bridge, doubao, geminiWeb, opencode, apiDesc] = await Promise.all([
       probeBridge(),
       probeDoubao(cfg || {}),
-      probeGeminiWeb(),
+      probeGeminiWeb(cfg || {}),
       probeOpencode(cfg || {}),
       Promise.resolve()
         .then(() => apiWorker.describe())
@@ -1061,15 +1058,27 @@ export function createSettingsController(options = {}) {
     const workerFilter = queryText(q.worker);
     const conversationFilter = queryText(q.conversationId);
     const stateFilter = queryText(q.state);
-    let liveGeminiTabs = null;
+    let probe = {
+      tabs: null,
+      probeOk: false,
+      probeError: "not_probed",
+      probeSource: null,
+      liveTabCount: null,
+    };
     try {
-      liveGeminiTabs = await probeLiveGeminiTabs();
-    } catch {
-      liveGeminiTabs = null;
+      probe = await probeLiveGeminiTabsDetailed();
+    } catch (err) {
+      probe = {
+        tabs: null,
+        probeOk: false,
+        probeError: errorText(err),
+        probeSource: null,
+        liveTabCount: null,
+      };
     }
     let built;
     try {
-      built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
+      built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs: probe.tabs });
     } catch {
       built = { flows: [], counts: { running: 0, pendingSubmit: 0, delivered: 0, failed: 0 } };
     }
@@ -1119,6 +1128,10 @@ export function createSettingsController(options = {}) {
       activeLeases,
       recentEvents,
       archive: built.archive || { count: 0, archivableCount: 0, keys: [] },
+      probeOk: probe.probeOk,
+      probeError: probe.probeError,
+      probeSource: probe.probeSource,
+      liveTabCount: probe.liveTabCount,
     });
   }
 
@@ -1170,48 +1183,50 @@ export function createSettingsController(options = {}) {
     }
   }
 
-  async function computeArchivableCount() {
+  async function probeArchiveState() {
+    const probe = await probeLiveGeminiTabsDetailed();
+    let built = null;
     try {
-      let liveGeminiTabs = null;
-      try {
-        liveGeminiTabs = await probeLiveGeminiTabs();
-      } catch {
-        liveGeminiTabs = null;
-      }
-      const built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
-      const count = Number(built?.archive?.archivableCount);
-      return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+      built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs: probe.tabs });
     } catch {
-      return 0;
+      built = null;
     }
+    const flows = Array.isArray(built?.flows) ? built.flows.filter(isPlainObject) : [];
+    const rawCount = Number(built?.archive?.archivableCount);
+    const archivableCount =
+      Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+    return {
+      built,
+      flows,
+      archivableCount,
+      probeOk: probe.probeOk,
+      probeError: probe.probeError,
+      probeSource: probe.probeSource,
+      liveTabCount: probe.liveTabCount,
+    };
   }
 
-  async function readLiveFlowsForArchive() {
-    try {
-      let liveGeminiTabs = null;
-      try {
-        liveGeminiTabs = await probeLiveGeminiTabs();
-      } catch {
-        liveGeminiTabs = null;
-      }
-      const built = buildFlowSnapshot({ env, limit: 1000, liveGeminiTabs });
-      return Array.isArray(built?.flows) ? built.flows.filter(isPlainObject) : [];
-    } catch {
-      return [];
-    }
+  function buildArchiveView(state, itemsOverride) {
+    const items = Array.isArray(itemsOverride) ? itemsOverride : readArchiveItemsSafe();
+    const tree = buildArchiveTreeSafe(items);
+    return {
+      items,
+      tree,
+      count: items.length,
+      archivableCount: state.archivableCount,
+      probeOk: state.probeOk,
+      probeError: state.probeError,
+      probeSource: state.probeSource,
+      liveTabCount: state.liveTabCount,
+    };
   }
 
   async function handleGetArchive() {
     try {
-      const items = readArchiveItemsSafe();
-      const tree = buildArchiveTreeSafe(items);
-      const archivableCount = await computeArchivableCount();
+      const state = await probeArchiveState();
       return jsonResult({
         ok: true,
-        items,
-        tree,
-        count: items.length,
-        archivableCount,
+        ...buildArchiveView(state),
       });
     } catch (err) {
       return jsonResult({ ok: false, error: errorText(err) }, 500);
@@ -1227,11 +1242,12 @@ export function createSettingsController(options = {}) {
       if (!keys && !sessions && !autoEligible) {
         return jsonResult({ ok: false, error: "missing_archive_target" }, 400);
       }
+      const state = await probeArchiveState();
+      const liveFlows = state.flows;
       const explicitReason = typeof body.reason === "string" ? body.reason.trim() : "";
       const bodyReason =
         explicitReason ||
         (autoEligible && !keys && !sessions ? "tab_closed_done" : "manual");
-      const liveFlows = await readLiveFlowsForArchive();
       const flowByKey = new Map();
       for (const flow of liveFlows) {
         const flowKey = queryText(flow?.key);
@@ -1303,16 +1319,10 @@ export function createSettingsController(options = {}) {
       }
       const entries = Array.from(entriesByKey.values());
       if (!entries.length) {
-        const items = readArchiveItemsSafe();
-        const tree = buildArchiveTreeSafe(items);
-        const archivableCount = await computeArchivableCount();
         return jsonResult({
           ok: true,
           archivedCount: 0,
-          items,
-          tree,
-          count: items.length,
-          archivableCount,
+          ...buildArchiveView(state),
         });
       }
       const itemsBefore = readArchiveItemsSafe();
@@ -1331,15 +1341,13 @@ export function createSettingsController(options = {}) {
           if (Array.isArray(archiveResult.items)) resultItems = archiveResult.items;
         }
       } catch (err) {
+        const after = await probeArchiveState();
         return jsonResult(
           {
             ok: false,
             error: `archive_failed: ${errorText(err)}`,
             archivedCount: 0,
-            items: itemsBefore,
-            tree: buildArchiveTreeSafe(itemsBefore),
-            count: itemsBefore.length,
-            archivableCount: await computeArchivableCount(),
+            ...buildArchiveView(after, itemsBefore),
           },
           500
         );
@@ -1352,16 +1360,13 @@ export function createSettingsController(options = {}) {
         const message = isPlainObject(archiveResult)
           ? errorText(archiveResult.error || "archive_failed")
           : "archive_failed";
-        const items = readArchiveItemsSafe();
+        const after = await probeArchiveState();
         return jsonResult(
           {
             ok: false,
             error: message,
             archivedCount: 0,
-            items,
-            tree: buildArchiveTreeSafe(items),
-            count: items.length,
-            archivableCount: await computeArchivableCount(),
+            ...buildArchiveView(after),
           },
           500
         );
@@ -1377,15 +1382,13 @@ export function createSettingsController(options = {}) {
           (key) => afterKeys.has(key) && !keysBefore.has(key)
         );
         if (!persistedAny) {
+          const after = await probeArchiveState();
           return jsonResult(
             {
               ok: false,
               error: "archive_write_failed",
               archivedCount: 0,
-              items,
-              tree: buildArchiveTreeSafe(items),
-              count: items.length,
-              archivableCount: await computeArchivableCount(),
+              ...buildArchiveView(after, items),
             },
             500
           );
@@ -1394,15 +1397,11 @@ export function createSettingsController(options = {}) {
       if ((!Array.isArray(items) || items.length === 0) && Array.isArray(resultItems)) {
         items = resultItems;
       }
-      const tree = buildArchiveTreeSafe(items);
-      const archivableCount = await computeArchivableCount();
+      const after = await probeArchiveState();
       return jsonResult({
         ok: true,
         archivedCount,
-        items,
-        tree,
-        count: items.length,
-        archivableCount,
+        ...buildArchiveView(after, items),
       });
     } catch (err) {
       return jsonResult({ ok: false, error: errorText(err) }, 500);
@@ -1425,17 +1424,12 @@ export function createSettingsController(options = {}) {
           500
         );
       }
-      const items = readArchiveItemsSafe();
-      const tree = buildArchiveTreeSafe(items);
-      const archivableCount = await computeArchivableCount();
+      const state = await probeArchiveState();
       return jsonResult({
         ok: true,
         restored: Boolean(removed),
         key,
-        items,
-        tree,
-        count: items.length,
-        archivableCount,
+        ...buildArchiveView(state),
       });
     } catch (err) {
       return jsonResult({ ok: false, error: errorText(err) }, 500);

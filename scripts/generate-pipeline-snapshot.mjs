@@ -279,43 +279,61 @@ async function probeDoubao({ doubaoListUrl, fetchImpl, timeoutMs }) {
   };
 }
 
-function resolveChromeActivePortPath({
-  env = process.env,
-  platform = process.platform,
-  homedir = os.homedir(),
-} = {}) {
-  if (env.CHROME_DEVTOOLS_ACTIVE_PORT) {
-    return String(env.CHROME_DEVTOOLS_ACTIVE_PORT);
+const DEFAULT_GEMINI_DEDICATED_CHROME_PORT = 9333;
+
+function resolveGeminiChromeBaseUrl(env = process.env) {
+  const envSrc = env && typeof env === "object" ? env : {};
+  for (const key of ["GEMINI_CHROME_CDP_URL", "CHROME_WS_URL"]) {
+    const raw = String(envSrc[key] || "").trim();
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol) || !parsed.host) continue;
+      const scheme =
+        parsed.protocol === "wss:" || parsed.protocol === "https:" ? "https" : "http";
+      return `${scheme}://${parsed.host}`;
+    } catch {}
   }
-  if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || path.join(homedir, "AppData", "Local");
-    return path.join(localAppData, "Google", "Chrome", "User Data", "DevToolsActivePort");
-  }
-  if (platform === "darwin") {
-    return path.join(
-      homedir,
-      "Library",
-      "Application Support",
-      "Google",
-      "Chrome",
-      "DevToolsActivePort"
-    );
-  }
-  return path.join(homedir, ".config", "google-chrome", "DevToolsActivePort");
+  const envPort = Number(envSrc.GEMINI_DEDICATED_CHROME_PORT);
+  const port =
+    Number.isFinite(envPort) && envPort > 0 && envPort <= 65535
+      ? Math.floor(envPort)
+      : DEFAULT_GEMINI_DEDICATED_CHROME_PORT;
+  return `http://127.0.0.1:${port}`;
 }
 
-function probeGeminiWeb({ existsSync, activePortPath }) {
-  let activePort = false;
+async function probeGeminiWeb({ fetchImpl, timeoutMs, baseUrl }) {
+  let port = null;
   try {
-    activePort = Boolean(existsSync(activePortPath));
+    port = Number(new URL(baseUrl).port) || null;
+  } catch {}
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  try {
+    if (typeof fetchImpl !== "function") throw new Error("fetch_unavailable");
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          if (controller) controller.abort();
+        } catch {}
+        reject(new Error("timeout"));
+      }, timeoutMs);
+    });
+    const probePromise = (async () => {
+      const res = await fetchImpl(`${baseUrl}/json/version`, {
+        method: "GET",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res || res.ok === false) throw new Error("probe_failed");
+      return true;
+    })();
+    await Promise.race([probePromise, timeoutPromise]);
+    return { status: "online", online: true, port };
   } catch {
-    activePort = false;
+    return { status: "offline", online: false, port };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return {
-    status: activePort ? "online" : "offline",
-    online: activePort,
-    devToolsActivePort: activePort,
-  };
 }
 
 export async function collectSnapshot(deps = {}) {
@@ -331,25 +349,17 @@ export async function collectSnapshot(deps = {}) {
   const bridgeBaseUrl = deps.bridgeBaseUrl || deps.bridgeUrl || DEFAULT_BRIDGE_URL;
   const doubaoListUrl = deps.doubaoListUrl || deps.doubaoUrl || DEFAULT_DOUBAO_URL;
   const env = deps.env || process.env;
-  const platform = deps.platform || process.platform;
-  const homedir = deps.homedir || os.homedir();
-  const activePortPath =
-    deps.chromeDevToolsActivePortPath ||
-    deps.chromeActivePortPath ||
-    resolveChromeActivePortPath({ env, platform, homedir });
-  const existsSync =
-    deps.existsSync ||
-    ((target) => {
-      if (!fsImpl || typeof fsImpl.existsSync !== "function") return false;
-      return fsImpl.existsSync(target);
-    });
+  const geminiBaseUrl =
+    deps.geminiCdpUrl ||
+    deps.geminiBaseUrl ||
+    resolveGeminiChromeBaseUrl(env);
   const testCount = normalizeProvidedTestCount(deps.testCount);
 
-  const [bridge, doubao] = await Promise.all([
+  const [bridge, doubao, geminiWeb] = await Promise.all([
     probeBridge({ bridgeBaseUrl, fetchImpl, timeoutMs }),
     probeDoubao({ doubaoListUrl, fetchImpl, timeoutMs }),
+    probeGeminiWeb({ fetchImpl, timeoutMs, baseUrl: geminiBaseUrl }),
   ]);
-  const geminiWeb = probeGeminiWeb({ existsSync, activePortPath });
   const tests = collectTestStats({ fsImpl, testsDir, testCount });
 
   return {

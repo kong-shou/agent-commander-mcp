@@ -91,8 +91,10 @@ test("server v1.7.0 instructions and tool schemas expose compact/doubao/workspac
     "forceCreate",
     "permission",
     "goal",
-    "autoAuthorizeBridge",
-  ]) {
+    "attachConnector",
+    "requireConnector",
+    "connectorName",
+    "mentionWaitMs",  ]) {
     assert.ok(tools.get("worker_send").inputSchema.properties[key], `worker_send missing ${key}`);
   }
   // worker_send must be able to ask the doubao adapter to open a fresh view
@@ -285,7 +287,7 @@ test("server instructions, worker_send description, and rule files enforce speci
     const text = fs.readFileSync(path.join(root, rel), "utf8");
     assert.match(text, /严格按专长硬派，严禁串岗/, `${rel} missing hard routing gate`);
     assert.match(text, /必须派 `gemini-web`/, `${rel} missing gemini-web UI gate`);
-    assert.match(text, /严禁派给 `deepseek`/, `${rel} missing deepseek cross-role ban`);
+    assert.match(text, /严禁派给 `opencode` 或 `deepseek`/, `${rel} missing deepseek cross-role ban`);
     assert.match(text, /严禁总指挥自己包办/, `${rel} missing commander self-do ban`);
     assert.match(text, /paused_by_policy/, `${rel} missing degraded-mode exception`);
     assert.match(text, /派活前强制 3 问自检/, `${rel} missing 3-question check`);

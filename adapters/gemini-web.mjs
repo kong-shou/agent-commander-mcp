@@ -9,7 +9,29 @@ import {
   withOperationLock,
 } from "./commander-leases.mjs";
 import { loadConfig } from "./commander-config.mjs";
+import {
+  GEMINI_BRIDGE_CLI_DEFAULT,
+  GEMINI_DEDICATED_CHROME_DEFAULTS,
+  buildDedicatedChromeLaunchCommand,
+  chromePortOrDefault,
+  describeDedicatedChromeUnavailable,
+  listDedicatedChromePages,
+  normalizeChromePort,
+  probeDedicatedChrome,
+  readChromeProbeMemo,
+  resolveGeminiBridgeSettings,
+  resolveGeminiCdpEnvUrl,
+} from "./gemini-chrome.mjs";
 import { execFile as nodeExecFile } from "node:child_process";
+
+export {
+  GEMINI_BRIDGE_CLI_DEFAULT,
+  GEMINI_DEDICATED_CHROME_DEFAULTS,
+  buildDedicatedChromeLaunchCommand,
+  listDedicatedChromePages,
+  probeDedicatedChrome,
+  resolveGeminiBridgeSettings,
+};
 
 export class CdpClient {
   constructor(resolveWsUrl) {
@@ -157,829 +179,8 @@ export async function evalInTarget(cdp, targetId, expression, timeoutMs = 15000)
   }
 }
 
-async function authContinueInPage(options = {}) {
-  const opts = options && typeof options === "object" ? options : {};
-  const readMs = (value, fallback) => {
-    const n = Number(value);
-    return Number.isFinite(n) && n >= 0 ? n : fallback;
-  };
-  const ticketWaitMs = readMs(opts.ticketWaitMs, 15000);
-  const bindWaitMs = readMs(opts.bindWaitMs, 8000);
-  const retryAfterMs = readMs(opts.retryAfterMs, 0);
-  const sendReadyWaitMs = readMs(opts.sendReadyWaitMs, 2000);
-  const pollRaw = Number(opts.pollMs);
-  const pollMs =
-    Number.isFinite(pollRaw) && pollRaw > 0 ? Math.min(1000, Math.max(1, pollRaw)) : 120;
-  const TICKET_RE =
-    /(?:GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/i;
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const stripZeroWidth = (value) =>
-    String(value || "")
-      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, "")
-      .replace(/\u00A0/g, " ");
-  // Multi-paragraph drafts and zero-width characters (FEFF / 200B) are common
-  // when the extension fills the editor; normalize before matching tickets.
-  const txt = (el) => stripZeroWidth((el && (el.innerText || el.textContent)) || "").trim();
-  const attr = (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "";
-  const collectButtons = (root, out = [], seen = new Set()) => {
-    if (!root || seen.has(root)) return out;
-    seen.add(root);
-    let all = [];
-    try {
-      all = root.querySelectorAll ? Array.from(root.querySelectorAll("*")) : [];
-    } catch {
-      all = [];
-    }
-    try {
-      const buttons = root.querySelectorAll ? root.querySelectorAll("button") : [];
-      for (let i = 0; i < buttons.length; i += 1) {
-        const b = buttons[i];
-        if (b && !out.includes(b)) out.push(b);
-      }
-    } catch {}
-    for (let i = 0; i < all.length; i += 1) {
-      const el = all[i];
-      if (el && el.shadowRoot) collectButtons(el.shadowRoot, out, seen);
-    }
-    return out;
-  };
-  const findTextbox = () =>
-    document.querySelector(
-      'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]'
-    );
-  const findActivateButton = () => {
-    const buttons = collectButtons(document);
-    for (let i = 0; i < buttons.length; i += 1) {
-      if (attr(buttons[i], "data-action") === "activate-connector") return buttons[i];
-    }
-    return null;
-  };
-  const findSendButton = (exclude) => {
-    const buttons = collectButtons(document);
-    for (let i = 0; i < buttons.length; i += 1) {
-      const b = buttons[i];
-      if (b === exclude) continue;
-      if (/发送|Send/.test(attr(b, "aria-label") + txt(b))) return b;
-    }
-    return null;
-  };
-  const isRunning = () => {
-    const buttons = collectButtons(document);
-    for (let i = 0; i < buttons.length; i += 1) {
-      const b = buttons[i];
-      if (
-        b &&
-        !b.disabled &&
-        /停止回答|Stop response|停止生成/.test(attr(b, "aria-label") + txt(b))
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const responseCount = () => {
-    try {
-      return document.querySelectorAll("message-content, model-response, .model-response-text").length;
-    } catch {
-      return 0;
-    }
-  };
-  const extractSessionId = (url) => {
-    const match = String(url || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
-    return match ? match[1] : null;
-  };
-  // Angular's send button often stays disabled until the editor receives a
-  // real input/focus signal after the extension injects the ticket draft.
-  const nudgeEditor = (box) => {
-    if (!box) return;
-    try {
-      if (typeof box.focus === "function") box.focus();
-    } catch {}
-    if (typeof box.dispatchEvent !== "function") return;
-    try {
-      let ev = null;
-      try {
-        ev =
-          typeof InputEvent === "function"
-            ? new InputEvent("input", {
-                bubbles: true,
-                cancelable: false,
-                inputType: "insertText",
-                data: null,
-              })
-            : new Event("input", { bubbles: true, cancelable: false });
-      } catch {
-        try {
-          ev = new Event("input", { bubbles: true });
-        } catch {}
-      }
-      if (ev) box.dispatchEvent(ev);
-    } catch {}
-    try {
-      box.dispatchEvent(new Event("change", { bubbles: true }));
-    } catch {}
-  };
-  const dispatchEnter = (box) => {
-    let target = box;
-    if (!target || typeof target.dispatchEvent !== "function") {
-      let fallback = null;
-      try {
-        fallback = document.activeElement || document.body || document;
-      } catch {
-        fallback = null;
-      }
-      if (fallback && typeof fallback.dispatchEvent === "function") {
-        target = fallback;
-      } else if (document && typeof document.dispatchEvent === "function") {
-        target = document;
-      }
-    }
-    if (!target || typeof target.dispatchEvent !== "function") return false;
-    let dispatched = false;
-    const types = ["keydown", "keypress", "keyup"];
-    for (let i = 0; i < types.length; i += 1) {
-      try {
-        let ev = null;
-        try {
-          ev =
-            typeof KeyboardEvent === "function"
-              ? new KeyboardEvent(types[i], {
-                  key: "Enter",
-                  code: "Enter",
-                  keyCode: 13,
-                  which: 13,
-                  bubbles: true,
-                  cancelable: true,
-                })
-              : null;
-        } catch {}
-        if (!ev) {
-          try {
-            ev = new Event(types[i], { bubbles: true, cancelable: true });
-            ev.key = "Enter";
-            ev.code = "Enter";
-            ev.keyCode = 13;
-            ev.which = 13;
-          } catch {
-            ev = null;
-          }
-        }
-        if (ev) {
-          target.dispatchEvent(ev);
-          dispatched = true;
-        }
-      } catch {}
-    }
-    return dispatched;
-  };
-
-  const responseCountBefore = responseCount();
-  const startedAt = Date.now();
-  const ticketDeadline = startedAt + ticketWaitMs;
-  let ticket = "";
-  while (Date.now() < ticketDeadline) {
-    const box = findTextbox();
-    const draft = box ? txt(box) : "";
-    const compactDraft = draft.replace(/\s+/g, "");
-    const match = compactDraft.match(TICKET_RE) || draft.match(TICKET_RE);
-    if (match) {
-      ticket = match[0];
-      break;
-    }
-    if (attr(findActivateButton(), "data-activated") === "true") {
-      return { ok: true, activated: true, sent: false };
-    }
-    if (retryAfterMs > 0 && Date.now() - startedAt >= retryAfterMs) {
-      return {
-        ok: false,
-        reason: "click_not_registered",
-        ticketFound: false,
-        retryable: true,
-      };
-    }
-    await sleep(Math.min(pollMs, Math.max(1, ticketDeadline - Date.now())));
-  }
-  if (!ticket) return { ok: false, reason: "ticket_timeout", ticketFound: false };
-
-  const box = findTextbox();
-  const findEnabledSend = () => {
-    const candidate = findSendButton(findActivateButton());
-    return candidate && !candidate.disabled ? candidate : null;
-  };
-  let sendBtn = findEnabledSend();
-  if (!sendBtn) {
-    nudgeEditor(box);
-    const sendDeadline = Date.now() + sendReadyWaitMs;
-    while (Date.now() < sendDeadline) {
-      sendBtn = findEnabledSend();
-      if (sendBtn) break;
-      await sleep(Math.min(pollMs, Math.max(1, sendDeadline - Date.now())));
-    }
-  }
-  let sendVia = "click";
-  if (sendBtn) {
-    sendBtn.click();
-  } else {
-    sendVia = "enter";
-    const dispatched = dispatchEnter(box);
-    if (!dispatched) {
-      return { ok: false, reason: "send_button_not_ready", ticketFound: true };
-    }
-    await sleep(Math.min(250, Math.max(10, pollMs)));
-  }
-
-  const bindDeadline = Date.now() + bindWaitMs;
-  let url = String(location.href || "");
-  let sessionId = extractSessionId(url);
-  while (!sessionId && Date.now() < bindDeadline) {
-    url = String(location.href || "");
-    sessionId = extractSessionId(url);
-    if (sessionId) break;
-    const currentBox = findTextbox();
-    const draft = currentBox ? txt(currentBox) : "";
-    const replyDone =
-      responseCount() > responseCountBefore && !isRunning() && !TICKET_RE.test(draft);
-    if (replyDone) break;
-    await sleep(Math.min(pollMs, Math.max(1, bindDeadline - Date.now())));
-  }
-  url = String(location.href || "");
-  sessionId = extractSessionId(url) || sessionId || null;
-  return {
-    ok: true,
-    activated: true,
-    sent: true,
-    ticketFound: true,
-    ...(sendVia === "enter" ? { sendVia } : {}),
-    sessionId,
-    url,
-  };
-}
-
-const AUTH_CONTINUE_FN_SRC = authContinueInPage.toString();
-
-function nodeAttribute(node, name) {
-  const attrs = Array.isArray(node?.attributes) ? node.attributes : [];
-  const target = String(name).toLowerCase();
-  for (let i = 0; i + 1 < attrs.length; i += 2) {
-    if (String(attrs[i]).toLowerCase() === target) return String(attrs[i + 1]);
-  }
-  return "";
-}
-
-function nodeHasAttribute(node, name) {
-  const attrs = Array.isArray(node?.attributes) ? node.attributes : [];
-  const target = String(name).toLowerCase();
-  for (let i = 0; i + 1 < attrs.length; i += 2) {
-    if (String(attrs[i]).toLowerCase() === target) return true;
-  }
-  return false;
-}
-
-function findActivateButtonInDomTree(root) {
-  const stack = [root];
-  const seen = new Set();
-  while (stack.length) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object") continue;
-    if (seen.has(node)) continue;
-    seen.add(node);
-    if (
-      String(node.nodeName || "").toUpperCase() === "BUTTON" &&
-      nodeAttribute(node, "data-action") === "activate-connector"
-    ) {
-      return node;
-    }
-    const kids = [
-      ...(Array.isArray(node.children) ? node.children : []),
-      ...(Array.isArray(node.shadowRoots) ? node.shadowRoots : []),
-      ...(node.contentDocument ? [node.contentDocument] : []),
-    ];
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
-  }
-  return null;
-}
-
-function findEditorNodesInDomTree(root) {
-  const stack = [root];
-  const seen = new Set();
-  const high = [];
-  const low = [];
-  while (stack.length) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object") continue;
-    if (seen.has(node)) continue;
-    seen.add(node);
-    const tag = String(node.nodeName || "").toUpperCase();
-    const contenteditable = nodeHasAttribute(node, "contenteditable")
-      ? nodeAttribute(node, "contenteditable").toLowerCase()
-      : null;
-    const aria = nodeAttribute(node, "aria-label");
-    if (
-      (contenteditable !== null && (contenteditable === "true" || contenteditable === "")) ||
-      /输入提示|Enter a prompt|输入问题|Ask Gemini|Message Gemini/i.test(aria)
-    ) {
-      high.push(node);
-    } else if (tag === "RICH-TEXTAREA") {
-      low.push(node);
-    }
-    const kids = [
-      ...(Array.isArray(node.children) ? node.children : []),
-      ...(Array.isArray(node.shadowRoots) ? node.shadowRoots : []),
-      ...(node.contentDocument ? [node.contentDocument] : []),
-    ];
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
-  }
-  return [...high, ...low];
-}
-
-function isValidButtonRect(rect) {
-  if (!rect || typeof rect !== "object") return false;
-  const x = Number(rect.x);
-  const y = Number(rect.y);
-  const width = Number(rect.width);
-  const height = Number(rect.height);
-  if (![x, y, width, height].every(Number.isFinite)) return false;
-  if (width <= 0 || height <= 0) return false;
-  if (rect.inViewport === false) return false;
-  return true;
-}
-
-function resolveParamsForNode(node) {
-  return node && node.nodeId !== undefined && node.nodeId !== null && Number(node.nodeId) > 0
-    ? { nodeId: node.nodeId }
-    : { backendNodeId: node.backendNodeId };
-}
-
-async function resolveNodeObjectId(cdp, sessionId, node) {
-  const resolveParams = resolveParamsForNode(node);
-  const resolved = await cdp.send("DOM.resolveNode", resolveParams, sessionId);
-  const objectId = resolved?.object?.objectId;
-  if (!objectId) return null;
-  return { objectId, resolveParams };
-}
-
-async function callRectFunction(cdp, sessionId, objectId, functionDeclaration) {
-  const res = await cdp.send(
-    "Runtime.callFunctionOn",
-    {
-      objectId,
-      functionDeclaration,
-      returnByValue: true,
-      awaitPromise: false,
-    },
-    sessionId
-  );
-  if (res?.exceptionDetails) return null;
-  return res?.result?.value || null;
-}
-
-const EDITOR_RECT_FN =
-  "function() { const r = this.getBoundingClientRect ? this.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 }; return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, left: r.left, top: r.top }; }";
-
-const EDITOR_PAGE_PROBE_EXPR =
-  '(() => { try { const tb = document.querySelector(\'rich-textarea [contenteditable="true"], [aria-label*="输入提示"], [aria-label*="Enter a prompt"]\'); if (!tb) return { __geminiEditorProbe: true, ready: false, width: 0, height: 0 }; const r = tb.getBoundingClientRect(); return { __geminiEditorProbe: true, ready: r.width > 0 && r.height > 0, width: r.width, height: r.height }; } catch (e) { return { __geminiEditorProbe: true, ready: false, width: 0, height: 0 }; } })()';
-
-const BUTTON_RECT_FN =
-  "function() { const read = (el) => { const r = el.getBoundingClientRect(); const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0; const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0; return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, viewportWidth: vw, viewportHeight: vh, inViewport: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && (vw <= 0 || r.right <= vw) && (vh <= 0 || r.bottom <= vh) }; }; let v = read(this); if (v.width <= 0 || v.height <= 0 || !v.inViewport) { try { if (typeof this.scrollIntoViewIfNeeded === 'function') this.scrollIntoViewIfNeeded(true); else if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {} v = read(this); } if (v.width <= 0 || v.height <= 0 || !v.inViewport) { let el = this; let target = null; for (let i = 0; i < 6 && el; i += 1) { try { const r = read(el); if (r.width > 0 && r.height > 0 && r.inViewport) { target = r; break; } } catch (e) {} try { el = el.parentElement || (el.getRootNode && el.getRootNode().host) || null; } catch (e) { el = null; } } const hx = target ? target.x : v.x; const hy = target ? target.y : v.y; if (target) v.hoverTarget = { x: target.x, y: target.y, width: target.width, height: target.height }; try { this.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window, clientX: hx, clientY: hy })); this.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true, view: window, clientX: hx, clientY: hy })); } catch (e) {} } return v; }";
-
-export const GEMINI_BRIDGE_AUTH_DEFAULTS = Object.freeze({
-  bootWaitMs: 12000,
-  ticketWaitMs: 15000,
-  bindWaitMs: 8000,
-  retryClickWaitMs: 2500,
-  hoverWaitMs: 80,
-  sendReadyWaitMs: 2000,
-});
-
-async function probeEditorReady(cdp, sessionId, root) {
-  const candidates = findEditorNodesInDomTree(root);
-  for (const node of candidates.slice(0, 6)) {
-    try {
-      const obj = await resolveNodeObjectId(cdp, sessionId, node);
-      if (!obj) continue;
-      const rect = await callRectFunction(cdp, sessionId, obj.objectId, EDITOR_RECT_FN);
-      if (rect && Number(rect.width) > 0 && Number(rect.height) > 0) return true;
-    } catch {}
-  }
-  if (candidates.length === 0) {
-    try {
-      const res = await cdp.send(
-        "Runtime.evaluate",
-        {
-          expression: EDITOR_PAGE_PROBE_EXPR,
-          returnByValue: true,
-          awaitPromise: false,
-        },
-        sessionId,
-        3000
-      );
-      const value = res?.result?.value;
-      if (value && value.__geminiEditorProbe === true) {
-        return value.ready === true && Number(value.width) > 0 && Number(value.height) > 0;
-      }
-    } catch {}
-  }
-  return false;
-}
-
-async function probeButtonRect(cdp, sessionId, button, wait, hoverWaitMs) {
-  let obj = null;
-  try {
-    obj = await resolveNodeObjectId(cdp, sessionId, button);
-  } catch {
-    return null;
-  }
-  if (!obj) return null;
-  let rect = null;
-  try {
-    rect = await callRectFunction(cdp, sessionId, obj.objectId, BUTTON_RECT_FN);
-  } catch {
-    return null;
-  }
-  if (!isValidButtonRect(rect)) {
-    try {
-      await cdp.send("DOM.scrollIntoViewIfNeeded", obj.resolveParams, sessionId);
-    } catch {}
-    const hover = rect && rect.hoverTarget ? rect.hoverTarget : null;
-    const hx = hover ? Number(hover.x) : Number(rect?.x);
-    const hy = hover ? Number(hover.y) : Number(rect?.y);
-    if (
-      Number.isFinite(hx) &&
-      Number.isFinite(hy) &&
-      (hover ||
-        (Number(rect?.width) > 0 && Number(rect?.height) > 0) ||
-        Number.isFinite(Number(rect?.x)))
-    ) {
-      try {
-        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hx, y: hy }, sessionId);
-      } catch {}
-    }
-    await wait(hoverWaitMs);
-  }
-  return { ...obj, rect };
-}
-
-async function waitForActivateReady(
-  cdp,
-  sessionId,
-  { deadline, maxAttempts, options, wait, pollMs, hoverWaitMs }
-) {
-  let sawButton = false;
-  let sawEditor = false;
-  let attempts = 0;
-  while (attempts < maxAttempts) {
-    attempts += 1;
-    const doc = await cdp.send("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
-    const root = doc?.root ?? doc;
-    const button = findActivateButtonInDomTree(root);
-    if (button) {
-      sawButton = true;
-      if (nodeAttribute(button, "data-activated") === "true") {
-        return { status: "activated" };
-      }
-      if (options.dryRun === true) {
-        return { status: "dryRun" };
-      }
-      const editorReady = await probeEditorReady(cdp, sessionId, root);
-      if (editorReady) {
-        sawEditor = true;
-        const buttonInfo = await probeButtonRect(cdp, sessionId, button, wait, hoverWaitMs);
-        if (buttonInfo && isValidButtonRect(buttonInfo.rect)) {
-          return { status: "ready", button, rect: buttonInfo.rect };
-        }
-      }
-    }
-    if (Date.now() >= deadline) break;
-    await wait(Math.min(pollMs, Math.max(1, deadline - Date.now())));
-  }
-  if (!sawButton) return { status: "missing" };
-  if (!sawEditor) return { status: "editor_timeout" };
-  return { status: "button_not_ready" };
-}
-
-async function clickActivateButton(cdp, sessionId, rect, wait, hoverWaitMs) {
-  if (!isValidButtonRect(rect)) return false;
-  try {
-    await cdp.send("Page.bringToFront", {}, sessionId);
-  } catch {}
-  const x = Number(rect.x);
-  const y = Number(rect.y);
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
-  await wait(hoverWaitMs);
-  await cdp.send(
-    "Input.dispatchMouseEvent",
-    { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 },
-    sessionId
-  );
-  await cdp.send(
-    "Input.dispatchMouseEvent",
-    { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 },
-    sessionId
-  );
-  return true;
-}
-
-async function evaluateAuthContinue(cdp, sessionId, flowOptions, timeoutMs) {
-  const flowRes = await cdp.send(
-    "Runtime.evaluate",
-    {
-      expression: `(${AUTH_CONTINUE_FN_SRC})(${JSON.stringify(flowOptions)})`,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: true,
-    },
-    sessionId,
-    timeoutMs
-  );
-  if (flowRes?.exceptionDetails) {
-    const desc =
-      flowRes.exceptionDetails.exception?.description ||
-      flowRes.exceptionDetails.text ||
-      "bridge_auth_eval_failed";
-    throw new Error(desc);
-  }
-  const value = flowRes?.result?.value;
-  if (!value || typeof value !== "object") {
-    throw new Error("bridge_auth_result_missing");
-  }
-  return value;
-}
-
-/**
- * Clicks the Gemini-Bridge activate connector through raw CDP DOM traversal
- * (`DOM.getDocument({ depth: -1, pierce: true })` reaches CLOSED shadow roots
- * where page JS `el.shadowRoot` is null) and a trusted `Input.dispatchMouseEvent`
- * click. Afterwards the in-page ticket/send/bind flow is polled via
- * `Runtime.evaluate`. Throws on CDP transport/unsupported errors so callers can
- * fall back to the legacy JS script (used by mock/older environments).
- */
-export async function authorizeBridgeViaCdp(cdp, targetId, opts = {}) {
-  const options = opts && typeof opts === "object" ? opts : {};
-  const readMs = (value, fallback) => {
-    const n = Number(value);
-    return Number.isFinite(n) && n >= 0 ? n : fallback;
-  };
-  const bootWaitMs = readMs(options.bootWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.bootWaitMs);
-  const ticketWaitMs = readMs(options.ticketWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.ticketWaitMs);
-  const bindWaitMs = readMs(options.bindWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.bindWaitMs);
-  const retryClickWaitMs = readMs(
-    options.retryClickWaitMs ?? options.firstClickWaitMs,
-    GEMINI_BRIDGE_AUTH_DEFAULTS.retryClickWaitMs
-  );
-  const hoverWaitMs = readMs(options.hoverWaitMs, GEMINI_BRIDGE_AUTH_DEFAULTS.hoverWaitMs);
-  const sendReadyWaitMs = readMs(
-    options.sendReadyWaitMs,
-    GEMINI_BRIDGE_AUTH_DEFAULTS.sendReadyWaitMs
-  );
-  const retryBootWaitMs = readMs(options.retryBootWaitMs, 3000);
-  const pollRaw = Number(options.pollMs);
-  const pollMs =
-    Number.isFinite(pollRaw) && pollRaw > 0 ? Math.min(1000, Math.max(1, pollRaw)) : 120;
-  const wait =
-    typeof options.sleep === "function"
-      ? options.sleep
-      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  let sessionId = null;
-  try {
-    const attached = await cdp.send("Target.attachToTarget", {
-      targetId,
-      flatten: true,
-    });
-    sessionId = attached && attached.sessionId ? attached.sessionId : null;
-    if (!sessionId) throw new Error("bridge_auth_attach_failed");
-
-    try {
-      await cdp.send("Page.bringToFront", {}, sessionId);
-    } catch {}
-    await cdp.send("DOM.enable", {}, sessionId);
-
-    const bootDeadline = Date.now() + bootWaitMs;
-    const bootMaxAttempts = Math.max(
-      1,
-      Math.ceil(Math.max(1, bootWaitMs) / Math.max(1, pollMs)) + 8
-    );
-    const first = await waitForActivateReady(cdp, sessionId, {
-      deadline: bootDeadline,
-      maxAttempts: bootMaxAttempts,
-      options,
-      wait,
-      pollMs,
-      hoverWaitMs,
-    });
-    if (first.status === "missing") {
-      return { ok: true, skipped: true, reason: "bridge_button_not_found" };
-    }
-    if (first.status === "activated") {
-      return { ok: true, alreadyActivated: true, skipped: true };
-    }
-    if (first.status === "dryRun") {
-      return { ok: true, dryRun: true, foundButton: true, alreadyActivated: false };
-    }
-    if (first.status !== "ready") {
-      return {
-        ok: false,
-        reason: first.status,
-        clicked: 0,
-        ticketFound: false,
-        retries: 0,
-      };
-    }
-
-    const firstClicked = await clickActivateButton(
-      cdp,
-      sessionId,
-      first.rect,
-      wait,
-      hoverWaitMs
-    );
-    if (!firstClicked) {
-      return {
-        ok: false,
-        reason: "bridge_button_click_failed",
-        clicked: 0,
-        ticketFound: false,
-        retries: 0,
-      };
-    }
-
-    const effectiveRetryAfterMs =
-      retryClickWaitMs <= 0
-        ? 0
-        : retryClickWaitMs >= ticketWaitMs
-        ? Math.max(1, Math.floor(ticketWaitMs / 2))
-        : retryClickWaitMs;
-    const flowTimeout = (retryAfterMs) =>
-      Math.max(
-        5000,
-        ticketWaitMs + bindWaitMs + sendReadyWaitMs + retryAfterMs + 5000
-      );
-
-    let value = await evaluateAuthContinue(
-      cdp,
-      sessionId,
-      {
-        ticketWaitMs,
-        bindWaitMs,
-        pollMs,
-        retryAfterMs: effectiveRetryAfterMs,
-        sendReadyWaitMs,
-      },
-      flowTimeout(effectiveRetryAfterMs)
-    );
-
-    const retryableFirstFailure =
-      value &&
-      value.ok === false &&
-      value.ticketFound !== true &&
-      (value.retryable === true ||
-        value.reason === "click_not_registered" ||
-        value.reason === "ticket_timeout");
-    if (retryableFirstFailure) {
-      // The extension panel often mounts after the first click and swallows
-      // it. Re-query the latest nodeId + coordinates and click once more.
-      const retryWait = Math.max(0, Math.min(bootWaitMs, retryBootWaitMs));
-      const retryDeadline = Date.now() + retryWait;
-      const retryMaxAttempts = Math.max(
-        1,
-        Math.ceil(Math.max(1, retryWait) / Math.max(1, pollMs)) + 5
-      );
-      const second = await waitForActivateReady(cdp, sessionId, {
-        deadline: retryDeadline,
-        maxAttempts: retryMaxAttempts,
-        options,
-        wait,
-        pollMs,
-        hoverWaitMs,
-      });
-      if (second.status === "activated") {
-        return {
-          ok: true,
-          activated: true,
-          sent: false,
-          clicked: 1,
-          retries: 0,
-        };
-      }
-      if (second.status !== "ready") {
-        return {
-          ok: false,
-          reason:
-            second.status === "missing"
-              ? "bridge_button_not_found_after_retry"
-              : second.status,
-          clicked: 1,
-          ticketFound: false,
-          retries: 0,
-        };
-      }
-      const secondClicked = await clickActivateButton(
-        cdp,
-        sessionId,
-        second.rect,
-        wait,
-        hoverWaitMs
-      );
-      if (!secondClicked) {
-        return {
-          ok: false,
-          reason: "bridge_button_click_failed",
-          clicked: 1,
-          ticketFound: false,
-          retries: 0,
-        };
-      }
-      value = await evaluateAuthContinue(
-        cdp,
-        sessionId,
-        {
-          ticketWaitMs,
-          bindWaitMs,
-          pollMs,
-          retryAfterMs: 0,
-          sendReadyWaitMs,
-        },
-        flowTimeout(0)
-      );
-      if (value.ok === false) {
-        return {
-          ...value,
-          ok: false,
-          reason: String(value.reason || "authorize_failed"),
-          clicked: 2,
-          ticketFound: value.ticketFound === true,
-          retries: 1,
-        };
-      }
-      return {
-        ...value,
-        clicked: 2,
-        ticketFound: value.ticketFound === true,
-        retries: 1,
-      };
-    }
-
-    if (value.ok === false) {
-      return {
-        ...value,
-        ok: false,
-        reason: String(value.reason || "authorize_failed"),
-        clicked: 1,
-        ticketFound: value.ticketFound === true,
-        retries: 0,
-      };
-    }
-    return {
-      ...value,
-      clicked: 1,
-      ticketFound: value.ticketFound === true,
-      retries: 0,
-    };
-  } finally {
-    if (sessionId) {
-      try {
-        await cdp.send("Target.detachFromTarget", { sessionId }, undefined, 3000);
-      } catch {}
-    }
-  }
-}
-
 export function readScript(filePath) {
   return fs.readFileSync(filePath, "utf8").trim().replace(/;+\s*$/, "");
-}
-
-function resolveChromeActivePortPath() {
-  if (process.env.CHROME_DEVTOOLS_ACTIVE_PORT) {
-    return process.env.CHROME_DEVTOOLS_ACTIVE_PORT;
-  }
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "Google", "Chrome", "User Data", "DevToolsActivePort");
-  }
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome", "DevToolsActivePort");
-  }
-  return path.join(os.homedir(), ".config", "google-chrome", "DevToolsActivePort");
-}
-
-function getChromeWsUrl() {
-  if (process.env.CHROME_WS_URL) return process.env.CHROME_WS_URL;
-  const portFile = resolveChromeActivePortPath();
-  if (!fs.existsSync(portFile)) {
-    throw new Error(
-      `Chrome DevToolsActivePort not found at ${portFile}. Enable remote debugging (chrome://inspect/#remote-debugging) or set CHROME_WS_URL.`
-    );
-  }
-  const lines = fs
-    .readFileSync(portFile, "utf8")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 2) {
-    throw new Error(`Invalid DevToolsActivePort file at ${portFile}.`);
-  }
-  const wsPath = lines[1].startsWith("/") ? lines[1] : `/${lines[1]}`;
-  return `ws://127.0.0.1:${lines[0]}${wsPath}`;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1011,122 +212,6 @@ export function buildGeminiAppUrl(accountIndex) {
   return `https://gemini.google.com/u/${Math.trunc(index)}/app`;
 }
 
-// ---------------------------------------------------------------------------
-// Gemini-Bridge CLI + dedicated Chrome (frozen contract §3.1 / §7)
-// ---------------------------------------------------------------------------
-
-/**
- * Default bridge CLI on this machine: the Rust single-binary build
- * (`gemini-bridge-rs`). A native `.exe` is exec'd directly — no `cmd.exe` hop — so
- * `--json` payloads stay argv-exact and a cold start cannot end up inside a shell
- * job object (see execBridgeCli). A `.cmd` / `.bat` shim still works as a fallback.
- */
-export const GEMINI_BRIDGE_CLI_DEFAULT =
-  "D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe";
-
-/** Frozen dedicated-Chrome defaults; config/env may override every field. */
-export const GEMINI_DEDICATED_CHROME_DEFAULTS = Object.freeze({
-  enabled: true,
-  port: 9333,
-  profile: "D:\\Tools\\gemini-chrome-profile",
-  visible: false,
-  autoLaunch: true,
-});
-
-/** Cross-process lock guarding a bridged Chrome cold start (contract §3.1). */
-export const GEMINI_DEDICATED_CHROME_LOCK_NAME = "gemini-dedicated-chrome-launch";
-
-const BRIDGE_TRUTHY_WORDS = new Set(["1", "true", "yes", "on"]);
-const BRIDGE_FALSY_WORDS = new Set(["0", "false", "no", "off"]);
-
-function readEnvFlag(value) {
-  if (typeof value !== "string") return undefined;
-  const word = value.trim().toLowerCase();
-  if (!word) return undefined;
-  if (BRIDGE_TRUTHY_WORDS.has(word)) return true;
-  if (BRIDGE_FALSY_WORDS.has(word)) return false;
-  return undefined;
-}
-
-/** `null` when the value is unusable so callers can fall through to config. */
-function normalizeChromePort(value) {
-  if (value === undefined || value === null) return null;
-  const text = typeof value === "string" ? value.trim() : value;
-  if (text === "") return null;
-  const port = Number(text);
-  if (!Number.isFinite(port) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return port;
-}
-
-function chromePortOrDefault(value) {
-  const port = normalizeChromePort(value);
-  return port === null ? GEMINI_DEDICATED_CHROME_DEFAULTS.port : port;
-}
-
-function readDuration(value, fallback, min, max) {
-  const ms = Number(value);
-  if (!Number.isFinite(ms) || ms <= 0) return fallback;
-  return Math.min(max, Math.max(min, Math.trunc(ms)));
-}
-
-function cliFileExists(cliPath) {
-  try {
-    return Boolean(cliPath) && fs.existsSync(cliPath);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolve the bridge CLI path plus the dedicated-Chrome block.
- * Env overrides: GEMINI_BRIDGE_CLI_BIN, GEMINI_DEDICATED_CHROME_PORT,
- * GEMINI_DEDICATED_CHROME_ENABLED — invalid or empty values are ignored.
- */
-export function resolveGeminiBridgeSettings(cfg = {}, env = process.env) {
-  const cfgSrc = cfg && typeof cfg === "object" ? cfg : {};
-  const workers = cfgSrc.workers && typeof cfgSrc.workers === "object" ? cfgSrc.workers : {};
-  const gemini =
-    workers.geminiWeb && typeof workers.geminiWeb === "object" ? workers.geminiWeb : {};
-  const envSrc = env && typeof env === "object" ? env : {};
-  const defaults = GEMINI_DEDICATED_CHROME_DEFAULTS;
-
-  let bridgeCliPath =
-    typeof gemini.bridgeCliPath === "string"
-      ? gemini.bridgeCliPath.trim()
-      : GEMINI_BRIDGE_CLI_DEFAULT;
-  if (typeof envSrc.GEMINI_BRIDGE_CLI_BIN === "string" && envSrc.GEMINI_BRIDGE_CLI_BIN.trim()) {
-    bridgeCliPath = envSrc.GEMINI_BRIDGE_CLI_BIN.trim();
-  }
-
-  const cfgChrome =
-    gemini.dedicatedChrome && typeof gemini.dedicatedChrome === "object"
-      ? gemini.dedicatedChrome
-      : {};
-
-  const envEnabled = readEnvFlag(envSrc.GEMINI_DEDICATED_CHROME_ENABLED);
-  const envPort = normalizeChromePort(envSrc.GEMINI_DEDICATED_CHROME_PORT);
-  const cfgPort = normalizeChromePort(cfgChrome.port);
-
-  return {
-    bridgeCliPath,
-    dedicatedChrome: {
-      enabled:
-        envEnabled !== undefined
-          ? envEnabled
-          : typeof cfgChrome.enabled === "boolean"
-            ? cfgChrome.enabled
-            : defaults.enabled,
-      port: envPort !== null ? envPort : cfgPort !== null ? cfgPort : defaults.port,
-      profile:
-        typeof cfgChrome.profile === "string" ? cfgChrome.profile.trim() : defaults.profile,
-      visible:
-        typeof cfgChrome.visible === "boolean" ? cfgChrome.visible : defaults.visible,
-      autoLaunch:
-        typeof cfgChrome.autoLaunch === "boolean" ? cfgChrome.autoLaunch : defaults.autoLaunch,
-    },
-  };
-}
-
 /** Session path understood by the bridge: `/u/<n>/app` or `/app/<chatId>`. */
 export function deriveGeminiSessionPath(url) {
   const raw = String(url || "").trim();
@@ -1151,133 +236,20 @@ function normalizeSessionPath(value) {
   return withSlash.replace(/\s+/g, "");
 }
 
-/** Cheap per-process memo so `describe()` can report readiness synchronously. */
-const chromeProbeMemo = new Map();
+/** Cross-process lock guarding a bridged Chrome cold start (contract §3.1). */
+export const GEMINI_DEDICATED_CHROME_LOCK_NAME = "gemini-dedicated-chrome-launch";
 
-function recordChromeProbe(port, result) {
-  try {
-    chromeProbeMemo.set(port, {
-      ok: Boolean(result && result.ok === true),
-      at: Date.now(),
-      webSocketDebuggerUrl: result && result.webSocketDebuggerUrl,
-      error: result && result.error,
-    });
-  } catch {}
+function readDuration(value, fallback, min, max) {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(ms)));
 }
 
-export function readChromeProbeMemo(port) {
+function cliFileExists(cliPath) {
   try {
-    return chromeProbeMemo.get(chromePortOrDefault(port)) || null;
+    return Boolean(cliPath) && fs.existsSync(cliPath);
   } catch {
-    return null;
-  }
-}
-
-/**
- * GET /json/version with a bounded timeout. Never throws.
- * => { ok, port, webSocketDebuggerUrl?, browser?, error? }
- */
-export async function probeDedicatedChrome(port, deps = {}) {
-  const opts = deps && typeof deps === "object" ? deps : {};
-  const targetPort = chromePortOrDefault(port);
-  const timeoutMs = readDuration(opts.timeoutMs, 1500, 25, 20000);
-  const fetchImpl =
-    typeof opts.fetchImpl === "function"
-      ? opts.fetchImpl
-      : typeof globalThis.fetch === "function"
-        ? globalThis.fetch.bind(globalThis)
-        : null;
-
-  const fail = (error) => {
-    const result = { ok: false, port: targetPort, error: String(error || "probe_failed") };
-    recordChromeProbe(targetPort, result);
-    return result;
-  };
-
-  if (!fetchImpl) return fail("fetch_unavailable");
-
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  let timer = null;
-  try {
-    if (controller) {
-      timer = setTimeout(() => {
-        try {
-          controller.abort();
-        } catch {}
-      }, timeoutMs);
-    }
-    const response = await fetchImpl(`http://127.0.0.1:${targetPort}/json/version`, {
-      method: "GET",
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (response && response.ok === false) {
-      return fail(`http_${Number(response.status) || "error"}`);
-    }
-    const data =
-      response && typeof response.json === "function" ? await response.json() : null;
-    const wsUrl =
-      data && typeof data.webSocketDebuggerUrl === "string"
-        ? data.webSocketDebuggerUrl.trim()
-        : "";
-    if (!wsUrl) return fail("no_webSocketDebuggerUrl");
-    const browser = data && (data.Browser || data.browser);
-    const result = { ok: true, port: targetPort, webSocketDebuggerUrl: wsUrl };
-    if (browser) result.browser = String(browser);
-    recordChromeProbe(targetPort, result);
-    return result;
-  } catch (err) {
-    const message =
-      err && err.name === "AbortError"
-        ? "timeout"
-        : String((err && (err.code || err.message)) || err || "probe_failed");
-    return fail(message.slice(0, 160));
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-/** GET /json/list, page targets only. `[]` on any failure. */
-export async function listDedicatedChromePages(port, deps = {}) {
-  const opts = deps && typeof deps === "object" ? deps : {};
-  const targetPort = chromePortOrDefault(port);
-  const timeoutMs = readDuration(opts.timeoutMs, 1500, 25, 20000);
-  const fetchImpl =
-    typeof opts.fetchImpl === "function"
-      ? opts.fetchImpl
-      : typeof globalThis.fetch === "function"
-        ? globalThis.fetch.bind(globalThis)
-        : null;
-  if (!fetchImpl) return [];
-
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  let timer = null;
-  try {
-    if (controller) {
-      timer = setTimeout(() => {
-        try {
-          controller.abort();
-        } catch {}
-      }, timeoutMs);
-    }
-    const response = await fetchImpl(`http://127.0.0.1:${targetPort}/json/list`, {
-      method: "GET",
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (!response || response.ok === false) return [];
-    const data =
-      typeof response.json === "function" ? await response.json() : [];
-    const targets = Array.isArray(data) ? data : [];
-    return targets
-      .filter((target) => target && target.type === "page")
-      .map((target) => ({
-        targetId: String(target.id || target.targetId || ""),
-        url: String(target.url || ""),
-        title: String(target.title || ""),
-      }));
-  } catch {
-    return [];
-  } finally {
-    if (timer) clearTimeout(timer);
+    return false;
   }
 }
 
@@ -2132,7 +1104,7 @@ const GEMINI_EDITOR_READY_EXPR =
 export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   const statusScriptPath = path.join(scriptsDir, "check_gemini_status.js");
   const sendScriptPath = path.join(scriptsDir, "send_gemini_prompt.js");
-  const authScriptPath = path.join(scriptsDir, "authorize_gemini_bridge.js");
+  const modelScriptPath = path.join(scriptsDir, "ensure_gemini_model.js");
   const Cdp = deps.CdpClient || CdpClient;
   const evaluate = deps.evalInTarget || evalInTarget;
   const read = deps.readScript || readScript;
@@ -2142,10 +1114,6 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     return Number.isFinite(raw) && raw > 0 ? raw : 20000;
   })();
   const loadConfigDep = typeof deps.loadConfig === "function" ? deps.loadConfig : loadConfig;
-  const cdpAuthorize =
-    typeof deps.authorizeBridgeViaCdp === "function"
-      ? deps.authorizeBridgeViaCdp
-      : authorizeBridgeViaCdp;
 
   // --- Gemini-Bridge CLI / dedicated Chrome wiring (contract §3.2 / §3.4) ---
   const nowDep = typeof deps.now === "function" ? deps.now : Date.now;
@@ -2173,7 +1141,6 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
       : ensureDedicatedChrome;
   const settingsDep =
     typeof deps.getGeminiBridgeSettings === "function" ? deps.getGeminiBridgeSettings : null;
-  const getWsUrlDep = typeof deps.getWsUrl === "function" ? deps.getWsUrl : getChromeWsUrl;
   const bridgeDeps = {
     execFile: typeof deps.execFile === "function" ? deps.execFile : undefined,
     cliExists: typeof deps.cliExists === "function" ? deps.cliExists : undefined,
@@ -2248,29 +1215,112 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
   }
 
   /**
-   * Endpoint priority: CHROME_WS_URL → dedicated Chrome 9333 (enabled + alive)
-   * → the untouched DevToolsActivePort fallback. Lazy + async on purpose: the
-   * default CdpClient awaits whatever this resolver returns.
+   * Dedicated-Chrome-only endpoint resolver. Priority: explicit env
+   * (GEMINI_CHROME_CDP_URL / CHROME_WS_URL) → dedicated Chrome 9333
+   * (enabled + alive). The user's main Chrome (DevToolsActivePort / 9222) is
+   * NEVER discovered or connected. Lazy + async on purpose: the default
+   * CdpClient awaits whatever this resolver returns.
    */
   async function resolveGeminiWsUrl() {
-    if (process.env.CHROME_WS_URL) return process.env.CHROME_WS_URL;
+    const explicit = resolveGeminiCdpEnvUrl(process.env);
+    if (explicit) {
+      if (/^wss?:\/\//i.test(explicit.value)) return explicit.value;
+      if (!/^https?:\/\//i.test(explicit.value)) {
+        throw new Error(
+          `Invalid ${explicit.source}: "${explicit.value}". Use an http(s):// base like http://127.0.0.1:9333 or a ws(s):// debugger URL.`
+        );
+      }
+      let endpointPort = null;
+      try {
+        const parsed = new URL(explicit.value);
+        endpointPort =
+          Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
+      } catch {}
+      if (endpointPort === null) {
+        throw new Error(`Invalid ${explicit.source}: "${explicit.value}".`);
+      }
+      const probe = await probeChromeForPort(endpointPort);
+      if (probe && probe.ok === true && probe.webSocketDebuggerUrl) {
+        return String(probe.webSocketDebuggerUrl);
+      }
+      throw new Error(describeDedicatedChromeUnavailable(endpointPort, probe?.error));
+    }
     const settings = readBridgeSettings();
     const chrome = settings.dedicatedChrome;
-    if (chrome.enabled === true) {
-      const key = String(chrome.port);
-      const now = Number(nowDep()) || 0;
-      if (wsUrlCache.url && wsUrlCache.key === key && now - wsUrlCache.at < 5000) {
-        return wsUrlCache.url;
-      }
-      const probe = await probeChromeForPort(chrome.port);
-      if (probe && probe.ok === true && probe.webSocketDebuggerUrl) {
-        wsUrlCache.key = key;
-        wsUrlCache.url = String(probe.webSocketDebuggerUrl);
-        wsUrlCache.at = now;
-        return wsUrlCache.url;
-      }
+    if (chrome.enabled !== true) {
+      throw new Error(
+        "Gemini dedicated Chrome is disabled (workers.geminiWeb.dedicatedChrome.enabled=false) and no GEMINI_CHROME_CDP_URL is set. The legacy main Chrome DevToolsActivePort fallback has been removed."
+      );
     }
-    return getWsUrlDep();
+    const key = String(chrome.port);
+    const now = Number(nowDep()) || 0;
+    if (wsUrlCache.url && wsUrlCache.key === key && now - wsUrlCache.at < 5000) {
+      return wsUrlCache.url;
+    }
+    const probe = await probeChromeForPort(chrome.port);
+    if (probe && probe.ok === true && probe.webSocketDebuggerUrl) {
+      wsUrlCache.key = key;
+      wsUrlCache.url = String(probe.webSocketDebuggerUrl);
+      wsUrlCache.at = now;
+      return wsUrlCache.url;
+    }
+    if (chrome.autoLaunch === true) {
+      const ensured = await ensureChromeForResolver(settings);
+      if (ensured && ensured.ok === true && ensured.webSocketDebuggerUrl) {
+        const wsUrl = String(ensured.webSocketDebuggerUrl);
+        wsUrlCache.key = key;
+        wsUrlCache.url = wsUrl;
+        wsUrlCache.at = Number(nowDep()) || now;
+        return wsUrl;
+      }
+      const reason = [ensured && ensured.reason, ensured && ensured.error]
+        .filter(Boolean)
+        .join(": ");
+      throw new Error(
+        `Gemini dedicated Chrome is not reachable at http://127.0.0.1:${chrome.port}. Auto-launch failed (${reason || "launch_failed"}); run: ${buildDedicatedChromeLaunchCommand(settings)}. Set workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0 to disable auto-launch. The user's main Chrome (DevToolsActivePort / 9222) is never used.`
+      );
+    }
+    throw new Error(describeDedicatedChromeUnavailable(chrome.port, probe?.error, settings));
+  }
+
+  /**
+   * Resolver-side cold start: probe -> launch-chrome under the cross-process
+   * lock -> poll CDP ready, deduplicated per port. Never opens a Gemini tab
+   * (the tab is created lazily after CDP connects).
+   */
+  function ensureChromeForResolver(settings) {
+    const port = settings.dedicatedChrome.port;
+    const key = `${port}|resolver-launch`;
+    const pending = chromeEnsureInFlight.get(key);
+    if (pending) return pending;
+    const promise = (async () => {
+      try {
+        const result = await ensureChromeDep(settings, { autoLaunch: true }, chromeDeps);
+        const out = result && typeof result === "object" ? result : { ok: false };
+        chromeProbeState = {
+          ok: out.ok === true,
+          port,
+          webSocketDebuggerUrl: out.webSocketDebuggerUrl,
+          error: out.error,
+        };
+        return out;
+      } catch (err) {
+        const out = {
+          ok: false,
+          reused: false,
+          launched: false,
+          port,
+          reason: "ensure_failed",
+          error: String((err && err.message) || err),
+        };
+        chromeProbeState = { ok: false, port, error: out.error };
+        return out;
+      } finally {
+        chromeEnsureInFlight.delete(key);
+      }
+    })();
+    chromeEnsureInFlight.set(key, promise);
+    return promise;
   }
 
   const cdp = deps.cdp || new Cdp(() => resolveGeminiWsUrl());
@@ -2363,44 +1413,6 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     })();
     chromeEnsureInFlight.set(key, promise);
     return promise;
-  }
-
-  function summarizeBridgeAuth(authRes, warning) {
-    const src = authRes && typeof authRes === "object" ? authRes : {};
-    const out = {};
-    const hasSuccessSignal =
-      src.activated === true ||
-      src.sent === true ||
-      src.alreadyActivated === true ||
-      src.skipped === true;
-    const explicitFailure =
-      src.ok === false ||
-      ((Boolean(warning) || Boolean(src.reason)) && !hasSuccessSignal && src.ok !== true);
-    if (explicitFailure) {
-      out.ok = false;
-      const reason = String(src.reason || warning || "authorize_failed")
-        .split(":")[0]
-        .trim()
-        .slice(0, 160);
-      if (reason) out.reason = reason;
-      if (src.clicked !== undefined && Number.isFinite(Number(src.clicked))) {
-        out.clicked = Number(src.clicked);
-      }
-      if (src.ticketFound !== undefined) out.ticketFound = Boolean(src.ticketFound);
-      if (src.retries !== undefined && Number.isFinite(Number(src.retries))) {
-        out.retries = Number(src.retries);
-      }
-    }
-    if (src.activated === true) out.activated = true;
-    if (src.alreadyActivated === true) out.alreadyActivated = true;
-    if (src.skipped === true) out.skipped = true;
-    if (src.sent === true) out.sent = true;
-    if (src.warning) out.warning = String(src.warning).slice(0, 200);
-    const warn =
-      warning ||
-      (src.ok === false && !out.warning ? String(src.reason || "authorize_failed") : "");
-    if (warn) out.warning = String(warn).slice(0, 200);
-    return out;
   }
 
   function leaseOwnerOf(args = {}) {
@@ -3277,14 +2289,9 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
     name: "gemini-web",
     kind: "browser-cdp",
     describe() {
-      let activePortExists = false;
-      try {
-        activePortExists = Boolean(process.env.CHROME_WS_URL) || fs.existsSync(resolveChromeActivePortPath());
-      } catch {
-        activePortExists = false;
-      }
       const settings = readBridgeSettings();
       const chrome = settings.dedicatedChrome;
+      const explicitEndpoint = Boolean(resolveGeminiCdpEnvUrl(process.env));
       const memo = readChromeProbeMemo(chrome.port);
       const known =
         chromeProbeState && chromeProbeState.port === chrome.port
@@ -3294,19 +2301,20 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
             : null;
       const ready = known ? known.ok === true : null;
       const bridgeCliExists = cliFileExists(settings.bridgeCliPath);
-      const available = activePortExists || ready === true;
+      const available = explicitEndpoint || ready === true;
+      const port = chrome.port;
       return {
         worker: "gemini-web",
         kind: "browser-cdp",
         available,
         note: available
-          ? "Chrome DevTools endpoint detected; pairs with Gemini-Bridge + built-in GraphQL quota lookup."
-          : "Enable Chrome remote debugging, start the dedicated Chrome, or set CHROME_WS_URL.",
+          ? `Gemini dedicated Chrome (port ${port}) detected; pairs with Gemini-Bridge + built-in GraphQL quota lookup.`
+          : `Dedicated Chrome on port ${port} is offline. It auto-launches on demand via: ${buildDedicatedChromeLaunchCommand(settings)} (waits for CDP ready; never touches the user's main Chrome 9222/DevToolsActivePort). Disable with workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0, or set GEMINI_CHROME_CDP_URL.`,
         bridgeCliPath: settings.bridgeCliPath,
         bridgeCliExists,
         dedicatedChrome: {
           enabled: chrome.enabled === true,
-          port: chrome.port,
+          port,
           profile: chrome.profile,
           visible: chrome.visible === true,
           autoLaunch: chrome.autoLaunch === true,
@@ -3460,7 +2468,6 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         provisional.acquired = false;
         provisional.keys = [];
       };
-      let bridgeAuth = null;
       let cfg = {};
       try {
         cfg = loadConfigDep() || {};
@@ -3520,113 +2527,55 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           skippedAccounts = accountSwitch.skippedAccounts;
         }
       }
-      const bridgeAuthEnabled = cfg?.workers?.geminiWeb?.autoAuthorizeBridge !== false;
-      const shouldAuthorizeBridge =
-        args.dryRun !== true &&
-        args.autoAuthorizeBridge !== false &&
-        bridgeAuthEnabled &&
-        (openedNewTab === true || args.autoAuthorizeBridge === true);
-      if (shouldAuthorizeBridge) {
-        try {
-          const rawAuthTimeout = Number(args.authorizeTimeoutMs);
-          const authTimeoutMs =
-            Number.isFinite(rawAuthTimeout) && rawAuthTimeout > 0
-              ? Math.min(120000, Math.max(5000, rawAuthTimeout))
-              : 60000;
-          let authRes = null;
+      let modelSelection = null;
+      if (args.dryRun !== true) {
+        const geminiCfg =
+          cfg && cfg.workers && cfg.workers.geminiWeb && typeof cfg.workers.geminiWeb === "object"
+            ? cfg.workers.geminiWeb
+            : {};
+        const autoSelectBestModel =
+          args.autoSelectBestModel === false
+            ? false
+            : geminiCfg.autoSelectBestModel !== false;
+        if (autoSelectBestModel) {
           try {
-            // Real-browser path: closed Shadow DOM needs raw CDP DOM pierce +
-            // trusted Input.dispatchMouseEvent click. If CDP is unavailable
-            // (mock transports / older builds), fall back to the legacy JS.
-            const viaCdp = await cdpAuthorize(cdp, targetId, {
-              bootWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.bootWaitMs, authTimeoutMs),
-              ticketWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.ticketWaitMs, authTimeoutMs),
-              bindWaitMs: Math.min(GEMINI_BRIDGE_AUTH_DEFAULTS.bindWaitMs, authTimeoutMs),
-              retryClickWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.retryClickWaitMs,
-              hoverWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.hoverWaitMs,
-              sendReadyWaitMs: GEMINI_BRIDGE_AUTH_DEFAULTS.sendReadyWaitMs,
-              pollMs: 120,
-              sleep: wait,
-            });
-            if (viaCdp && typeof viaCdp === "object") authRes = viaCdp;
-          } catch {
-            authRes = null;
-          }
-          if (!authRes) {
-            const authFnSrc = read(authScriptPath);
-            authRes = await evaluate(
+            const modelFnSrc = read(modelScriptPath);
+            const selection = await evaluate(
               cdp,
               targetId,
-              `(${authFnSrc})(${JSON.stringify({ dryRun: false })})`,
-              authTimeoutMs
+              `(${modelFnSrc})(${JSON.stringify({})})`,
+              8000
             );
+            modelSelection =
+              selection && typeof selection === "object"
+                ? selection
+                : { ok: false, switched: false, reason: "invalid_model_selection_result" };
+          } catch (err) {
+            modelSelection = {
+              ok: false,
+              switched: false,
+              reason: "model_selection_error",
+              error: String((err && err.message) || err),
+            };
           }
-          bridgeAuth = summarizeBridgeAuth(authRes);
-          if (authRes && authRes.ok === false) {
-            bridgeAuth = summarizeBridgeAuth(authRes, String(authRes.reason || "authorize_failed"));
-          }
-          if (authRes && authRes.sessionId) {
-            sessionId = String(authRes.sessionId);
-          }
-          if (authRes && authRes.sent === true) {
-            const rawAuthWait = Number(args.authWaitMs);
-            const authWaitMs =
-              Number.isFinite(rawAuthWait) && rawAuthWait >= 0
-                ? Math.min(120000, rawAuthWait)
-                : 25000;
-            const rawAuthPoll = Number(args.authPollMs);
-            const authPollMs =
-              Number.isFinite(rawAuthPoll) && rawAuthPoll > 0
-                ? Math.min(5000, rawAuthPoll)
-                : 300;
-            const authDeadline = Date.now() + authWaitMs;
-            let authReady = false;
-            let statusFnSrc = "";
-            try {
-              statusFnSrc = read(statusScriptPath);
-            } catch {}
-            while (true) {
-              if (statusFnSrc) {
-                try {
-                  const st = await evaluate(
-                    cdp,
-                    targetId,
-                    `(${statusFnSrc})(${JSON.stringify({ includeQuota: false })})`,
-                    12000
-                  );
-                  const state = st && typeof st === "object" ? String(st.state || "") : "";
-                  if (
-                    state === "idle" &&
-                    st &&
-                    st.textboxReady !== false &&
-                    st.hasDraft !== true
-                  ) {
-                    authReady = true;
-                    break;
-                  }
-                } catch {}
-              }
-              if (Date.now() >= authDeadline) break;
-              await wait(Math.min(authPollMs, Math.max(0, authDeadline - Date.now())));
-            }
-            if (!authReady) {
-              bridgeAuth = {
-                ...(bridgeAuth || {}),
-                warning: (bridgeAuth && bridgeAuth.warning) || "auth_wait_timeout",
-              };
-            }
-          }
-        } catch (err) {
-          bridgeAuth = summarizeBridgeAuth(
-            null,
-            `authorize_error: ${String(err?.message || err).slice(0, 160)}`
-          );
         }
       }
       const options = {
         dryRun: Boolean(args.dryRun),
         clearExisting: args.clearExisting !== false,
         waitMs: typeof args.waitMs === "number" ? args.waitMs : 1500,
+        connectorName:
+          typeof args.connectorName === "string" && args.connectorName.trim()
+            ? args.connectorName.trim()
+            : "Gemini Bridge",
+        attachConnector: args.attachConnector === true,
+        requireConnector: args.requireConnector === true,
+        ...(args.mentionWaitMs !== undefined &&
+        args.mentionWaitMs !== null &&
+        Number.isFinite(Number(args.mentionWaitMs)) &&
+        Number(args.mentionWaitMs) >= 0
+          ? { mentionWaitMs: Number(args.mentionWaitMs) }
+          : {}),
       };
       const fnSrc = read(sendScriptPath);
       let data;
@@ -3650,7 +2599,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
           targetId,
           ...(sessionId ? { sessionId } : {}),
           ...(data && typeof data === "object" ? data : { ok: false }),
-          ...(bridgeAuth ? { bridgeAuth } : {}),
+          ...(modelSelection ? { modelSelection } : {}),
           ...(switchedAccount
             ? { switchedAccount, recommendedAccounts, skippedAccounts }
             : {}),
@@ -3693,7 +2642,7 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         ...data,
         sessionId: sessionId || null,
         ...(provisional.acquired ? { leaseJobKey: provisional.jobKey } : {}),
-        ...(bridgeAuth ? { bridgeAuth } : {}),
+        ...(modelSelection ? { modelSelection } : {}),
         ...(switchedAccount
           ? { switchedAccount, recommendedAccounts, skippedAccounts }
           : {}),

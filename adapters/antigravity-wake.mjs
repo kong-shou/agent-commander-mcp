@@ -60,6 +60,13 @@ const TOOL_LIMIT_ERROR_CODE_RE = /tool[_\s-]?call[_\s-]?limit|TOOL_LIMIT/i;
 // that merely starts with / quotes the wording.
 const TOOL_LIMIT_LEGACY_TAIL_RE =
   /^(?:(?:工具调用(?:次数)?已达上限)(?:[，,。.！!\s]*(?:请稍后(?:再试|重试)?|请重试|请开启新对话|请开始新对话))?[。.!！\s]*|(?:tool call limit(?: reached)?|you(?:['’]ve| have) reached the tool[ -]call limit)(?:[.,!\s]*(?:please\s+)?try again later)?[.!]?\s*)$/i;
+// Real Gemini tool-limit replies begin with the limit notice followed by a
+// progress summary (often far longer than 200 chars), e.g.
+// "工具调用次数已达上限，当前无法直接读写...". Anchor to the START and require
+// a boundary right after the notice so a normal answer that merely quotes or
+// explains the wording mid-sentence never matches (P1-16).
+export const TOOL_LIMIT_LEADING_TEXT_RE =
+  /^\s*(?:工具调用(?:次数)?已达上限|已达到?\s*工具调用(?:次数)?上限|tool call limit reached|you(?:['’]ve| have) reached the tool[ -]call limit)(?=$|[\s，,。.！!：:；;、）)])/i;
 
 function matchesToolLimitErrorCode(value, depth = 0) {
   if (value === undefined || value === null || depth > 2) return false;
@@ -120,6 +127,12 @@ export function isToolLimitSnapshot(snap) {
   const tail = typeof snap.lastResponseTail === "string" ? snap.lastResponseTail.trim() : "";
   if (!tail) return false;
   const compact = tail.replace(/\s+/g, " ");
+  if (TOOL_LIMIT_LEADING_TEXT_RE.test(compact)) {
+    // A real limit reply with a progress summary is longer than a standalone
+    // notice; short non-standalone fragments still rely on the strict legacy
+    // rule below so a brief prose answer is not misread.
+    if (compact.length > 200) return true;
+  }
   if (compact.length > 200) return false;
   return TOOL_LIMIT_LEGACY_TAIL_RE.test(compact);
 }

@@ -95,7 +95,9 @@ test("resolveConfigPath honors AGENT_COMMANDER_CONFIG and default location", () 
     variant: "",
     reasoningEffort: "",
     format: "json",
-    timeoutMs: 600000,
+    timeoutMs: 1800000,
+    idleTimeoutMs: 300000,
+    maxTimeoutMs: 3600000,
     role: "",
     extraArgs: [],
     env: {},
@@ -1037,7 +1039,9 @@ test("opencode worker config: defaults, save/load hot reload, validation and leg
       variant: "",
       reasoningEffort: "",
       format: "json",
-      timeoutMs: 600000,
+      timeoutMs: 1800000,
+      idleTimeoutMs: 300000,
+      maxTimeoutMs: 3600000,
       role: "",
       extraArgs: [],
       env: {},
@@ -1132,7 +1136,7 @@ test("opencode worker config: defaults, save/load hot reload, validation and leg
     );
     const lenient = loadConfig();
     assert.equal(lenient.workers.opencode.defaultFormat, "json");
-    assert.equal(lenient.workers.opencode.timeoutMs, 600000);
+    assert.equal(lenient.workers.opencode.timeoutMs, 1800000);
     assert.equal(lenient.workers.opencode.defaultModel, "opencode-go/deepseek-v4.1-flash");
   });
 
@@ -1360,4 +1364,31 @@ test("geminiWeb bridge CLI + dedicatedChrome: defaults, legacy files, round-trip
     "plugin/lib/commander-config.mjs must be a byte-identical mirror of adapters/commander-config.mjs"
   );
   assert.ok(adapterConfig.equals(pluginConfig), "adapter and plugin config buffers must be equal");
+});
+
+test("config compatibility: legacy workers.geminiWeb.autoAuthorizeBridge is ignored on load and save", () => {
+  assert.equal("autoAuthorizeBridge" in DEFAULT_CONFIG.workers.geminiWeb, false);
+  withTempConfig(({ dir, file }) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        workers: {
+          geminiWeb: {
+            autoAuthorizeBridge: "legacy-value",
+            judgeBeforeContinue: false,
+          },
+        },
+      }),
+      "utf8"
+    );
+    const loaded = loadConfig();
+    assert.equal(loaded.workers.geminiWeb.judgeBeforeContinue, false);
+    assert.equal("autoAuthorizeBridge" in loaded.workers.geminiWeb, false);
+    const saved = saveConfig({
+      workers: { geminiWeb: { autoAuthorizeBridge: false, filterPermissionWake: false } },
+    });
+    assert.equal(saved.workers.geminiWeb.filterPermissionWake, false);
+    assert.equal("autoAuthorizeBridge" in saved.workers.geminiWeb, false);
+  });
 });

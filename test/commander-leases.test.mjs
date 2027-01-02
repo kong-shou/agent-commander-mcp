@@ -743,9 +743,6 @@ function createGeminiFake({ tabs = [] } = {}) {
   const evalInTarget = async (cdpArg, targetId, expression) => {
     evalCalls.push({ targetId, expression });
     const state = targetState.get(targetId) || { href: "", title: "Gemini" };
-    if (String(expression).includes("activate-connector")) {
-      return { ok: true, skipped: true, reason: "bridge_button_not_found" };
-    }
     if (String(expression).includes("const tb = document.querySelector")) {
       return { ready: true, href: state.href, title: state.title };
     }

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   GEMINI_BRIDGE_CLI_DEFAULT,
   GEMINI_DEDICATED_CHROME_DEFAULTS,
+  buildDedicatedChromeLaunchCommand,
   createGeminiWebAdapter,
   ensureDedicatedChrome,
   launchDedicatedChrome,
@@ -16,6 +17,7 @@ import {
   resolveGeminiBridgeSettings,
   waitForDedicatedChrome,
 } from "../adapters/gemini-web.mjs";
+import { probeGeminiLiveTabs } from "../adapters/gemini-chrome.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
@@ -30,6 +32,9 @@ const BRIDGE_ENV_KEYS = [
   "GEMINI_BRIDGE_CLI_BIN",
   "GEMINI_DEDICATED_CHROME_PORT",
   "GEMINI_DEDICATED_CHROME_ENABLED",
+  "GEMINI_DEDICATED_CHROME_AUTO_LAUNCH",
+  "GEMINI_DEDICATED_CHROME_AUTOLAUNCH",
+  "GEMINI_CHROME_CDP_URL",
   "CHROME_WS_URL",
   "CHROME_DEVTOOLS_ACTIVE_PORT",
 ];
@@ -366,107 +371,163 @@ function makeWsCaptureCdp() {
   return { CdpClient: CapturingCdpClient, urls };
 }
 
-test("gemini-web ws resolver prefers dedicated Chrome 9333 over the DevToolsActivePort fallback", async () => {
-  await withEnv(
-    { GEMINI_BRIDGE_CLI_BIN: undefined, GEMINI_DEDICATED_CHROME_ENABLED: undefined },
-    async () => {
-      const { CdpClient, urls } = makeWsCaptureCdp();
-      let probeCalls = 0;
-      let getWsCalls = 0;
-      const adapter = createGeminiWebAdapter(scriptsDir, {
-        CdpClient,
-        getWsUrl: () => {
-          getWsCalls += 1;
-          return FALLBACK_WS;
-        },
-        probeDedicatedChrome: async (port) => {
-          probeCalls += 1;
-          return { ok: true, port, webSocketDebuggerUrl: DEDICATED_WS };
-        },
-        launchDedicatedChrome: async () => {
-          throw new Error("a reachable 9333 must never trigger a launch");
-        },
-        loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: true, port: 9333, autoLaunch: false } }),
-        sleep: async () => {},
-      });
-      try {
-        const tabs = await adapter.listTabs();
-        assert.deepEqual(tabs, []);
-      } finally {
-        adapter.close();
-      }
+function writeDecoyMainChromePort(dir) {
+  const portFile = path.join(dir, "DevToolsActivePort");
+  fs.writeFileSync(portFile, "9222\n/devtools/browser/main-chrome-decoy\n", "utf8");
+  return portFile;
+}
 
-      assert.ok(probeCalls >= 1, "the dedicated Chrome probe must run first");
-      assert.ok(urls.length >= 1, "the resolver must be awaited");
-      assert.deepEqual(urls, [DEDICATED_WS]);
-      assert.equal(getWsCalls, 0, "9333 reachable => DevToolsActivePort must not be consulted");
-    }
-  );
-});
-
-test("gemini-web ws resolver falls back to DevToolsActivePort when dedicatedChrome.enabled is false", async () => {
-  await withEnv({ GEMINI_DEDICATED_CHROME_ENABLED: undefined, CHROME_WS_URL: undefined }, async () => {
-    const { CdpClient, urls } = makeWsCaptureCdp();
-    let probeCalls = 0;
-    const adapter = createGeminiWebAdapter(scriptsDir, {
-      CdpClient,
-      getWsUrl: () => FALLBACK_WS,
-      probeDedicatedChrome: async () => {
-        probeCalls += 1;
-        return { ok: true, port: 9333, webSocketDebuggerUrl: DEDICATED_WS };
-      },
-      launchDedicatedChrome: async () => {
-        throw new Error("disabled dedicated Chrome must never launch");
-      },
-      loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: false, autoLaunch: false } }),
-      sleep: async () => {},
-    });
-    try {
-      await adapter.listTabs();
-    } finally {
-      adapter.close();
-    }
-
-    assert.equal(probeCalls, 0, "disabled dedicated Chrome must not be probed");
-    assert.deepEqual(urls, [FALLBACK_WS]);
-  });
-});
-
-test("gemini-web ws resolver falls back to DevToolsActivePort when the 9333 probe fails", async () => {
-  await withEnv({ GEMINI_DEDICATED_CHROME_ENABLED: undefined, CHROME_WS_URL: undefined }, async () => {
-    const { CdpClient, urls } = makeWsCaptureCdp();
-    let probeCalls = 0;
-    const adapter = createGeminiWebAdapter(scriptsDir, {
-      CdpClient,
-      getWsUrl: () => FALLBACK_WS,
-      probeDedicatedChrome: async (port) => {
-        probeCalls += 1;
-        return { ok: false, port, error: "ECONNREFUSED" };
-      },
-      launchDedicatedChrome: async () => {
-        throw new Error("a failed probe must only fall back, never launch");
-      },
-      loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: true, port: 9333, autoLaunch: false } }),
-      sleep: async () => {},
-    });
-    try {
-      await adapter.listTabs();
-    } finally {
-      adapter.close();
-    }
-
-    assert.ok(probeCalls >= 1);
-    assert.deepEqual(urls, [FALLBACK_WS]);
-  });
-});
-
-test("gemini-web ws resolver keeps reading the DevToolsActivePort file when dedicated Chrome is off", async () => {
+test("gemini-web ws resolver uses dedicated Chrome 9333 and never touches the main browser DevToolsActivePort/9222", async () => {
   await withTempDir(async (dir) => {
-    const portFile = path.join(dir, "DevToolsActivePort");
-    fs.writeFileSync(portFile, "9222\n/devtools/browser/from-port-file\n", "utf8");
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_BRIDGE_CLI_BIN: undefined,
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        let probeCalls = 0;
+        let getWsCalls = 0;
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          getWsUrl: () => {
+            getWsCalls += 1;
+            return FALLBACK_WS;
+          },
+          probeDedicatedChrome: async (port) => {
+            probeCalls += 1;
+            return { ok: true, port, webSocketDebuggerUrl: DEDICATED_WS };
+          },
+          launchDedicatedChrome: async () => {
+            throw new Error("a reachable 9333 must never trigger a launch");
+          },
+          loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: true, port: 9333, autoLaunch: false } }),
+          sleep: async () => {},
+        });
+        try {
+          const tabs = await adapter.listTabs();
+          assert.deepEqual(tabs, []);
+        } finally {
+          adapter.close();
+        }
+
+        assert.ok(probeCalls >= 1, "the dedicated Chrome probe must run first");
+        assert.deepEqual(urls, [DEDICATED_WS]);
+        assert.equal(getWsCalls, 0, "main browser / DevToolsActivePort must never be consulted");
+        assert.equal(urls.includes(FALLBACK_WS), false);
+      }
+    );
+  });
+});
+
+test("gemini-web ws resolver rejects when dedicatedChrome.enabled is false even with a main browser DevToolsActivePort", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        let probeCalls = 0;
+        let getWsCalls = 0;
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          getWsUrl: () => {
+            getWsCalls += 1;
+            return FALLBACK_WS;
+          },
+          probeDedicatedChrome: async () => {
+            probeCalls += 1;
+            return { ok: true, port: 9333, webSocketDebuggerUrl: DEDICATED_WS };
+          },
+          launchDedicatedChrome: async () => {
+            throw new Error("disabled dedicated Chrome must never launch");
+          },
+          loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: false, autoLaunch: false } }),
+          sleep: async () => {},
+        });
+        try {
+          await assert.rejects(
+            () => adapter.listTabs(),
+            /dedicated Chrome is disabled.*DevToolsActivePort fallback has been removed/is
+          );
+        } finally {
+          adapter.close();
+        }
+
+        assert.equal(probeCalls, 0, "disabled dedicated Chrome must not be probed");
+        assert.equal(getWsCalls, 0, "must not fall back to main browser / 9222");
+        assert.deepEqual(urls, []);
+      }
+    );
+  });
+});
+
+test("gemini-web ws resolver reports a clear error when 9333 is unreachable and never connects to 9222", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        let probeCalls = 0;
+        let getWsCalls = 0;
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          getWsUrl: () => {
+            getWsCalls += 1;
+            return FALLBACK_WS;
+          },
+          probeDedicatedChrome: async (port) => {
+            probeCalls += 1;
+            return { ok: false, port, error: "ECONNREFUSED" };
+          },
+          launchDedicatedChrome: async () => {
+            throw new Error("a failed probe must not fall back to the main browser");
+          },
+          listDedicatedChromePages: async () => {
+            throw new Error("9333 unreachable");
+          },
+          loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: true, port: 9333, autoLaunch: false } }),
+          sleep: async () => {},
+        });
+        try {
+          await assert.rejects(
+            () => adapter.listTabs(),
+            /Gemini dedicated Chrome is not reachable at http:\/\/127\.0\.0\.1:9333.*main Chrome.*never used/is
+          );
+        } finally {
+          adapter.close();
+        }
+
+        assert.ok(probeCalls >= 1);
+        assert.equal(getWsCalls, 0, "must not consult any legacy fallback");
+        assert.deepEqual(urls, []);
+      }
+    );
+  });
+});
+
+test("gemini-web ws resolver without dedicated Chrome still refuses to read a decoy DevToolsActivePort file", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
     await withEnv(
       {
         GEMINI_DEDICATED_CHROME_ENABLED: "false",
+        GEMINI_CHROME_CDP_URL: undefined,
         CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
         CHROME_WS_URL: undefined,
       },
@@ -474,7 +535,6 @@ test("gemini-web ws resolver keeps reading the DevToolsActivePort file when dedi
         const { CdpClient, urls } = makeWsCaptureCdp();
         const adapter = createGeminiWebAdapter(scriptsDir, {
           CdpClient,
-          // No getWsUrl override: exercise the real, unchanged fallback.
           probeDedicatedChrome: async () => {
             throw new Error("probe must not run when dedicated Chrome is disabled");
           },
@@ -485,11 +545,235 @@ test("gemini-web ws resolver keeps reading the DevToolsActivePort file when dedi
           sleep: async () => {},
         });
         try {
-          await adapter.listTabs();
+          await assert.rejects(
+            () => adapter.listTabs(),
+            /dedicated Chrome is disabled.*main Chrome DevToolsActivePort fallback has been removed/is
+          );
         } finally {
           adapter.close();
         }
-        assert.deepEqual(urls, ["ws://127.0.0.1:9222/devtools/browser/from-port-file"]);
+        assert.deepEqual(urls, []);
+        assert.equal(urls.some((url) => url.includes("9222")), false);
+      }
+    );
+  });
+});
+
+test("gemini-web ws resolver accepts an explicit GEMINI_CHROME_CDP_URL override and never falls back", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_CHROME_CDP_URL: "http://127.0.0.1:9333",
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          probeDedicatedChrome: async (port) => ({
+            ok: true,
+            port,
+            webSocketDebuggerUrl: DEDICATED_WS,
+          }),
+          launchDedicatedChrome: async () => {
+            throw new Error("explicit reachable endpoint must never launch");
+          },
+          loadConfig: () => geminiConfig({ dedicatedChrome: { enabled: false } }),
+          sleep: async () => {},
+        });
+        try {
+          assert.deepEqual(await adapter.listTabs(), []);
+        } finally {
+          adapter.close();
+        }
+        assert.deepEqual(urls, [DEDICATED_WS]);
+      }
+    );
+  });
+});
+
+test("gemini-web resolver auto-launches dedicated Chrome 9333 when offline, polls ready and returns its WS", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        let probeCalls = 0;
+        const launchCalls = [];
+        let waitCalls = 0;
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          probeDedicatedChrome: async (port) => {
+            probeCalls += 1;
+            return { ok: false, port, error: "ECONNREFUSED" };
+          },
+          launchDedicatedChrome: async (settings) => {
+            launchCalls.push(settings);
+            return { ok: true, launched: true, running: true, port: 9333, pid: 777 };
+          },
+          waitForDedicatedChrome: async (port) => {
+            waitCalls += 1;
+            return {
+              ok: true,
+              port,
+              webSocketDebuggerUrl: DEDICATED_WS,
+              attempts: 3,
+              waitedMs: 120,
+            };
+          },
+          loadConfig: () =>
+            geminiConfig({
+              dedicatedChrome: { enabled: true, port: 9333, autoLaunch: true },
+            }),
+          sleep: async () => {},
+        });
+        try {
+          assert.deepEqual(await adapter.listTabs(), []);
+        } finally {
+          adapter.close();
+        }
+
+        assert.ok(probeCalls >= 1, "the adapter must probe 9333 before launching");
+        assert.equal(launchCalls.length, 1, "offline 9333 must trigger launch-chrome");
+        assert.equal(launchCalls[0].dedicatedChrome.port, 9333);
+        assert.equal(launchCalls[0].dedicatedChrome.profile, PROFILE);
+        assert.equal(launchCalls[0].dedicatedChrome.autoLaunch, true);
+        assert.equal(waitCalls, 1, "after launch the adapter must poll CDP until ready");
+        assert.deepEqual(urls, [DEDICATED_WS]);
+        assert.equal(urls.some((url) => url.includes("9222")), false);
+      }
+    );
+  });
+});
+
+test("gemini-web resolver reports the exact launch command and reason when auto-launch fails, never falling back to 9222", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        let launchCalls = 0;
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          probeDedicatedChrome: async (port) => ({ ok: false, port, error: "ECONNREFUSED" }),
+          launchDedicatedChrome: async () => {
+            launchCalls += 1;
+            return {
+              ok: false,
+              launched: false,
+              reason: "bridge_cli_missing",
+              error: "Bridge CLI not found at D:\\missing\\gemini-bridge.exe.",
+            };
+          },
+          waitForDedicatedChrome: async () => {
+            throw new Error("wait must not run after a failed launch");
+          },
+          listDedicatedChromePages: async () => {
+            throw new Error("9333 offline");
+          },
+          loadConfig: () =>
+            geminiConfig({
+              dedicatedChrome: { enabled: true, port: 9333, autoLaunch: true },
+            }),
+          sleep: async () => {},
+        });
+        try {
+          await assert.rejects(
+            () => adapter.listTabs(),
+            (err) => {
+              const text = String(err && err.message);
+              assert.match(text, /Gemini dedicated Chrome is not reachable at http:\/\/127\.0\.0\.1:9333/);
+              assert.match(text, /Auto-launch failed \(bridge_cli_missing: Bridge CLI not found/);
+              assert.ok(
+                text.includes(buildDedicatedChromeLaunchCommand(makeDedicatedSettings())),
+                `error must include the exact launch command: ${text}`
+              );
+              assert.match(text, /launch-chrome --port 9333 --profile "D:\\Tools\\gemini-chrome-profile"/);
+              assert.match(text, /main Chrome.*9222.*never used/i);
+              return true;
+            }
+          );
+        } finally {
+          adapter.close();
+        }
+
+        assert.equal(launchCalls, 1);
+        assert.deepEqual(urls, [], "a failed launch must never fall back to the main browser");
+        assert.equal(urls.some((url) => url.includes("9222")), false);
+      }
+    );
+  });
+});
+
+test("GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=false disables auto-launch and resolveGeminiBridgeSettings defaults it on", () => {
+  assert.equal(resolveGeminiBridgeSettings({}, {}).dedicatedChrome.autoLaunch, true);
+  const disabled = resolveGeminiBridgeSettings(
+    geminiConfig({ dedicatedChrome: { autoLaunch: true } }),
+    { GEMINI_DEDICATED_CHROME_AUTO_LAUNCH: "false" }
+  );
+  assert.equal(disabled.dedicatedChrome.autoLaunch, false);
+  const legacy = resolveGeminiBridgeSettings(geminiConfig({}), {
+    GEMINI_DEDICATED_CHROME_AUTOLAUNCH: "0",
+  });
+  assert.equal(legacy.dedicatedChrome.autoLaunch, false);
+  const command = buildDedicatedChromeLaunchCommand(makeDedicatedSettings());
+  assert.equal(
+    command,
+    '"D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe" --json launch-chrome --port 9333 --profile "D:\\Tools\\gemini-chrome-profile"'
+  );
+});
+
+test("gemini-web resolver auto-launch failure also refuses to read a decoy 9222 endpoint", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    await withEnv(
+      {
+        GEMINI_DEDICATED_CHROME_ENABLED: undefined,
+        GEMINI_DEDICATED_CHROME_AUTO_LAUNCH: undefined,
+        GEMINI_DEDICATED_CHROME_AUTOLAUNCH: undefined,
+        GEMINI_CHROME_CDP_URL: undefined,
+        CHROME_WS_URL: undefined,
+        CHROME_DEVTOOLS_ACTIVE_PORT: portFile,
+      },
+      async () => {
+        const { CdpClient, urls } = makeWsCaptureCdp();
+        const adapter = createGeminiWebAdapter(scriptsDir, {
+          CdpClient,
+          probeDedicatedChrome: async (port) => ({ ok: false, port, error: "ECONNREFUSED" }),
+          launchDedicatedChrome: async () => ({
+            ok: false,
+            launched: false,
+            reason: "launch_failed",
+            error: "chrome executable not found",
+          }),
+          listDedicatedChromePages: async () => {
+            throw new Error("9333 offline");
+          },
+          loadConfig: () =>
+            geminiConfig({ dedicatedChrome: { enabled: true, port: 9333 } }),
+          sleep: async () => {},
+        });
+        try {
+          await assert.rejects(() => adapter.listTabs(), /Auto-launch failed \(launch_failed/);
+        } finally {
+          adapter.close();
+        }
+        assert.deepEqual(urls, []);
+        assert.equal(urls.some((url) => url.includes("9222")), false);
       }
     );
   });
@@ -930,7 +1214,6 @@ function makeAdapterFake({ targets = [], statusResult = null } = {}) {
     const base = path.basename(filePath);
     if (base === "check_gemini_status.js") return "__STATUS__";
     if (base === "send_gemini_prompt.js") return "__SEND__";
-    if (base === "authorize_gemini_bridge.js") return "__AUTH__";
     return fs.readFileSync(filePath, "utf8");
   };
   return { cdp, evalInTarget, readScript, calls };
@@ -1153,5 +1436,96 @@ test("gemini-web listTabs keeps bridgeTabId null when the bridge CLI is missing 
         adapter.close();
       }
     });
+  });
+});
+
+test("probeGeminiLiveTabs uses dedicated Chrome 9333 and ignores a decoy main-browser DevToolsActivePort/9222", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    const calls = [];
+    const fetchImpl = async (url) => {
+      const target = String(url);
+      calls.push(target);
+      if (target === "http://127.0.0.1:9333/json/version") {
+        return { ok: true, status: 200, json: async () => ({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/x" }) };
+      }
+      if (target === "http://127.0.0.1:9333/json/list") {
+        return { ok: true, status: 200, json: async () => [{ id: "tab-9333", type: "page", url: "https://gemini.google.com/app/chat9333" }] };
+      }
+      throw new Error(`unexpected probe URL ${target}`);
+    };
+    const result = await probeGeminiLiveTabs({
+      cfg: { workers: { geminiWeb: { dedicatedChrome: { enabled: true, port: 9333 } } } },
+      env: { CHROME_DEVTOOLS_ACTIVE_PORT: portFile },
+      fetchImpl,
+      timeoutMs: 200,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.source, "dedicated_chrome:9333");
+    assert.deepEqual(result.tabs.map((tab) => tab.targetId), ["tab-9333"]);
+    assert.equal(calls.includes("http://127.0.0.1:9222/json/list"), false);
+    assert.equal(calls.filter((url) => url.includes(":9333/")).length, 2);
+  });
+});
+
+test("probeGeminiLiveTabs never falls back to DevToolsActivePort/9222 and reports explicit failure", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    const calls = [];
+    const okFetch = async (url) => {
+      const target = String(url);
+      calls.push(target);
+      if (target === "http://127.0.0.1:9222/json/list") {
+        return { ok: true, status: 200, json: async () => [{ id: "legacy-1", type: "page", url: "https://gemini.google.com/app/chat1" }] };
+      }
+      throw new Error("9333 offline");
+    };
+    const failed = await probeGeminiLiveTabs({
+      cfg: { workers: { geminiWeb: { dedicatedChrome: { enabled: true, port: 9333 } } } },
+      env: { CHROME_DEVTOOLS_ACTIVE_PORT: portFile },
+      fetchImpl: okFetch,
+      timeoutMs: 100,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.source, "dedicated_chrome:9333");
+    assert.equal(typeof failed.error, "string");
+    assert.deepEqual(failed.tabs, []);
+    assert.equal(calls.includes("http://127.0.0.1:9222/json/list"), false, "must never connect to main Chrome 9222");
+
+    const disabled = await probeGeminiLiveTabs({
+      cfg: { workers: { geminiWeb: { dedicatedChrome: { enabled: false, port: 9333 } } } },
+      env: { CHROME_DEVTOOLS_ACTIVE_PORT: portFile },
+      fetchImpl: okFetch,
+      timeoutMs: 100,
+    });
+    assert.equal(disabled.ok, false);
+    assert.equal(disabled.source, "dedicated_chrome");
+    assert.equal(disabled.error, "dedicated_chrome_disabled");
+    assert.deepEqual(disabled.tabs, []);
+    assert.equal(calls.some((url) => url.includes(":9222/")), false);
+  });
+});
+
+test("probeGeminiLiveTabs honors an explicit GEMINI_CHROME_CDP_URL override without touching main Chrome", async () => {
+  await withTempDir(async (dir) => {
+    const portFile = writeDecoyMainChromePort(dir);
+    const calls = [];
+    const result = await probeGeminiLiveTabs({
+      cfg: { workers: { geminiWeb: { dedicatedChrome: { enabled: false, port: 9333 } } } },
+      env: { GEMINI_CHROME_CDP_URL: "http://127.0.0.1:9333", CHROME_DEVTOOLS_ACTIVE_PORT: portFile },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        calls.push(target);
+        if (target === "http://127.0.0.1:9333/json/list") {
+          return { ok: true, status: 200, json: async () => [{ id: "tab-env", type: "page", url: "https://gemini.google.com/app/chatenv" }] };
+        }
+        throw new Error(`unexpected probe URL ${target}`);
+      },
+      timeoutMs: 100,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.source, "env:GEMINI_CHROME_CDP_URL");
+    assert.deepEqual(result.tabs.map((tab) => tab.targetId), ["tab-env"]);
+    assert.deepEqual(calls, ["http://127.0.0.1:9333/json/list"]);
   });
 });

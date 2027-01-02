@@ -37,7 +37,9 @@ import {
 
 export const DEFAULT_OPENCODE_MODEL = "opencode-go/deepseek-v4.1-flash";
 export const DEFAULT_OPENCODE_BIN_WIN = "D:\\Tools\\opencode\\opencode.cmd";
-export const DEFAULT_OPENCODE_TIMEOUT_MS = 600000;
+export const DEFAULT_OPENCODE_TIMEOUT_MS = 1800000;
+export const DEFAULT_OPENCODE_IDLE_TIMEOUT_MS = 300000;
+export const DEFAULT_OPENCODE_MAX_TIMEOUT_MS = 3600000;
 export const OPENCODE_CONTROL_ACTIONS = [
   "health",
   "models",
@@ -881,6 +883,13 @@ export function createOpencodeAdapter(deps = {}) {
   let seq = 1;
   let versionCache = null;
 
+  const nowMs = () => {
+    const value = nowFn();
+    if (value instanceof Date) return value.getTime();
+    const n = Number(value);
+    return Number.isFinite(n) ? n : Date.now();
+  };
+
   const isoNow = () => {
     const value = nowFn();
     if (value instanceof Date) return value.toISOString();
@@ -1175,6 +1184,14 @@ export function createOpencodeAdapter(deps = {}) {
         positiveNumber(args.timeoutMs) ||
         positiveNumber(cfg?.workers?.opencode?.timeoutMs) ||
         DEFAULT_OPENCODE_TIMEOUT_MS;
+      const idleTimeoutMs =
+        positiveNumber(args.idleTimeoutMs) ||
+        positiveNumber(cfg?.workers?.opencode?.idleTimeoutMs) ||
+        DEFAULT_OPENCODE_IDLE_TIMEOUT_MS;
+      const maxTimeoutMs =
+        positiveNumber(args.maxTimeoutMs) ||
+        positiveNumber(cfg?.workers?.opencode?.maxTimeoutMs) ||
+        DEFAULT_OPENCODE_MAX_TIMEOUT_MS;
       const argv = buildOpencodeArgs({ ...args, prompt: effectivePrompt }, cfg);
 
       let spec;
@@ -1209,6 +1226,8 @@ export function createOpencodeAdapter(deps = {}) {
           format,
           agent,
           timeoutMs,
+          idleTimeoutMs,
+          maxTimeoutMs,
           command: bin,
           args: argv,
           spawnCommand: spec.command,
@@ -1225,6 +1244,7 @@ export function createOpencodeAdapter(deps = {}) {
       }
 
       const jobId = `opencode_${seq++}`;
+      const startedAtMs = nowMs();
       const job = {
         id: jobId,
         state: "running",
@@ -1233,6 +1253,13 @@ export function createOpencodeAdapter(deps = {}) {
         format,
         agent,
         timeoutMs,
+        idleTimeoutMs,
+        maxTimeoutMs,
+        startedAtMs,
+        lastProgressMs: startedAtMs,
+        lastProgressAt: isoNow(),
+        timeoutExtensions: 0,
+        timeoutReason: null,
         startedAt: isoNow(),
         finishedAt: null,
         exitCode: null,
@@ -1272,16 +1299,22 @@ export function createOpencodeAdapter(deps = {}) {
       const stderrDecoder = new StringDecoder("utf8");
       let stdoutFlushed = false;
       let stderrFlushed = false;
+      const touchProgress = () => {
+        job.lastProgressMs = nowMs();
+        job.lastProgressAt = isoNow();
+      };
       const absorbStdout = (text) => {
         if (!text) return;
         job.stdout = appendTail(job.stdout, text, 4000);
         job.raw = appendTail(job.raw, text, MAX_RAW_STDOUT);
         job.parsed = parseOpencodeJsonEvents(job.raw);
         job.sessionId = job.parsed.sessionId || job.sessionId;
+        touchProgress();
       };
       const absorbStderr = (text) => {
         if (!text) return;
         job.stderr = appendTail(job.stderr, text, 2000);
+        touchProgress();
       };
       const flushStdout = () => {
         if (stdoutFlushed) return;
@@ -1303,7 +1336,9 @@ export function createOpencodeAdapter(deps = {}) {
       if (child.stdout && typeof child.stdout.on === "function") {
         child.stdout.on("data", (buf) => {
           if (stdoutFlushed) return;
-          absorbStdout(stdoutDecoder.write(buf));
+          const text = stdoutDecoder.write(buf);
+          if (text) absorbStdout(text);
+          else if (buf && buf.length) touchProgress();
         });
         child.stdout.on("end", flushStdout);
         child.stdout.on("close", flushStdout);
@@ -1311,7 +1346,9 @@ export function createOpencodeAdapter(deps = {}) {
       if (child.stderr && typeof child.stderr.on === "function") {
         child.stderr.on("data", (buf) => {
           if (stderrFlushed) return;
-          absorbStderr(stderrDecoder.write(buf));
+          const text = stderrDecoder.write(buf);
+          if (text) absorbStderr(text);
+          else if (buf && buf.length) touchProgress();
         });
         child.stderr.on("end", flushStderr);
         child.stderr.on("close", flushStderr);
@@ -1358,15 +1395,45 @@ export function createOpencodeAdapter(deps = {}) {
         });
       }
 
-      const timer = setTimer(() => {
+      const armDeadline = (delayMs) => {
+        if (job.timer) {
+          try {
+            clearTimer(job.timer);
+          } catch {}
+          job.timer = null;
+        }
         if (job.state !== "running") return;
+        const timer = setTimer(onDeadline, Math.max(0, delayMs));
+        if (timer && typeof timer.unref === "function") timer.unref();
+        job.timer = timer;
+      };
+      const terminateOnTimeout = (reason) => {
         job.timedOut = true;
+        job.timeoutReason = reason;
         job.state = "timeout";
         job.finishedAt = isoNow();
         killChildTree(job.child);
-      }, timeoutMs);
-      if (timer && typeof timer.unref === "function") timer.unref();
-      job.timer = timer;
+      };
+      const onDeadline = () => {
+        if (job.state !== "running") return;
+        job.timer = null;
+        const now = nowMs();
+        const elapsed = now - job.startedAtMs;
+        const idleFor = now - job.lastProgressMs;
+        if (elapsed >= job.maxTimeoutMs) {
+          terminateOnTimeout("hard_ceiling_reached");
+          return;
+        }
+        if (idleFor < job.idleTimeoutMs) {
+          const remainingHard = job.maxTimeoutMs - elapsed;
+          const grace = Math.max(1, Math.min(job.idleTimeoutMs, remainingHard));
+          job.timeoutExtensions += 1;
+          armDeadline(grace);
+          return;
+        }
+        terminateOnTimeout("stalled_no_progress");
+      };
+      armDeadline(timeoutMs);
 
       return {
         worker: "opencode",
@@ -1418,6 +1485,12 @@ export function createOpencodeAdapter(deps = {}) {
         finishedAt: job.finishedAt,
         exitCode: job.exitCode,
         timedOut: job.timedOut === true,
+        timeoutReason: job.timeoutReason || null,
+        timeoutExtensions: job.timeoutExtensions || 0,
+        lastProgressAt: job.lastProgressAt || null,
+        timeoutMs: job.timeoutMs,
+        idleTimeoutMs: job.idleTimeoutMs,
+        maxTimeoutMs: job.maxTimeoutMs,
         aborted: job.aborted === true,
         stdoutTail: job.stdout.slice(-4000),
         stderrTail: job.stderr.slice(-2000),

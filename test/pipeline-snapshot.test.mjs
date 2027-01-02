@@ -40,10 +40,10 @@ function jsonResponse(body, status = 200) {
   };
 }
 
-test("collectSnapshot probes bridge, doubao, geminiWeb and tests (online)", async (t) => {
+test("collectSnapshot probes bridge, doubao, dedicated Gemini Chrome 9333 (never main Chrome/DevToolsActivePort) and tests", async (t) => {
   const { dir } = makeFixtureRepo(t, { version: "1.2.3" });
-  const activePortPath = path.join(dir, "DevToolsActivePort");
-  fs.writeFileSync(activePortPath, "9222\n/devtools/browser/fixture\n", "utf8");
+  const decoyPortFile = path.join(dir, "DevToolsActivePort");
+  fs.writeFileSync(decoyPortFile, "9222\n/devtools/browser/main-chrome-decoy\n", "utf8");
   const calls = [];
   const fakeFetch = async (url) => {
     calls.push(url);
@@ -65,6 +65,9 @@ test("collectSnapshot probes bridge, doubao, geminiWeb and tests (online)", asyn
         { type: "page", url: "chrome://doubao-chat/chat/workspace/777", title: "豆包" },
       ]);
     }
+    if (url === "http://127.0.0.1:9333/json/version") {
+      return jsonResponse({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/fixture" });
+    }
     throw new Error(`unexpected URL: ${url}`);
   };
 
@@ -72,7 +75,7 @@ test("collectSnapshot probes bridge, doubao, geminiWeb and tests (online)", asyn
     rootDir: dir,
     fetch: fakeFetch,
     now: () => new Date(FIXED_NOW),
-    chromeDevToolsActivePortPath: activePortPath,
+    env: { CHROME_DEVTOOLS_ACTIVE_PORT: decoyPortFile },
     testCount: 321,
   });
 
@@ -95,26 +98,26 @@ test("collectSnapshot probes bridge, doubao, geminiWeb and tests (online)", asyn
   assert.deepEqual(snapshot.geminiWeb, {
     status: "online",
     online: true,
-    devToolsActivePort: true,
+    port: 9333,
   });
   assert.deepEqual(snapshot.tests, { files: 2, count: 321 });
   assert.deepEqual(calls.sort(), [
     "http://127.0.0.1:8788/health",
     "http://127.0.0.1:8788/workspaces",
     "http://127.0.0.1:9223/json/list",
+    "http://127.0.0.1:9333/json/version",
   ]);
+  assert.equal(calls.some((url) => url.includes(":9222/")), false);
 });
 
 test("collectSnapshot degrades safely when all probes are offline", async (t) => {
   const { dir } = makeFixtureRepo(t, { version: "1.0.0" });
-  const activePortPath = path.join(dir, "missing-DevToolsActivePort");
   const snapshot = await collectSnapshot({
     rootDir: dir,
     fetch: async () => {
       throw new Error("connect ECONNREFUSED 127.0.0.1");
     },
     now: () => new Date(FIXED_NOW),
-    chromeDevToolsActivePortPath: activePortPath,
   });
 
   assert.equal(snapshot.version, "1.0.0");
@@ -138,20 +141,18 @@ test("collectSnapshot degrades safely when all probes are offline", async (t) =>
   assert.deepEqual(snapshot.geminiWeb, {
     status: "offline",
     online: false,
-    devToolsActivePort: false,
+    port: 9333,
   });
   assert.deepEqual(snapshot.tests, { files: 2, count: 3 });
 });
 
 test("collectSnapshot caps hung probes with a short timeout", async (t) => {
   const { dir } = makeFixtureRepo(t);
-  const activePortPath = path.join(dir, "missing-DevToolsActivePort");
   const started = performance.now();
   const snapshot = await collectSnapshot({
     rootDir: dir,
     fetch: () => new Promise(() => {}),
     now: () => new Date(FIXED_NOW),
-    chromeDevToolsActivePortPath: activePortPath,
     timeoutMs: 25,
   });
   const elapsed = performance.now() - started;
@@ -159,12 +160,11 @@ test("collectSnapshot caps hung probes with a short timeout", async (t) => {
   assert.ok(elapsed < 1000, `hung probe took too long: ${elapsed}ms`);
   assert.equal(snapshot.bridge.status, "offline");
   assert.equal(snapshot.doubao.status, "offline");
+  assert.equal(snapshot.geminiWeb.status, "offline");
 });
 
 test("collectSnapshot reports partial online state: workspaces failure and no chat page", async (t) => {
   const { dir } = makeFixtureRepo(t);
-  const activePortPath = path.join(dir, "DevToolsActivePort");
-  fs.writeFileSync(activePortPath, "9222\n/devtools/browser/fixture\n", "utf8");
   const fakeFetch = async (url) => {
     if (url.endsWith("/health")) {
       return jsonResponse({ ok: true, version: "1.1.3", port: 8788 });
@@ -172,11 +172,14 @@ test("collectSnapshot reports partial online state: workspaces failure and no ch
     if (url.endsWith("/workspaces")) {
       return jsonResponse({ ok: false, error: "boom" }, 500);
     }
-    if (url.endsWith("/json/list")) {
+    if (url === "http://127.0.0.1:9223/json/list") {
       return jsonResponse([
         { type: "page", url: "doubao://doubao-background/", title: "bg" },
         { type: "page", url: "about:blank", title: "" },
       ]);
+    }
+    if (url === "http://127.0.0.1:9333/json/version") {
+      return jsonResponse({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/fixture" });
     }
     throw new Error(`unexpected URL: ${url}`);
   };
@@ -185,7 +188,6 @@ test("collectSnapshot reports partial online state: workspaces failure and no ch
     rootDir: dir,
     fetch: fakeFetch,
     now: () => new Date(FIXED_NOW),
-    chromeDevToolsActivePortPath: activePortPath,
   });
 
   assert.equal(snapshot.bridge.status, "online");

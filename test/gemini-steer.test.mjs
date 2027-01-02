@@ -199,7 +199,6 @@ function makeLegacySendFake({ tabUrl = "https://gemini.google.com/app/gen_1" } =
     const base = path.basename(filePath);
     if (base === "send_gemini_prompt.js") return "__SEND__";
     if (base === "check_gemini_status.js") return "__STATUS__";
-    if (base === "authorize_gemini_bridge.js") return "__AUTH__";
     return fs.readFileSync(filePath, "utf8");
   };
   return { cdp, evalInTarget, readScript, calls };
@@ -756,7 +755,6 @@ test("gemini-web send without a mode still walks the legacy CDP path", async () 
       try {
         const res = await adapter.send({
           prompt: "legacy dispatch",
-          autoAuthorizeBridge: false,
         });
 
         assert.ok(

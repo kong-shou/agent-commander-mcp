@@ -81,7 +81,7 @@ export const INSTRUCTIONS = [
   "2c. 极简一步到位：worker_send 对 deepseek 和 doubao 都支持统一的 workspace 参数——可直接传已有工作区名（忽略大小写）、工作区 ID 或本地目录路径；按 ID → 标题 → 规范化路径匹配，路径不存在则自动创建并进入。deepseek 的 model 支持 'provider/model' 简写（省略 provider）。",
   "2d. 豆包（doubao）默认新开工作任务，不再污染当前聊天：worker_send(worker='doubao') 默认 newChat=true（chatMode='task'；chatMode='chat' 普通新对话）；续聊用 sessionId，进已有项目发新任务用 workspaceId / workspace（会占用项目主页编辑器新建会话）；newChat:false 才留在当前会话。豆包工作区/会话管理用 doubao_control（workspaces/projects、create_workspace/create_project、open_workspace/open_project、new_chat、conversations、open_conversation、inspect、tabs）。",
   "2e. 工具输出默认已精简（去 null/空字段、截断尾部长文本、省略诊断噪声）；需要完整目录/全量 sessionIds/href 等细节时传 verbose:true，查询列表可用 limit 控制条数。",
-  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时默认自动避开运行期租约占用的标签页/chatId（包括其他主管和自己名下正在跑的活跃任务）并挑空闲页，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。新开会话默认自动点击 Gemini-Bridge 悬浮岛授权并发送会话票据（autoAuthorizeBridge，默认开启；传 false 跳过，配置 workers.geminiWeb.autoAuthorizeBridge 默认 true）。gemini-web 同时支持原生 mode=\"steer\"（走 Gemini-Bridge fork CLI：会话正在 running 或标签页被租约占满时同样可用，不需要窗口焦点、不占租约、不注册看板任务、也不挂完工唤醒，返回 wake.armed=false 与 reason=steer_does_not_arm_wake），中途纠偏/追加指令用 worker_send(worker=\"gemini-web\", mode=\"steer\", prompt=...)，可选 sessionId / sessionPath / cid / scope 精确定位会话。",
+  "2f. Gemini 网页版（gemini-web）换行注意：派活 prompt 尽量用单行或分号串联，避免裸换行；发送脚本已用多段落注入防止回车截断，但单行最稳。gemini-web 支持 sessionId（永久会话 ID，URL /app/<chatId>，无对应标签页会自动新开 /app/<sessionId>）与 newChat:true（强制新开 /app 获得全新会话）；都不传时默认自动避开运行期租约占用的标签页/chatId（包括其他主管和自己名下正在跑的活跃任务）并挑空闲页，全忙返回 no_free_gemini_tab（可传 autoOpenTab:true 自动新开 /app）。gemini-web 同时支持原生 mode=\"steer\"（走 Gemini-Bridge fork CLI：会话正在 running 或标签页被租约占满时同样可用，不需要窗口焦点、不占租约、不注册看板任务、也不挂完工唤醒，返回 wake.armed=false 与 reason=steer_does_not_arm_wake），中途纠偏/追加指令用 worker_send(worker=\"gemini-web\", mode=\"steer\", prompt=...)，可选 sessionId / sessionPath / cid / scope 精确定位会话。若 http://127.0.0.1:9333 离线，适配器默认自动执行 \"D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe\" --json launch-chrome --port 9333 --profile \"D:\\Tools\\gemini-chrome-profile\" 拉起专用 Chrome 并轮询 CDP 就绪（可用 workers.geminiWeb.dedicatedChrome.autoLaunch=false 或 GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0 关闭；绝不碰用户主浏览器 9222/DevToolsActivePort）。",
    "2g. 总指挥防越位/省 Token 铁律：① 禁亲啃大源码：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，不要自己反复 read_file / 命令行 grep——先调用 api_agent(role=\"scout\", ...)（走便宜极速 opencode-go/deepseek-v4.1-flash 拿 ≤350 字精准坐标卡）或派 doubao 分析代码，总指挥只看精简卡片拍板。② 禁亲包大施工与大验收：后端与测试派 opencode，前端与页面派 gemini-web，画图与代码分析派 doubao，B 站视频/深度联动及 DSH 专属插件派 deepseek，代码审校派 api_agent(role=\"reviewer\")，完工核验派 api_agent(role=\"judge\")；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。③ 默认精简省 Token：MCP 查询默认精简（无必要不传 verbose:true）；worker_send 返回 wake.armed=true 立即停手等自动唤醒，禁止原地轮询。",
   "2h. api_agent 是统一低 Token API 微代理入口（role: scout/judge/reviewer/ask/status/test；默认 opencode-go/deepseek-v4.1-flash，Key 不落日志），无需新增多个工具；统一配置在 ~/.gemini/antigravity-commander/config.json（或 AGENT_COMMANDER_CONFIG），也可在 Antigravity 插件设置页修改并热生效。",
   "2i. 同平台并发多会话用法（可同时派发多个任务，全部完工通知都会送达本会话）：① deepseek：天然全并发，每次 worker_send 自动新建独立 sessionId 并同时接收全部完工通知；续聊旧会话传 sessionId。② gemini-web：支持同一主管并发开多个会话并同时接收全部完工通知；默认不传 sessionId/newChat/targetId 时自动避开正忙标签页（包括自己名下正在跑的活跃任务）挑空闲页，newChat: true 强制新开 /app 对话，autoOpenTab: true 在现有标签页全忙时自动新开，续聊或切换指定会话传永久 sessionId（URL /app/<chatId>）；完工后租约自动释放，可随时复用或切换。③ doubao：支持同一主管多视图（多 view/target）页内真并发，各视图独立完工唤醒（多视图共用同一豆包客户端，用 doubao_control(action='tabs'/'views') 看视图清单与 leased/editorEditable）；默认不传 sessionId/targetId 时自动避开正忙或已被租用（含自己名下正在跑的活跃任务）的视图，优选编辑器可用的健康视图并跳过未挂载编辑器的假视图；续聊传 sessionId（或 targetId）精准路由到对应视图；全部健康视图忙时返回 no_free_doubao_view（绝不强占在跑会话），可选 autoOpenView:true 尝试新开视图；每任务绑定自己的 targetId+sessionId 独立检测完工，完工后释放该视图租约可立即复用。",
@@ -573,7 +573,7 @@ export const TOOLS = [
   {
     name: "worker_list",
     description:
-      "Commander step 1: list all configured AI harness workers (gemini-web, doubao, deepseek, codex, opencode) with availability, mode, default model, and specialty role, plus a masked apiAgent brief status (configured/keySource/provider/model/enabledRoles). Defaults to a compact list; pass verbose:true for full descriptors and the routing table. Call this first on every new task.",
+      "Commander step 1: list all configured AI harness workers (gemini-web, doubao, deepseek, codex, opencode) with availability, mode, default model, and specialty role, plus a masked apiAgent brief status (configured/keySource/provider/model/enabledRoles). Note: gemini-web's dedicated Chrome on http://127.0.0.1:9333 auto-launches on demand by default via gemini-bridge.exe --json launch-chrome --port 9333 --profile \"D:\\Tools\\gemini-chrome-profile\" and polls CDP until ready (never touches the user's main Chrome 9222/DevToolsActivePort; disable with workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0). Defaults to a compact list; pass verbose:true for full descriptors and the routing table. Call this first on every new task.",
     inputSchema: {
       type: "object",
       properties: {
@@ -638,7 +638,7 @@ export const TOOLS = [
         autoLaunchChrome: {
           type: "boolean",
           description:
-            "gemini-web only: when true, allow an on-demand off-screen cold launch of the dedicated Chrome on port 9333 (bridge CLI launch-chrome); default only probes the CDP port and never launches a browser.",
+            "gemini-web only: controls the on-demand off-screen cold launch of the dedicated Chrome on port 9333 (bridge CLI --json launch-chrome --port 9333 --profile <profile>). Auto-launch is ON by default (workers.geminiWeb.dedicatedChrome.autoLaunch=true) and polls CDP until ready; disable it with workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0. Never touches the user's main Chrome 9222/DevToolsActivePort.",
         },
         jobId: { type: "string", description: "Optional background job ID (deepseek/codex/opencode)." },
         sessionId: { type: "string", description: "DSH session id (compatible alias for jobId on deepseek); opencode: OpenCode session id (matches the running/finished background job that produced it); gemini-web: permanent chat id from /app/<chatId> (opens https://gemini.google.com/app/<sessionId> if no matching tab is open); doubao: conversation id." },
@@ -654,7 +654,7 @@ export const TOOLS = [
   {
     name: "worker_send",
     description:
-      "Dispatch a task prompt to a worker (gemini-web, doubao, deepseek, codex, or opencode). Hard specialty gate / 严禁串岗: 前端/UI/HTML/CSS/组件/排版/布局/对齐/滚动条/配色/双主题/视觉修复/复杂架构攻坚/代码终审必须派 gemini-web（严禁派给 deepseek，严禁总指挥自己包办；仅 gemini-web 明确离线/报错/被 paused_by_policy 禁用或用户点名时才允许降级）；后端/API/CLI/脚本/数据层/构建报错修复/修 Bug/全量单元测试/跨目录运维安装/代码体检与提交必须派 opencode（日常本地开发绝对主力）；画图/配图/图像处理/视觉素材/外部大代码库深度分析清单/联网调研必须派 doubao；B 站视频或深度联动（dsh-bili-whale / dsh-bili-dm 等）及 DSH 专属插件（Blender 3D、无水印出图等）派 deepseek（保留完整调用能力，不再承担常规后端开发与测试）；大源码侦察先调 api_agent(role='scout')；并行派活划清文件边界，严禁两个助手同时改同一文件/同一 UI 目录。Default action for any delegable task — do it without waiting for the user to ask. deepseek drives your regular DeepSeek Harness desktop app (visible DSH session): optional sessionId continues an existing DSH session, workspace (name/ID/local path — one-step match or auto-create) or workspaceId/workspacePath picks/creates a workspace, model supports 'provider/model' shorthand (+reasoningEffort), mode='steer' interrupts mid-run, prompt starting with '/name' runs a DSH slash command; new sessions default to permission 'danger-full-access' (override with permission: read-only/workspace-write/auto/full; 'default' preserves DSH default; continuing a session only switches when permission is explicitly passed). doubao defaults to starting a NEW task chat (newChat=true, chatMode='task'|'chat') so the user's open chat is not polluted; use sessionId to continue a conversation, workspaceId/workspace to send a new task inside an existing/new project (workspacePath+workspaceTitle works too), newChat:false to stay in the current conversation; doubao is multi-view (one desktop client exposes several view/target surfaces) and leases PER VIEW: the default dispatch skips views that are busy or leased (including your own running jobs) plus fake views whose editor never mounted (doubao_control(action='views') lists targetId/viewId/state/editorEditable/leased), sessionId or targetId routes precisely to one view, and when every healthy view is taken it returns no_free_doubao_view (busy:true) instead of hijacking a running view unless autoOpenView:true (optional openViewUrl) opens a fresh one. For gemini-web, prefer single-line or semicolon-joined prompts and avoid bare newlines (multiline text is injected as Quill paragraphs to prevent Enter-triggered truncation, but single-line is most reliable). gemini-web also supports sessionId (permanent chat id from /app/<chatId>; auto-opens https://gemini.google.com/app/<sessionId> via CDP Target.createTarget when no tab matches), newChat:true (force-open a fresh https://gemini.google.com/app tab for a brand-new chatId, never reuse old sessions), and autoOpenTab:true (when every existing Gemini tab/chatId is leased by other commanders, open a fresh /app tab instead of returning no_free_gemini_tab; default selection automatically avoids leased tabs). Browser/desktop workers refuse while busy; CLI/bridge workers return a jobId and run asynchronously. Returns wake:{armed} (armed=false adds reason): when armed=true completion is delivered to THIS conversation automatically (plugin hook injection, or idle wake) — do not set alarms; just wait for the notice. When armed=false, poll with worker_wait/worker_status. Pass verbose:true for full output. opencode runs the local OpenCode CLI (`opencode run`, cli-exec, default model opencode-go/deepseek-v4.1-flash): supports cwd/workspace/workspacePath, model ('provider/model' shorthand or provider + model), variant/reasoningEffort (--variant), agent/agentPreset (--agent, e.g. build/plan/custom), sessionId (--session continue), continueLast (--continue), fork (--fork, auto-continues last when no session given), title (--title), files (--file array), format ('json' default -> --format json, or 'raw'/'default' -> plain text), timeoutMs (default 600000, kills the process tree -> state timeout), dryRun, goal, noWake, conversationId, thinking and verbose. Returns jobId (opencode_N); poll with worker_status/worker_wait and read reply/lastReply.text, sessionId, usage, cost and tools.",
+      "Dispatch a task prompt to a worker (gemini-web, doubao, deepseek, codex, or opencode). Hard specialty gate / 严禁串岗: 前端/UI/HTML/CSS/组件/排版/布局/对齐/滚动条/配色/双主题/视觉修复/复杂架构攻坚/代码终审必须派 gemini-web（严禁派给 deepseek，严禁总指挥自己包办；仅 gemini-web 明确离线/报错/被 paused_by_policy 禁用或用户点名时才允许降级；若 http://127.0.0.1:9333 离线，先自动执行 \"D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe\" --json launch-chrome --port 9333 --profile \"D:\\Tools\\gemini-chrome-profile\" 拉起专用 Chrome 9333 并等 CDP 就绪，绝不碰用户主浏览器 9222/DevToolsActivePort，也不要叫用户手动开或降级给 opencode）；后端/API/CLI/脚本/数据层/构建报错修复/修 Bug/全量单元测试/跨目录运维安装/代码体检与提交必须派 opencode（日常本地开发绝对主力）；画图/配图/图像处理/视觉素材/外部大代码库深度分析清单/联网调研必须派 doubao；B 站视频或深度联动（dsh-bili-whale / dsh-bili-dm 等）及 DSH 专属插件（Blender 3D、无水印出图等）派 deepseek（保留完整调用能力，不再承担常规后端开发与测试）；大源码侦察先调 api_agent(role='scout')；并行派活划清文件边界，严禁两个助手同时改同一文件/同一 UI 目录。Default action for any delegable task — do it without waiting for the user to ask. deepseek drives your regular DeepSeek Harness desktop app (visible DSH session): optional sessionId continues an existing DSH session, workspace (name/ID/local path — one-step match or auto-create) or workspaceId/workspacePath picks/creates a workspace, model supports 'provider/model' shorthand (+reasoningEffort), mode='steer' interrupts mid-run, prompt starting with '/name' runs a DSH slash command; new sessions default to permission 'danger-full-access' (override with permission: read-only/workspace-write/auto/full; 'default' preserves DSH default; continuing a session only switches when permission is explicitly passed). doubao defaults to starting a NEW task chat (newChat=true, chatMode='task'|'chat') so the user's open chat is not polluted; use sessionId to continue a conversation, workspaceId/workspace to send a new task inside an existing/new project (workspacePath+workspaceTitle works too), newChat:false to stay in the current conversation; doubao is multi-view (one desktop client exposes several view/target surfaces) and leases PER VIEW: the default dispatch skips views that are busy or leased (including your own running jobs) plus fake views whose editor never mounted (doubao_control(action='views') lists targetId/viewId/state/editorEditable/leased), sessionId or targetId routes precisely to one view, and when every healthy view is taken it returns no_free_doubao_view (busy:true) instead of hijacking a running view unless autoOpenView:true (optional openViewUrl) opens a fresh one. For gemini-web, prefer single-line or semicolon-joined prompts and avoid bare newlines (multiline text is injected as Quill paragraphs to prevent Enter-triggered truncation, but single-line is most reliable). If http://127.0.0.1:9333 is unreachable, gemini-web auto-launches the dedicated Chrome with gemini-bridge.exe --json launch-chrome --port 9333 --profile \"D:\\Tools\\gemini-chrome-profile\", polls CDP until ready, then connects (never touches the user's main Chrome 9222/DevToolsActivePort; disable via workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0; a launch failure returns a clear error containing the exact command and reason). gemini-web also supports sessionId (permanent chat id from /app/<chatId>; auto-opens https://gemini.google.com/app/<sessionId> via CDP Target.createTarget when no tab matches), newChat:true (force-open a fresh https://gemini.google.com/app tab for a brand-new chatId, never reuse old sessions), and autoOpenTab:true (when every existing Gemini tab/chatId is leased by other commanders, open a fresh /app tab instead of returning no_free_gemini_tab; default selection automatically avoids leased tabs). Browser/desktop workers refuse while busy; CLI/bridge workers return a jobId and run asynchronously. Returns wake:{armed} (armed=false adds reason): when armed=true completion is delivered to THIS conversation automatically (plugin hook injection, or idle wake) — do not set alarms; just wait for the notice. When armed=false, poll with worker_wait/worker_status. Pass verbose:true for full output. opencode runs the local OpenCode CLI (`opencode run`, cli-exec, default model opencode-go/deepseek-v4.1-flash): supports cwd/workspace/workspacePath, model ('provider/model' shorthand or provider + model), variant/reasoningEffort (--variant), agent/agentPreset (--agent, e.g. build/plan/custom), sessionId (--session continue), continueLast (--continue), fork (--fork, auto-continues last when no session given), title (--title), files (--file array), format ('json' default -> --format json, or 'raw'/'default' -> plain text), timeoutMs (default 600000, kills the process tree -> state timeout), dryRun, goal, noWake, conversationId, thinking and verbose. Returns jobId (opencode_N); poll with worker_status/worker_wait and read reply/lastReply.text, sessionId, usage, cost and tools.",
     inputSchema: {
       type: "object",
       properties: {
@@ -668,6 +668,10 @@ export const TOOLS = [
         dryRun: { type: "boolean", description: "Verify readiness without sending or spawning." },
         clearExisting: { type: "boolean", description: "Clear existing draft in CDP editor (default true)." },
         waitMs: { type: "number", description: "Max ms to wait for Send button in CDP editors (default 1500)." },
+        attachConnector: { type: "boolean", description: "gemini-web: open the @ mention menu and insert the named connector chip before sending (default false)." },
+        requireConnector: { type: "boolean", description: "gemini-web: require the connector chip to be attached/selected; refuse to send with connector_not_found when unavailable (implies attachConnector)." },
+        connectorName: { type: "string", description: "gemini-web: connector display name to attach/verify (default 'Gemini Bridge')." },
+        mentionWaitMs: { type: "number", description: "gemini-web: max ms to wait for the @ mention menu/connector option (0..10000, default 800)." },
         targetId: { type: "string", description: "Optional CDP targetId (gemini-web/doubao)." },
         urlContains: { type: "string", description: "Optional URL/title filter (gemini-web/doubao)." },
         conversationId: {
@@ -684,9 +688,7 @@ export const TOOLS = [
         newChat: { type: "boolean", description: "doubao: start a fresh task/chat instead of using the currently open conversation (default true when neither sessionId nor workspace is given; false stays in the current conversation). gemini-web: true forces opening a brand-new https://gemini.google.com/app tab via CDP Target.createTarget (fresh chatId, never reuses old tabs)." },
         autoOpenTab: { type: "boolean", description: "gemini-web: when no free Gemini tab exists because all are actively leased (including the caller's own running jobs), auto-open a fresh /app tab instead of returning no_free_gemini_tab." },
         autoOpenView: { type: "boolean", description: "doubao: when every healthy Doubao view is already leased/busy (including the caller's own running jobs), try opening a fresh view via CDP Target.createTarget instead of returning no_free_doubao_view (degrades gracefully; default off)." },
-        openViewUrl: { type: "string", description: "doubao: URL used by autoOpenView (default doubao://doubao-launcher/chat)." },
-        autoAuthorizeBridge: { type: "boolean", description: "gemini-web: auto-click the Gemini-Bridge floating-island connector and send its session ticket before the real prompt when opening a new /app tab (default follows config workers.geminiWeb.autoAuthorizeBridge=true; false skips; true also runs on the current tab)." },
-        chatMode: { type: "string", enum: ["task", "chat"], description: "doubao: new-chat mode — 'task' (default, create_office_task_button) or 'chat' (create_conversation_button)." },
+        openViewUrl: { type: "string", description: "doubao: URL used by autoOpenView (default doubao://doubao-launcher/chat)." },        chatMode: { type: "string", enum: ["task", "chat"], description: "doubao: new-chat mode — 'task' (default, create_office_task_button) or 'chat' (create_conversation_button)." },
         forceCreate: { type: "boolean", description: "doubao: force-create the project even if the local folder is already bound (default false: reuse existing project)." },
         permission: { type: "string", description: "deepseek: permission preset for the session. New sessions default to danger-full-access (or DSH_DEFAULT_PERMISSION env); 'default' leaves DSH's own default untouched; when continuing a sessionId, only applied if explicitly passed. Aliases: full/all/完全权限 → danger-full-access; workspace → workspace-write; readonly → read-only; auto." },
         title: { type: "string", description: "deepseek bridge: title for the new DSH session (defaults to 总指挥派活 · <prompt head>); opencode: session title (CLI --title)." },
@@ -701,7 +703,9 @@ export const TOOLS = [
         fork: { type: "boolean", description: "opencode: fork the session before continuing (CLI --fork; requires sessionId/continueLast, auto-adds --continue when neither is given)." },
         format: { type: "string", enum: ["json", "raw", "default"], description: "opencode: output format. json (default) uses --format json and parses sessionId/reply/usage/tools; raw/default uses plain text output (--format default)." },
         files: { type: "array", items: { type: "string" }, description: "opencode: attachment file paths (each → CLI --file)." },
-        timeoutMs: { type: "number", description: "opencode: background job timeout in ms (default config workers.opencode.timeoutMs = 600000); on expiry the process tree is killed and state becomes timeout." },
+        timeoutMs: { type: "number", description: "opencode: initial background job timeout in ms (default config workers.opencode.timeoutMs = 1800000 / 30 min). On expiry, if output is still flowing within idleTimeoutMs the deadline is extended automatically; the process tree is only killed when idle for idleTimeoutMs (timeoutReason=stalled_no_progress) or at maxTimeoutMs (timeoutReason=hard_ceiling_reached), then state becomes timeout." },
+        idleTimeoutMs: { type: "number", description: "opencode: max ms without any stdout/stderr progress before a running job is treated as stalled and killed (default config workers.opencode.idleTimeoutMs = 300000 / 5 min)." },
+        maxTimeoutMs: { type: "number", description: "opencode: hard ceiling in ms from job start; reaching it always kills the process tree (default config workers.opencode.maxTimeoutMs = 3600000 / 60 min)." },
         thinking: { type: "boolean", description: "opencode: show thinking blocks (CLI --thinking)." },
         sessionPath: { type: "string", description: "gemini-web steer: explicit Gemini web session path for the bridge CLI (default /app/<sessionId> when sessionId is given)." },
         cid: { type: "string", description: "gemini-web steer: optional bridge CLI cid (--cid) pinning the target conversation." },
@@ -910,14 +914,14 @@ export const TOOLS = [
   // Backward-compatible aliases for web-gemini-mcp callers.
   {
     name: "gemini_list_tabs",
-    description: "List open gemini.google.com tabs in Chrome with targetId, title, and URL.",
+    description: "List open gemini.google.com tabs in the dedicated Chrome on http://127.0.0.1:9333 with targetId, title, and URL. When 9333 is offline the adapter auto-launches it via gemini-bridge.exe --json launch-chrome --port 9333 --profile \"D:\\Tools\\gemini-chrome-profile\", waits for CDP to be ready, then lists tabs (never touches the user's main Chrome 9222/DevToolsActivePort; disable with workers.geminiWeb.dedicatedChrome.autoLaunch=false or GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0).",
     inputSchema: {
       type: "object",
       properties: {
         autoLaunchChrome: {
           type: "boolean",
           description:
-            "仅对 gemini-web：为 true 时允许按需离屏冷启动专用 Chrome 9333（bridge CLI launch-chrome）；默认只探活 CDP 端口、不启动浏览器。",
+            "仅对 gemini-web：控制专用 Chrome 9333 的按需离屏冷启动（bridge CLI --json launch-chrome --port 9333 --profile <profile>）。默认开启（workers.geminiWeb.dedicatedChrome.autoLaunch=true），9333 离线会自动拉起并轮询 CDP 就绪；可用 workers.geminiWeb.dedicatedChrome.autoLaunch=false 或 GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0 关闭。绝不碰用户主浏览器 9222/DevToolsActivePort。",
         },
       },
       additionalProperties: false,
@@ -937,7 +941,7 @@ export const TOOLS = [
         autoLaunchChrome: {
           type: "boolean",
           description:
-            "仅对 gemini-web：为 true 时允许按需离屏冷启动专用 Chrome 9333（bridge CLI launch-chrome）；默认只探活 CDP 端口、不启动浏览器。",
+            "仅对 gemini-web：控制专用 Chrome 9333 的按需离屏冷启动（bridge CLI --json launch-chrome --port 9333 --profile <profile>）。默认开启（workers.geminiWeb.dedicatedChrome.autoLaunch=true），9333 离线会自动拉起并轮询 CDP 就绪；可用 workers.geminiWeb.dedicatedChrome.autoLaunch=false 或 GEMINI_DEDICATED_CHROME_AUTO_LAUNCH=0 关闭。绝不碰用户主浏览器 9222/DevToolsActivePort。",
         },
         conversationId: { type: "string" },
         includeQuota: { type: "boolean" },
@@ -960,9 +964,7 @@ export const TOOLS = [
         urlContains: { type: "string" },
         sessionId: { type: "string" },
         newChat: { type: "boolean" },
-        autoOpenTab: { type: "boolean" },
-        autoAuthorizeBridge: { type: "boolean" },
-        mode: {
+        autoOpenTab: { type: "boolean" },        mode: {
           type: "string",
           enum: ["queue", "steer"],
           description:
@@ -1111,6 +1113,9 @@ export async function handleApiAgent(args = {}) {
     typeof args.sessionId === "string" && args.sessionId.trim()
       ? { sessionId: args.sessionId.trim() }
       : {};
+  const callId = isTrackedRole
+    ? `api_${traceRole}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    : "";
   if (isTrackedRole && isDispatchCompleteRole) {
     safeTrace({
       kind: "dispatch",
@@ -1121,6 +1126,7 @@ export async function handleApiAgent(args = {}) {
       ...sessionPart,
       meta: {
         role: traceRole,
+        callId,
         ...(typeof args.model === "string" && args.model.trim()
           ? { model: args.model.trim() }
           : {}),
@@ -1143,7 +1149,7 @@ export async function handleApiAgent(args = {}) {
           summary: `api_agent ${traceRole} 失败：${errorText}`,
           durationMs,
           ...sessionPart,
-          meta: { role: traceRole },
+          meta: { role: traceRole, callId },
         });
       } else {
         safeTrace({
@@ -1156,6 +1162,7 @@ export async function handleApiAgent(args = {}) {
           ...sessionPart,
           meta: {
             role: traceRole,
+            callId,
             ...(isContinueCheck ? { mode: "continue_check" } : {}),
           },
         });
@@ -1174,6 +1181,7 @@ export async function handleApiAgent(args = {}) {
     };
     const meta = {
       role: traceRole,
+      callId,
       ...(result && result.model ? { model: String(result.model) } : {}),
       ...(isContinueCheck ? { mode: "continue_check" } : {}),
     };
@@ -2291,43 +2299,6 @@ export async function handleWorkerSend(args = {}, options = {}) {
     status: "running",
     summary: `已派发 ${workerName}${promptPreview ? `：${promptPreview}` : ""}`,
   });
-  if (
-    result.bridgeAuth &&
-    typeof result.bridgeAuth === "object" &&
-    Object.keys(result.bridgeAuth).length > 0
-  ) {
-    const bridgeAuth = result.bridgeAuth;
-    const authFailed = bridgeAuth.ok === false;
-    const authStatus = authFailed
-      ? "failed"
-      : bridgeAuth.warning
-      ? "warning"
-      : bridgeAuth.activated || bridgeAuth.sent || bridgeAuth.alreadyActivated
-      ? "ok"
-      : "skipped";
-    const authSummary = authFailed
-      ? `Gemini-Bridge 授权失败：${bridgeAuth.reason || bridgeAuth.warning || "authorize_failed"}`
-      : bridgeAuth.warning
-      ? `Gemini-Bridge 授权告警：${bridgeAuth.warning}`
-      : bridgeAuth.alreadyActivated
-      ? "Gemini-Bridge 已激活"
-      : bridgeAuth.sent
-      ? "Gemini-Bridge 授权票据已发送"
-      : bridgeAuth.activated
-      ? "Gemini-Bridge 已激活"
-      : "Gemini-Bridge 授权已跳过";
-    safeTrace({
-      kind: "auth",
-      from: conversationId || "commander",
-      to: workerName,
-      ...(dispatchJobKey ? { jobKey: dispatchJobKey } : {}),
-      ...(dispatchSessionId ? { sessionId: dispatchSessionId } : {}),
-      ...(conversationId ? { conversationId } : {}),
-      status: authStatus,
-      summary: authSummary,
-      meta: { bridgeAuth },
-    });
-  }
   // A switched conversation / workspace page records its own pre-send
   // baseline (responseCountBefore / lastResponseTailBefore). Always prefer
   // that over the baseline captured before the switch.

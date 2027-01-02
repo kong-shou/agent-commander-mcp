@@ -186,7 +186,6 @@ test("GET/POST /api/config masks keys, preserves stored key, supports clearApiKe
       fetchImpl: async () => {
         throw new Error("config routes should not fetch");
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
     });
 
     const got = await controller.handleGetConfig();
@@ -260,7 +259,6 @@ test("GET/POST /api/config masks keys, preserves stored key, supports clearApiKe
     const controllerNoKey = createSettingsController({
       env: envNoKey,
       fetchImpl: async () => jsonResponse({}),
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
     });
     const cleared = await controllerNoKey.handlePostConfig({
       config: { api: { baseUrl: "http://127.0.0.1:9002/v1" } },
@@ -304,7 +302,6 @@ test("POST /api/test-api forwards override and never echoes the API key", async 
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
     });
     const typedKey = "sk-ui-typed-key-999";
     const res = await controller.handleTestApi({
@@ -366,7 +363,6 @@ test("POST /api/test-api forwards override and never echoes the API key", async 
         const c = createSettingsController({
           env: emptyDir.env(),
           fetchImpl: fakeFetch,
-          chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
         });
         return await c.handleTestApi({});
       } finally {
@@ -399,7 +395,6 @@ test("sidecar blocks cross-origin/DNS-rebinding requests and drops wildcard CORS
         if (String(url) === "http://mock.local/v1/chat/completions") return openAiReply("pong");
         throw new Error("unexpected URL");
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 50,
     });
 
@@ -518,7 +513,6 @@ test("POST /api/archive and restore surface persistence failures as 5xx (P2-11)"
       fetchImpl: async () => {
         throw new Error("unexpected fetch");
       },
-      chromeDevToolsActivePortPath: path.join(dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 50,
     };
 
@@ -573,6 +567,7 @@ test("POST /api/archive and restore surface persistence failures as 5xx (P2-11)"
 
 test("install plugin generates a portable mcp_config and reports copy failures non-zero (P1-26)", () => {
   const sharedModules = [
+    "gemini-chrome.mjs",
     "commander-inbox.mjs",
     "commander-config.mjs",
     "commander-jobs.mjs",
@@ -689,14 +684,18 @@ test("install plugin generates a portable mcp_config and reports copy failures n
   }
 });
 
-test("GET /api/status probes bridge, doubao, chrome port, and masked API status concurrently", async () => {
+test("GET /api/status probes bridge, doubao, dedicated Gemini Chrome 9333 (never main Chrome/DevToolsActivePort), and masked API status concurrently", async () => {
   const temp = makeTempConfigDir();
   try {
     const secret = "sk-status-secret-222333";
-    const env = temp.env({ OPENCODE_GO_API_KEY: "", OPENCODE_API_KEY: "" });
+    const env = temp.env({
+      OPENCODE_GO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+    });
     saveConfig({ api: { apiKey: secret } }, { env });
     const portFile = path.join(temp.dir, "DevToolsActivePort");
     fs.writeFileSync(portFile, "9222\n/devtools/browser/fixture\n", "utf8");
+    env.CHROME_DEVTOOLS_ACTIVE_PORT = portFile;
     const calls = [];
     const fakeFetch = async (url) => {
       calls.push(String(url));
@@ -709,12 +708,14 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
       if (String(url) === "http://127.0.0.1:9223/json/version") {
         return jsonResponse({ Browser: "Chrome/120.0", webSocketDebuggerUrl: "ws://127.0.0.1:9223/x" });
       }
+      if (String(url) === "http://127.0.0.1:9333/json/version") {
+        return jsonResponse({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/fixture" });
+      }
       throw new Error(`unexpected URL ${url}`);
     };
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: portFile,
       probeTimeoutMs: 500,
     });
     const res = await controller.handleStatus();
@@ -728,8 +729,10 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
         "http://127.0.0.1:8788/health",
         "http://127.0.0.1:8788/workspaces",
         "http://127.0.0.1:9223/json/version",
+        "http://127.0.0.1:9333/json/version",
       ]
     );
+    assert.equal(calls.some((url) => url.includes(":9222/")), false, "must never connect to main Chrome 9222");
     assert.equal(data.bridge.online, true);
     assert.equal(data.bridge.version, "1.1.3");
     assert.equal(data.bridge.workspaces, 2);
@@ -738,8 +741,8 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
     assert.equal(data.doubao.port, 9223);
     assert.equal(data.doubao.browser, "Chrome/120.0");
     assert.equal(data.geminiWeb.online, true);
-    assert.equal(data.geminiWeb.devToolsActivePort, true);
-    assert.equal(data.geminiWeb.port, 9222);
+    assert.equal(data.geminiWeb.dedicatedChrome, true);
+    assert.equal(data.geminiWeb.port, 9333);
     assert.equal(data.api.enabled, true);
     assert.equal(data.api.configured, true);
     assert.equal(data.api.hasApiKey, true);
@@ -754,7 +757,6 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
     const hangingController = createSettingsController({
       env,
       fetchImpl: () => new Promise(() => {}),
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 80,
     });
     const timed = await hangingController.handleStatus();
@@ -764,7 +766,7 @@ test("GET /api/status probes bridge, doubao, chrome port, and masked API status 
     assert.equal(timed.json.bridge.workspaces, 0);
     assert.equal(timed.json.doubao.online, false);
     assert.equal(timed.json.geminiWeb.online, false);
-    assert.equal(timed.json.geminiWeb.devToolsActivePort, false);
+    assert.equal(timed.json.geminiWeb.dedicatedChrome, false);
     assert.ok(elapsed < 800, `status probe should be concurrent/short, took ${elapsed}ms`);
   } finally {
     temp.cleanup();
@@ -793,7 +795,6 @@ test("standalone HTTP server serves index, config, test-api, and status routes",
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 100,
     });
     srv = createStandaloneServer({ controller, port: 0, host: "127.0.0.1" });
@@ -916,7 +917,6 @@ test("startManagedSidecar uses mock sidecar_sdk SidecarApp page/api/run contract
       loadSdk: async () => ({ SidecarApp: MockSidecarApp, Response: MockResponse }),
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 100,
     });
     assert.ok(app instanceof MockSidecarApp);
@@ -1163,18 +1163,23 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
       AGENT_COMMANDER_SUMMARIES_DB: summariesDb,
     };
     const fakeFetch = async (url) => {
-      if (String(url) === "http://127.0.0.1:9222/json/list") {
+      const target = String(url);
+      if (target === "http://127.0.0.1:9333/json/version") {
+        return jsonResponse({
+          webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/fixture",
+        });
+      }
+      if (target === "http://127.0.0.1:9333/json/list") {
         return jsonResponse([
           { id: "tab-other", type: "page", url: "https://gemini.google.com/app/chat-other" },
           { id: "tab-running", type: "page", url: "https://gemini.google.com/app/chat-running" },
         ]);
       }
-      throw new Error(`unexpected archive test URL ${url}`);
+      throw new Error(`unexpected archive test URL ${target}`);
     };
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: portFile,
       probeTimeoutMs: 200,
     });
     assert.equal(typeof controller.handleGetArchive, "function");
@@ -1222,6 +1227,10 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.ok(Array.isArray(initial.body.archive.keys));
     assert.equal(initial.body.archive.keys.length, 0);
     assert.ok(initial.body.archive.archivableCount >= 1);
+    assert.equal(initial.body.probeOk, true);
+    assert.equal(initial.body.probeError, null);
+    assert.equal(initial.body.probeSource, "dedicated_chrome:9333");
+    assert.equal(initial.body.liveTabCount, 2);
 
     // POST /api/archive { autoEligible: true } archives only web-done.
     const auto = await postJson("/api/archive", { autoEligible: true });
@@ -1234,6 +1243,9 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.equal(auto.body.archivableCount, 0);
     assert.ok(Array.isArray(auto.body.tree));
     assert.ok(sessionKeysOfTree(auto.body.tree).includes("web-done"));
+    assert.equal(auto.body.probeOk, true);
+    assert.equal(auto.body.probeSource, "dedicated_chrome:9333");
+    assert.equal(auto.body.liveTabCount, 2);
 
     const afterAuto = await getJson("/api/flow/snapshot");
     assert.equal(afterAuto.status, 200);
@@ -1256,6 +1268,10 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.ok(Array.isArray(list.body.tree[0].workers));
     assert.ok(sessionKeysOfTree(list.body.tree).includes("web-done"));
     assert.equal(typeof list.body.archivableCount, "number");
+    assert.equal(list.body.probeOk, true);
+    assert.equal(list.body.probeError, null);
+    assert.equal(list.body.probeSource, "dedicated_chrome:9333");
+    assert.equal(list.body.liveTabCount, 2);
 
     const restore1 = await postJson("/api/archive/restore", { key: "web-done" });
     assert.equal(restore1.status, 200);
@@ -1345,7 +1361,6 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     const failController = createSettingsController({
       env: failEnv,
       fetchImpl: failFetch,
-      chromeDevToolsActivePortPath: portFile,
       probeTimeoutMs: 200,
     });
     failSrv = createStandaloneServer({
@@ -1362,6 +1377,9 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.ok(failDone, "web-done should still be in flows when CDP lookup fails");
     assert.notEqual(failDone.archivable, true);
     assert.equal(failSnap.archive.archivableCount, 0);
+    assert.equal(failSnap.probeOk, false);
+    assert.equal(typeof failSnap.probeError, "string");
+    assert.equal(failSnap.liveTabCount, null);
     const failAutoRes = await fetch(`${failSrv.url}/api/archive`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1373,6 +1391,9 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.equal(failAuto.archivedCount, 0);
     assert.equal(failAuto.count, 0);
     assert.deepEqual(failAuto.items, []);
+    assert.equal(failAuto.probeOk, false);
+    assert.equal(typeof failAuto.probeError, "string");
+    assert.equal(failAuto.liveTabCount, null);
     await failSrv.close();
     failSrv = null;
 
@@ -1382,8 +1403,12 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
         ...env,
         AGENT_COMMANDER_ARCHIVE: path.join(dir, "archive-cdp-nonarray.json"),
       },
-      fetchImpl: async () => jsonResponse({ tabs: "not-an-array" }),
-      chromeDevToolsActivePortPath: portFile,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/json/version")) {
+          return jsonResponse({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/x" });
+        }
+        return jsonResponse({ tabs: "not-an-array" });
+      },
       probeTimeoutMs: 200,
     });
     const nonArraySnap = await nonArrayController.handleFlowSnapshot({});
@@ -1393,6 +1418,9 @@ test("archive HTTP APIs: auto-eligible by closed Gemini tab, manual keys/session
     assert.ok(nonArrayDone, "web-done should still be in flows for a non-array CDP payload");
     assert.notEqual(nonArrayDone.archivable, true);
     assert.equal(nonArraySnap.json.archive.archivableCount, 0);
+    assert.equal(nonArraySnap.json.probeOk, false);
+    assert.equal(nonArraySnap.json.probeError, "non_array_payload");
+    assert.equal(nonArraySnap.json.liveTabCount, null);
   } finally {
     if (failSrv) await failSrv.close();
     if (srv) await srv.close();
@@ -1449,7 +1477,6 @@ test("managed sidecar registers archive routes and archive handlers reject inval
       fetchImpl: async (url) => {
         throw new Error(`unexpected managed archive test fetch ${url}`);
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 100,
     });
     assert.ok(app instanceof MockSidecarApp);
@@ -1523,7 +1550,6 @@ test("settings sidecar config API reads/writes/validates workers.opencode with U
       fetchImpl: async () => {
         throw new Error("config routes should not fetch");
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
     });
 
     // Defaults exposed by GET /api/config.
@@ -1539,7 +1565,9 @@ test("settings sidecar config API reads/writes/validates workers.opencode with U
     assert.equal(oc0.reasoningEffort, "");
     assert.equal(oc0.format, "json");
     assert.equal(oc0.defaultFormat, "json");
-    assert.equal(oc0.timeoutMs, 600000);
+    assert.equal(oc0.timeoutMs, 1800000);
+    assert.equal(oc0.idleTimeoutMs, 300000);
+    assert.equal(oc0.maxTimeoutMs, 3600000);
     assert.equal(oc0.role, "");
     assert.deepEqual(oc0.extraArgs, []);
     assert.deepEqual(oc0.env, {});
@@ -1683,7 +1711,6 @@ test("settings sidecar status includes opencode availability/version/model (env 
     const controller = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "DevToolsActivePort"),
       probeTimeoutMs: 400,
       spawnImpl: (command, args, options) => {
         spawned.push({ command, args, options });
@@ -1736,7 +1763,6 @@ test("settings sidecar opencode probe timeout/失败 does not block other worker
     const hanging = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 80,
       spawnImpl: () => {
         hangingChild = makeFakeOpencodeChild({ hang: true });
@@ -1764,7 +1790,6 @@ test("settings sidecar opencode probe timeout/失败 does not block other worker
     const failing = createSettingsController({
       env,
       fetchImpl: fakeFetch,
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 300,
       spawnImpl: () => makeFakeOpencodeChild({ stderr: "version exploded\n", exitCode: 2 }),
     });
@@ -1842,7 +1867,6 @@ function makeBoardController(temp) {
     fetchImpl: async () => {
       throw new Error("board routes should not fetch");
     },
-    chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
     probeTimeoutMs: 50,
   });
 }
@@ -2091,7 +2115,6 @@ test("managed sidecar serves all four /api/board* routes and shares one route ta
       fetchImpl: async (url) => {
         throw new Error(`unexpected managed board test fetch ${url}`);
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 50,
     });
     assert.ok(app instanceof sdk.SidecarApp);
@@ -2239,7 +2262,6 @@ test("managed sidecar serves all four /api/board* routes and shares one route ta
       fetchImpl: async (url) => {
         throw new Error(`unexpected standalone board test fetch ${url}`);
       },
-      chromeDevToolsActivePortPath: path.join(temp.dir, "missing-DevToolsActivePort"),
       probeTimeoutMs: 50,
     });
 
@@ -2390,7 +2412,6 @@ test("install manifest ships every file the managed sidecar needs, incl. the boa
         fetchImpl: async (url) => {
           throw new Error(`unexpected installed sidecar fetch ${url}`);
         },
-        chromeDevToolsActivePortPath: path.join(installTemp.dir, "missing-DevToolsActivePort"),
         probeTimeoutMs: 50,
       });
       for (const pathname of [

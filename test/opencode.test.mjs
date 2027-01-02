@@ -81,7 +81,7 @@ function defaultTestConfig(overrides = {}) {
         defaultModel: DEFAULT_OPENCODE_MODEL,
         defaultFormat: "json",
         defaultAgent: "",
-        timeoutMs: 600000,
+        timeoutMs: 1800000,
         ...overrides,
       },
     },
@@ -1081,7 +1081,11 @@ test("status: no jobs / unknown jobId / unknown sessionId -> idle snapshot with 
   const latest = await h.adapter.status();
   assert.equal(latest.jobId, "opencode_1");
   assert.equal(latest.state, "running");
-  assert.equal(latest.timeoutMs, undefined);
+  assert.equal(latest.timeoutMs, 1800000);
+  assert.equal(latest.idleTimeoutMs, 300000);
+  assert.equal(latest.maxTimeoutMs, 3600000);
+  assert.equal(latest.timeoutReason, null);
+  assert.equal(latest.timeoutExtensions, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -1327,7 +1331,8 @@ test("timeout: default/config/arg precedence; fires state=timeout, kills tree, c
   entries = [...hArg.timer.pending().values()];
   assert.equal(entries[0].ms, 5000);
 
-  // Fire the timer.
+  // No progress for idleTimeoutMs (default 300000): fire the timer and kill.
+  hArg.advanceClock(300000);
   hArg.timer.fireAll();
   assert.equal(hArg.killTreeCalls.length, 1);
   assert.equal(hArg.killTreeCalls[0].child, hArg.child);
@@ -1337,7 +1342,8 @@ test("timeout: default/config/arg precedence; fires state=timeout, kills tree, c
   assert.equal(s1.timedOut, true);
   assert.equal(s1.aborted, false);
   assert.equal(s1.exitCode, null);
-  assert.equal(s1.finishedAt, "2027-01-01T00:00:00.000Z");
+  assert.equal(s1.timeoutReason, "stalled_no_progress");
+  assert.equal(s1.finishedAt, "2027-01-01T00:05:00.000Z");
   assert.equal(hArg.timer.pending().size, 0);
 
   // A later close must not reset the state.
@@ -1346,7 +1352,7 @@ test("timeout: default/config/arg precedence; fires state=timeout, kills tree, c
   assert.equal(s2.state, "timeout");
   assert.equal(s2.timedOut, true);
   assert.equal(s2.exitCode, 0);
-  assert.equal(s2.finishedAt, "2027-01-01T00:00:00.000Z");
+  assert.equal(s2.finishedAt, "2027-01-01T00:05:00.000Z");
 
   // Nested timer callbacks fired after abort/timeout are no-ops.
   const firedBefore = hArg.killTreeCalls.length;
@@ -1364,10 +1370,108 @@ test("timeout kill without injected killTree falls back to child.kill('SIGTERM')
       },
     });
     await h.adapter.send({ prompt: "x" });
+    h.advanceClock(300000);
     h.timer.fireAll();
     assert.deepEqual(h.child.killCalls, ["SIGTERM"], `platform=${platform}`);
     assert.equal((await h.adapter.status()).state, "timeout");
   }
+});
+
+test("timeout: active output past initial timeoutMs extends the deadline and completes without kill", async () => {
+  const h = makeHarness({
+    config: defaultTestConfig({ timeoutMs: 1000, idleTimeoutMs: 500, maxTimeoutMs: 5000 }),
+  });
+  const sent = await h.adapter.send({ prompt: "long active task" });
+  let entries = [...h.timer.pending().values()];
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].ms, 1000);
+
+  // Produce output just before and around the initial deadline; never idle > 500ms.
+  h.advanceClock(600);
+  h.child.stdout.emit("data", Buffer.from('{"type":"text","part":{"type":"text","text":"working"}}\n'));
+  h.advanceClock(500); // t=1100, idle=500? make progress right at deadline
+  h.child.stderr.emit("data", Buffer.from("progress\n"));
+  h.advanceClock(100); // t=1200, idle=100 < idleTimeoutMs, elapsed 1200 < max 5000
+  h.timer.fireAll();
+
+  assert.equal(h.killTreeCalls.length, 0, "active job must not be killed at initial timeout");
+  const s1 = await h.adapter.status({ jobId: sent.jobId });
+  assert.equal(s1.state, "running");
+  assert.equal(s1.timeoutExtensions, 1);
+  assert.equal(s1.timedOut, false);
+  assert.equal(s1.timeoutReason, null);
+  entries = [...h.timer.pending().values()];
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].ms, 500);
+
+  // More progress, another deadline -> another extension.
+  h.advanceClock(400);
+  h.child.stdout.emit("data", Buffer.from('{"type":"tool-call","part":{"type":"tool","tool":"bash","state":{"status":"running"}}}\n'));
+  h.advanceClock(200);
+  h.timer.fireAll();
+  assert.equal(h.killTreeCalls.length, 0);
+  const s2 = await h.adapter.status({ jobId: sent.jobId });
+  assert.equal(s2.state, "running");
+  assert.equal(s2.timeoutExtensions, 2);
+
+  // Eventually finishes on its own.
+  h.child.emit("close", 0, null);
+  const s3 = await h.adapter.status({ jobId: sent.jobId });
+  assert.equal(s3.state, "idle");
+  assert.equal(s3.timedOut, false);
+  assert.equal(s3.timeoutExtensions, 2);
+  assert.equal(h.killTreeCalls.length, 0);
+});
+
+test("timeout: stalled child with no output is killed after idleTimeoutMs with timeoutReason=stalled_no_progress", async () => {
+  const h = makeHarness({
+    config: defaultTestConfig({ timeoutMs: 1000, idleTimeoutMs: 500, maxTimeoutMs: 5000 }),
+  });
+  const sent = await h.adapter.send({ prompt: "hang silently" });
+  h.advanceClock(600); // no progress for 600 >= idle 500, elapsed 600 < max 5000
+  h.timer.fireAll();
+
+  assert.equal(h.killTreeCalls.length, 1);
+  assert.equal(h.killTreeCalls[0].child, h.child);
+  const s = await h.adapter.status({ jobId: sent.jobId });
+  assert.equal(s.state, "timeout");
+  assert.equal(s.timedOut, true);
+  assert.equal(s.timeoutReason, "stalled_no_progress");
+  assert.equal(s.timeoutExtensions, 0);
+  assert.equal(s.lastProgressAt, "2027-01-01T00:00:00.000Z");
+  assert.equal(h.timer.pending().size, 0);
+});
+
+test("timeout: continuously active child hitting maxTimeoutMs is killed with timeoutReason=hard_ceiling_reached", async () => {
+  const h = makeHarness({
+    config: defaultTestConfig({ timeoutMs: 1000, idleTimeoutMs: 500, maxTimeoutMs: 3000 }),
+  });
+  const sent = await h.adapter.send({ prompt: "busy forever" });
+
+  let extensions = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const entries = [...h.timer.pending().values()];
+    if (entries.length === 0) break;
+    const due = entries[0].ms;
+    const step = Math.max(0, due - 100);
+    h.advanceClock(step);
+    h.child.stdout.emit("data", Buffer.from('{"type":"text","part":{"type":"text","text":"tick"}}\n'));
+    h.advanceClock(Math.max(0, due - step));
+    h.timer.fireAll();
+    const st = await h.adapter.status({ jobId: sent.jobId });
+    if (st.state !== "running") break;
+    extensions += 1;
+  }
+
+  assert.ok(extensions >= 1, "should have extended at least once while active");
+  assert.equal(h.killTreeCalls.length, 1);
+  const s = await h.adapter.status({ jobId: sent.jobId });
+  assert.equal(s.state, "timeout");
+  assert.equal(s.timedOut, true);
+  assert.equal(s.timeoutReason, "hard_ceiling_reached");
+  assert.equal(s.timeoutExtensions, extensions);
+  assert.equal(s.lastProgressAt, "2027-01-01T00:00:02.900Z");
+  assert.equal(h.timer.pending().size, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -2182,7 +2286,7 @@ test("send dryRun: returns plan (command/args = CLI argv preview, spawnCommand/s
   const rawRes = await h.adapter.send({ prompt: "hi", format: "default", dryRun: true });
   assert.equal(rawRes.format, "raw");
   assert.deepEqual(rawRes.args.slice(0, 3), ["run", "--format", "default"]);
-  assert.equal(rawRes.timeoutMs, 600000);
+  assert.equal(rawRes.timeoutMs, 1800000);
 
   // Config defaultModel / defaultAgent apply to dryRun too.
   const cfgH = makeHarness({

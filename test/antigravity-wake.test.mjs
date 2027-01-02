@@ -719,6 +719,36 @@ test("isToolLimitSnapshot / isSimilarToolLimitTail accept only structured signal
     }),
     false
   );
+  // Real Gemini reply: begins with the limit notice and continues with a long
+  // progress summary (>200 chars). toolLimitUi stays false, but state is
+  // "tool_limit" and it must still count as a hard signal for auto-continue.
+  const realLimitReply =
+    "工具调用次数已达上限，当前无法直接读写文件。已完成进度摘要：已更新 index.html 的归档面板与 flow 轮询逻辑，已核对 /api/config 与 /api/status 的字段映射，" +
+    "剩余工作：补齐设置页的 Gemini 自动续跑控件、跑完 npm run check 与相关单测，并汇报最终改动范围。".repeat(3);
+  assert.ok(realLimitReply.length > 200);
+  assert.equal(
+    isToolLimitSnapshot({
+      state: "tool_limit",
+      toolLimitUi: false,
+      hasToolLimit: true,
+      lastResponseTail: realLimitReply,
+    }),
+    true
+  );
+  // A normal answer that quotes the same wording in its BODY (not leading)
+  // must never be misread as a tool-limit reply.
+  const quotedInBody =
+    `任务全部完成，以下是说明。注意：界面提示“工具调用次数已达上限”只是文案引用，` +
+    "并非本次任务的真实状态，所有检查均已通过。".repeat(10);
+  assert.ok(quotedInBody.length > 200);
+  assert.equal(
+    isToolLimitSnapshot({
+      state: "tool_limit",
+      hasToolLimit: true,
+      lastResponseTail: quotedInBody,
+    }),
+    false
+  );
   // Explicit structured markers / error codes.
   assert.equal(isToolLimitSnapshot({ state: "idle", toolLimitStructured: true }), true);
   assert.equal(isToolLimitSnapshot({ state: "idle", toolLimitUi: true }), true);

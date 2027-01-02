@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
  */
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
-const STATE_LOCK_TIMEOUT_MS = 3000;
+const STATE_LOCK_TIMEOUT_MS = 8000;
 const STATE_LOCK_STALE_MS = 5000;
 const STATE_LOCK_POLL_MS = 15;
 const STATE_WRITE_RENAME_ATTEMPTS = 5;

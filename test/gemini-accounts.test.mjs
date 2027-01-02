@@ -12,6 +12,7 @@ import {
   extractGeminiAccountIndex,
 } from "../adapters/gemini-web.mjs";
 import { acquireLease, listActiveLeases } from "../adapters/commander-leases.mjs";
+import { isToolLimitSnapshot } from "../adapters/antigravity-wake.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scriptsDir = path.join(root, "scripts");
@@ -53,6 +54,7 @@ function makeStatusEnv({
   responses = [],
   conversations = [],
   authContainers = [],
+  uiNotices = [],
   title = "Gemini",
 } = {}) {
   const buttonObjs = buttons.map((spec) => {
@@ -130,6 +132,35 @@ function makeStatusEnv({
       },
     };
   });
+  const uiNoticeObjs = uiNotices.map((item) => {
+    const spec = typeof item === "string" ? { text: item } : item || {};
+    const text = String(spec.text !== undefined ? spec.text : "");
+    const visible = spec.visible !== false;
+    const node = {
+      innerText: text,
+      textContent: text,
+      hidden: !visible,
+      style: {},
+      tagName: String(spec.tagName || "DIV"),
+      className: String(spec.className || "system-message"),
+      parentElement: spec.parentResponseBody
+        ? { tagName: "MESSAGE-CONTENT", className: "message-content", parentElement: null }
+        : null,
+      getAttribute(name) {
+        if (name === "aria-hidden") return visible ? "" : "true";
+        if (name === "class") return String(spec.className || "system-message");
+        return "";
+      },
+      getBoundingClientRect() {
+        return { width: visible ? 320 : 0, height: visible ? 40 : 0 };
+      },
+    };
+    if (spec.containsResponseBody) {
+      node.querySelector = (selector) =>
+        /message-content|model-response-text/.test(selector) ? responseObjs[0] || {} : null;
+    }
+    return node;
+  });
   const document = {
     title,
     body: { innerText: bodyText, textContent: bodyText },
@@ -143,7 +174,10 @@ function makeStatusEnv({
       if (selector.includes("user-query") || selector.includes("conversation-container")) {
         return [...responseObjs, ...conversationObjs];
       }
-      if (selector.includes("message-content")) return responseObjs;
+      if (selector.includes("message-content") && !selector.includes("system-message")) {
+        return responseObjs;
+      }
+      if (selector.includes("system-message")) return uiNoticeObjs;
       if (selector.includes('role="alert"')) return authContainerObjs;
       if (selector === "*") return [];
       return [];
@@ -181,7 +215,6 @@ function createAccountFake({
   tabs = [],
   statusByTarget = {},
   statusByAccount = {},
-  authResults = [],
 } = {}) {
   let created = 0;
   let generated = 0;
@@ -194,7 +227,6 @@ function createAccountFake({
   const targetUrls = new Map(targets.map((target) => [target.targetId, target.url]));
   const statusCallsByTarget = new Map();
   const calls = {
-    auth: [],
     status: [],
     send: [],
     editor: [],
@@ -270,7 +302,6 @@ function createAccountFake({
 
   const readScript = (filePath) => {
     const base = path.basename(filePath);
-    if (base === "authorize_gemini_bridge.js") return "__AUTH__";
     if (base === "check_gemini_status.js") return "__STATUS__";
     if (base === "send_gemini_prompt.js") return "__SEND__";
     return fs.readFileSync(filePath, "utf8");
@@ -278,15 +309,6 @@ function createAccountFake({
 
   const evalInTarget = async (cdpArg, targetId, expression) => {
     const text = String(expression);
-    if (text.includes("__AUTH__")) {
-      calls.auth.push({ targetId });
-      calls.order.push("auth");
-      const result = authResults.length
-        ? authResults.shift()
-        : { ok: true, alreadyActivated: true, skipped: true };
-      if (result && result.url) targetUrls.set(targetId, String(result.url));
-      return result;
-    }
     if (text.includes("__STATUS__")) {
       calls.status.push({ targetId, expression: text });
       calls.order.push("status");
@@ -348,7 +370,7 @@ function createAccountFake({
   return { cdp, evalInTarget, readScript, calls };
 }
 
-function makeAccountAdapter(fake, geminiConfig = { autoAuthorizeBridge: true }) {
+function makeAccountAdapter(fake, geminiConfig = {}) {
   return createGeminiWebAdapter(scriptsDir, {
     cdp: fake.cdp,
     evalInTarget: fake.evalInTarget,
@@ -740,14 +762,10 @@ test("gemini-web adapter: switches from low quota to healthy account and opens f
       ["new-1"]
     );
     assert.deepEqual(
-      fake.calls.auth.map((item) => item.targetId),
-      ["new-1"]
-    );
-    assert.deepEqual(
       fake.calls.send.map((item) => item.targetId),
       ["new-1"]
     );
-    assert.deepEqual(fake.calls.order.slice(-3), ["editor", "auth", "send"]);
+    assert.equal(fake.calls.order.slice(-1)[0], "send");
     assert.equal(
       fake.calls.status.some((item) => item.targetId === "t0"),
       true
@@ -851,7 +869,6 @@ test("gemini-web adapter: honors minQuotaPercent override and config candidateAc
       },
     });
     const adapter = makeAccountAdapter(fake, {
-      autoAuthorizeBridge: true,
       accounts: [0, 1],
       candidateAccounts: [1],
       minQuotaPercent: 15,
@@ -940,10 +957,6 @@ test("gemini-web adapter: candidateAccounts probes fresh tabs and closes dead lo
       ]
     );
     assert.deepEqual(fake.calls.close, ["new-1"]);
-    assert.deepEqual(
-      fake.calls.auth.map((item) => item.targetId),
-      ["new-2"]
-    );
     assert.equal(
       fake.calls.close.includes("new-2"),
       false
@@ -1016,7 +1029,6 @@ test("gemini-web adapter: no available account returns complete diagnostics with
       { accountIndex: 2, reason: "low_quota", quotaPercent: 2 },
     ]);
     assert.equal(fake.calls.send.length, 0);
-    assert.equal(fake.calls.auth.length, 0);
     assert.equal(fake.calls.create.length, 0);
     assert.equal(
       listActiveLeases().some((lease) => lease.conversationId === "conv-none"),
@@ -1336,7 +1348,6 @@ test("gemini-web leases: job B newChat on the same conversation keeps job A tab 
       targetId: "tA",
       conversationId: "conv-shared",
       jobKey: "job-A",
-      autoAuthorizeBridge: false,
     });
     assert.equal(a.ok, true);
     assert.equal(a.sent, true);
@@ -1420,7 +1431,6 @@ test("gemini-web leases: job B explicit sessionId keeps job A leases on other ta
       targetId: "tA",
       conversationId: "conv-shared",
       jobKey: "job-A",
-      autoAuthorizeBridge: false,
     });
     assert.equal(a.ok, true);
     const b = await adapter.send({
@@ -1428,7 +1438,6 @@ test("gemini-web leases: job B explicit sessionId keeps job A leases on other ta
       sessionId: "chatB",
       conversationId: "conv-shared",
       jobKey: "job-B",
-      autoAuthorizeBridge: false,
     });
     assert.equal(b.ok, true);
     assert.equal(b.targetId, "tB");
@@ -1550,7 +1559,6 @@ test("gemini-web leases: active lease owned by another jobKey makes target busy 
       sessionId: "chatA",
       conversationId: "conv-shared",
       jobKey: "job-B",
-      autoAuthorizeBridge: false,
       authWaitMs: 0,
     });
     assert.equal(res.ok, false);
@@ -1582,7 +1590,6 @@ test("gemini-web leases: active lease owned by another jobKey makes target busy 
       targetId: "tA",
       sessionId: "chatA",
       conversationId: "conv-shared",
-      autoAuthorizeBridge: false,
       authWaitMs: 0,
     });
     assert.equal(resNoKey.ok, false);
@@ -1677,7 +1684,7 @@ test("gemini-web adapter: fresh candidate tab waits for editor readiness before 
       cdp: fake.cdp,
       evalInTarget,
       readScript: fake.readScript,
-      loadConfig: () => ({ workers: { geminiWeb: { autoAuthorizeBridge: true } } }),
+      loadConfig: () => ({ workers: { geminiWeb: {} } }),
       sleep: async () => {},
     });
     const sent = await adapter.send({
@@ -1881,10 +1888,6 @@ test("gemini-web adapter: closes unselected healthy probe tabs after choosing th
     );
     assert.deepEqual(fake.calls.close, ["new-1"]);
     assert.equal(fake.calls.close.includes("new-2"), false);
-    assert.deepEqual(
-      fake.calls.auth.map((item) => item.targetId),
-      ["new-2"]
-    );
     adapter.close();
   });
 });
@@ -1910,7 +1913,7 @@ test("gemini-web adapter: openTarget closes its new tab when the editor never be
       cdp: fake.cdp,
       evalInTarget,
       readScript: fake.readScript,
-      loadConfig: () => ({ workers: { geminiWeb: { autoAuthorizeBridge: true } } }),
+      loadConfig: () => ({ workers: { geminiWeb: {} } }),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
       editorReadyTimeoutMs: 40,
     });
@@ -2024,4 +2027,76 @@ test("gemini-web adapter: closes the switched target when re-acquiring its lease
     );
     adapter.close();
   });
+});
+
+test("check_gemini_status flags structured toolLimitUi for a standalone UI notice even after a long reply", async () => {
+  const longReply =
+    "已完成大部分实现并运行了相关检查。".repeat(30) +
+    "接下来还需要收尾。";
+  assert.ok(longReply.length > 200);
+  const env = makeStatusEnv({
+    href: "https://gemini.google.com/u/1/app/chat_limit",
+    textbox: true,
+    responses: [longReply],
+    uiNotices: [{ text: "工具调用已达上限，请稍后重试", className: "system-message" }],
+  });
+  const res = await runStatus({ includeQuota: false }, env);
+  assert.equal(res.toolLimitUi, true);
+  assert.equal(res.toolLimitSignal, "ui");
+  assert.equal(res.hasToolLimit, true);
+  assert.equal(res.state, "tool_limit");
+  assert.equal(isToolLimitSnapshot(res), true);
+});
+
+test("check_gemini_status ignores quoted tool-limit wording in message-content and in-body/containing notices", async () => {
+  const quoted =
+    "任务已经完成。说明：页面偶尔出现的“工具调用已达上限 / tool call limit”只是提示文案，" +
+    "我在这里引用它是为了解释错误处理逻辑，并非本任务失败。".repeat(3);
+  const fromBody = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app/chat_ok",
+      textbox: true,
+      responses: [quoted],
+    })
+  );
+  assert.notEqual(fromBody.toolLimitUi, true);
+  assert.equal(fromBody.toolLimitSignal, null);
+  assert.equal(isToolLimitSnapshot(fromBody), false);
+
+  const insideResponse = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app/chat_ok",
+      textbox: true,
+      responses: [quoted],
+      uiNotices: [{ text: "工具调用已达上限", parentResponseBody: true }],
+    })
+  );
+  assert.notEqual(insideResponse.toolLimitUi, true);
+  assert.equal(isToolLimitSnapshot(insideResponse), false);
+
+  const wrappingResponse = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app/chat_ok",
+      textbox: true,
+      responses: [quoted],
+      uiNotices: [{ text: "工具调用已达上限", containsResponseBody: true }],
+    })
+  );
+  assert.notEqual(wrappingResponse.toolLimitUi, true);
+  assert.equal(isToolLimitSnapshot(wrappingResponse), false);
+
+  const hiddenNotice = await runStatus(
+    { includeQuota: false },
+    makeStatusEnv({
+      href: "https://gemini.google.com/u/1/app/chat_ok",
+      textbox: true,
+      responses: [quoted],
+      uiNotices: [{ text: "工具调用已达上限", visible: false }],
+    })
+  );
+  assert.notEqual(hiddenNotice.toolLimitUi, true);
+  assert.equal(isToolLimitSnapshot(hiddenNotice), false);
 });

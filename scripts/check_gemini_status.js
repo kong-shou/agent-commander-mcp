@@ -126,6 +126,74 @@ async (options = {}) => {
   };
   const conversationNodes = queryAll(CONVERSATION_SELECTOR);
 
+  // Structured Gemini tool-limit notice detection.
+  //
+  // Only dedicated system/alert/banner nodes OUTSIDE the assistant response
+  // body (message-content / .model-response-text) may mark a hard tool-limit
+  // signal. A normal answer that merely quotes or explains "工具调用已达上限"
+  // lives inside message-content and must never trip toolLimitUi (P1-16).
+  const TOOL_LIMIT_UI_TEXT_RE =
+    /工具调用(?:次数)?已达上限|已达到?\s*工具调用(?:次数)?上限|tool[ _-]?call\s+limit/i;
+  const TOOL_LIMIT_UI_SELECTOR = [
+    "system-message",
+    ".system-message",
+    ".system-notice",
+    '[role="alert"]',
+    '[role="status"]',
+    '[role="dialog"]',
+    "[aria-live]",
+    ".mat-mdc-snack-bar-label",
+    ".mat-snack-bar-container",
+    ".error-container",
+    ".error-message",
+    ".error-banner",
+    '[class*="system-error"]',
+    '[class*="tool-limit"]',
+    '[data-test-id*="error"]',
+    '[data-test-id*="system"]',
+  ].join(", ");
+  const isResponseBodyNode = (el) => {
+    if (!el) return false;
+    const tag = String(el.tagName || el.nodeName || "").toUpperCase();
+    if (tag === "MESSAGE-CONTENT") return true;
+    const cls = typeof el.className === "string" ? el.className : attr(el, "class");
+    const testId = attr(el, "data-test-id");
+    return /(?:^|[\s_-])(?:message-content|model-response-text)(?:$|[\s_-])/i.test(
+      `${cls} ${testId}`
+    );
+  };
+  const isInResponseBodyArea = (el) => {
+    let node = el;
+    let depth = 0;
+    while (node && depth < 64) {
+      if (isResponseBodyNode(node)) return true;
+      node = node.parentElement || node.parentNode || null;
+      depth += 1;
+    }
+    return false;
+  };
+  const containsResponseBody = (el) => {
+    if (!el || typeof el.querySelector !== "function") return false;
+    try {
+      return !!el.querySelector("message-content, .model-response-text");
+    } catch {
+      return false;
+    }
+  };
+  let toolLimitUi = false;
+  const toolLimitUiNodes = queryAll(TOOL_LIMIT_UI_SELECTOR);
+  for (let i = 0; i < toolLimitUiNodes.length; i += 1) {
+    const el = toolLimitUiNodes[i];
+    if (!isElementVisible(el)) continue;
+    if (isInResponseBodyArea(el) || containsResponseBody(el)) continue;
+    const noticeText = normalizeSpace(txt(el));
+    if (!noticeText || noticeText.length > 500) continue;
+    if (TOOL_LIMIT_UI_TEXT_RE.test(noticeText)) {
+      toolLimitUi = true;
+      break;
+    }
+  }
+
   const bodyText = (() => {
     try {
       if (!document.body) return "";
@@ -386,7 +454,13 @@ async (options = {}) => {
   const hasPendingPermission =
     /要允许\s*Gemini\s*使用/.test(document.body ? document.body.innerText : "") &&
     buttons.some((b) => !b.disabled && /允许一次|始终允许/.test(txt(b)));
-  const hasToolLimit = /工具调用已达上限|tool call limit/i.test(tail);
+  // Only a structured UI notice OR a response that STARTS with the real
+  // limit wording counts. A normal answer that quotes/mentions it mid-body
+  // must never trigger tool_limit (P1-16).
+  const TOOL_LIMIT_LEADING_RE =
+    /^\s*(?:工具调用(?:次数)?已达上限|已达到?\s*工具调用(?:次数)?上限|tool call limit reached|you(?:['’]ve| have) reached the tool[ -]call limit)(?=$|[\s，,。.！!：:；;、）)])/i;
+  const hasToolLimitText = TOOL_LIMIT_LEADING_RE.test(normalizeSpace(lastResp));
+  const hasToolLimit = toolLimitUi || hasToolLimitText;
   const hasError = /出现错误|出了点问题|Something went wrong/i.test(tail);
 
   let state = "idle";
@@ -420,6 +494,9 @@ async (options = {}) => {
     busyNodes,
     hasPendingPermission,
     hasToolLimit,
+    toolLimitUi,
+    toolLimitStructured: toolLimitUi,
+    toolLimitSignal: toolLimitUi ? "ui" : hasToolLimitText ? "leading" : null,
     hasError,
     responseCount: responses.length,
     lastResponseTail: tail,

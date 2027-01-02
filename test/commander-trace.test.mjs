@@ -2371,3 +2371,428 @@ test("buildFlowSnapshot matches live gemini tabs by Gemini conversation URL, fal
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("buildFlowSnapshot never auto-archives gemini-web flows without any tab identity (canJudge safeguard)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acm-gemini-no-identity-"));
+  const env = {
+    AGENT_COMMANDER_ARCHIVE: path.join(dir, "archive.json"),
+    AGENT_COMMANDER_SUMMARIES_DB: path.join(dir, "missing.db"),
+  };
+  try {
+    const now = Date.now();
+    const job = {
+      key: "gem-no-identity",
+      worker: "gemini-web",
+      conversationId: "conv-gem",
+      title: "No identity",
+      state: "delivered",
+      sessionId: null,
+      targetId: null,
+      createdAt: new Date(now - 60000).toISOString(),
+      finishedAt: new Date(now - 30000).toISOString(),
+    };
+    const snapshot = buildFlowSnapshot({
+      jobs: [job],
+      leases: [],
+      inbox: [],
+      traces: [],
+      env,
+      now,
+      liveGeminiTabs: [],
+    });
+    assert.equal(snapshot.flows.length, 1);
+    assert.equal(snapshot.flows[0].tabClosed, false);
+    assert.equal(snapshot.flows[0].archivable, false);
+    assert.equal(snapshot.archive.archivableCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildFlowSnapshot pairs api_agent callId events, filters orphan/zombie dispatches and settled failures", () => {
+  const now = Date.now();
+  const t0 = now - 60_000;
+  const at = (offset) => new Date(t0 + offset).toISOString();
+  const oldTs = new Date(now - 3 * 60 * 60 * 1000).toISOString();
+  const jobs = [
+    {
+      key: "active-job",
+      worker: "opencode",
+      conversationId: "conv-active",
+      state: "pending",
+      createdAt: at(0),
+      updatedAt: at(0),
+    },
+    {
+      key: "stale-pending-job",
+      worker: "deepseek",
+      conversationId: "conv-stale",
+      state: "pending",
+      createdAt: oldTs,
+      updatedAt: oldTs,
+    },
+    {
+      key: "settled-job",
+      worker: "opencode",
+      conversationId: "conv-settled",
+      state: "done",
+      createdAt: at(0),
+      finishedAt: at(9000),
+    },
+    {
+      key: "real-failed-job",
+      worker: "codex",
+      conversationId: "conv-failed",
+      state: "failed",
+      createdAt: at(0),
+      finishedAt: at(1000),
+    },
+  ];
+  const traces = [
+    {
+      id: "trc_scout_dispatch",
+      ts: at(0),
+      kind: "dispatch",
+      from: "commander",
+      to: "scout",
+      status: "running",
+      summary: "api_agent scout 启动",
+      meta: { role: "scout", callId: "call-scout-1" },
+    },
+    {
+      id: "trc_scout_complete",
+      ts: at(1000),
+      kind: "complete",
+      from: "scout",
+      to: "commander",
+      status: "ok",
+      summary: "api_agent scout 完成",
+      meta: { role: "scout", callId: "call-scout-1" },
+    },
+    {
+      id: "trc_ask_dispatch",
+      ts: at(2000),
+      kind: "dispatch",
+      from: "commander",
+      to: "ask",
+      status: "running",
+      summary: "api_agent ask 启动",
+      meta: { role: "ask", callId: "call-ask-1" },
+    },
+    {
+      id: "trc_ask_complete",
+      ts: at(3000),
+      kind: "complete",
+      from: "ask",
+      to: "commander",
+      status: "ok",
+      summary: "api_agent ask 完成",
+      meta: { role: "ask", callId: "call-ask-1" },
+    },
+    {
+      id: "trc_legacy_orphan_scout",
+      ts: at(4000),
+      kind: "dispatch",
+      from: "commander",
+      to: "scout",
+      status: "running",
+      summary: "api_agent scout 启动",
+      meta: { role: "scout" },
+    },
+    {
+      id: "trc_zombie_dispatch",
+      ts: oldTs,
+      kind: "dispatch",
+      from: "commander",
+      to: "deepseek",
+      jobKey: "zombie-job",
+      status: "running",
+      summary: "old trace-only dispatch",
+    },
+    {
+      id: "trc_live_dispatch",
+      ts: at(5000),
+      kind: "dispatch",
+      from: "commander",
+      to: "deepseek",
+      jobKey: "live-job",
+      status: "running",
+      summary: "fresh trace-only dispatch",
+    },
+    {
+      id: "trc_settled_dispatch",
+      ts: at(0),
+      kind: "dispatch",
+      from: "commander",
+      to: "opencode",
+      jobKey: "settled-job",
+      status: "running",
+      summary: "launch",
+    },
+    {
+      id: "trc_settled_error",
+      ts: at(6000),
+      kind: "complete",
+      from: "opencode",
+      to: "commander",
+      jobKey: "settled-job",
+      status: "error",
+      summary: "historical error",
+    },
+    {
+      id: "trc_settled_submit",
+      ts: at(9000),
+      kind: "submit",
+      from: "opencode",
+      to: "conv-settled",
+      jobKey: "settled-job",
+      status: "delivered",
+      summary: "notified",
+      delivery: { via: "agentapi-wake", state: "delivered" },
+    },
+    {
+      id: "trc_consumed_dispatch",
+      ts: at(1000),
+      kind: "dispatch",
+      from: "commander",
+      to: "gemini-web",
+      jobKey: "consumed-flow",
+      status: "running",
+      summary: "launch",
+    },
+    {
+      id: "trc_consumed_timeout",
+      ts: at(2000),
+      kind: "complete",
+      from: "gemini-web",
+      to: "commander",
+      jobKey: "consumed-flow",
+      status: "timeout",
+      summary: "historical timeout",
+    },
+    {
+      id: "trc_consumed_submit_delivered",
+      ts: at(3000),
+      kind: "submit",
+      from: "gemini-web",
+      to: "conv-consumed",
+      jobKey: "consumed-flow",
+      status: "delivered",
+      summary: "notified",
+      delivery: { via: "observe", state: "delivered" },
+    },
+    {
+      id: "trc_consumed_submit_consumed",
+      ts: at(4000),
+      kind: "submit",
+      from: "gemini-web",
+      to: "conv-consumed",
+      jobKey: "consumed-flow",
+      status: "consumed",
+      summary: "consumed",
+      delivery: { via: "observe", state: "consumed" },
+    },
+    {
+      id: "trc_unresolved_scout",
+      ts: at(4500),
+      kind: "complete",
+      from: "scout",
+      to: "commander",
+      status: "failed",
+      summary: "scout_needs_files_or_pattern",
+      meta: { role: "scout" },
+    },
+  ];
+  const snapshot = buildFlowSnapshot({ jobs, leases: [], inbox: [], traces, now });
+  const byKey = new Map(snapshot.flows.map((flow) => [flow.key, flow]));
+
+  assert.equal(snapshot.counts.running, 2);
+  assert.equal(snapshot.counts.failed, 2);
+  assert.equal(snapshot.counts.delivered, 4);
+  assert.equal(snapshot.counts.pendingSubmit, 0);
+  assert.equal(snapshot.counts.stale, 3);
+
+  const scoutFlow = byKey.get("api:call-scout-1");
+  assert.ok(scoutFlow);
+  assert.equal(scoutFlow.worker, "scout");
+  assert.equal(scoutFlow.state, "delivered");
+  assert.equal(scoutFlow.events.length, 2);
+  const askFlow = byKey.get("api:call-ask-1");
+  assert.ok(askFlow);
+  assert.equal(askFlow.worker, "ask");
+  assert.equal(askFlow.state, "delivered");
+  assert.equal(askFlow.events.length, 2);
+
+  assert.notEqual(byKey.get("trc_legacy_orphan_scout").state, "running");
+  assert.equal(byKey.get("trc_legacy_orphan_scout").meta?.stale, true);
+  assert.notEqual(byKey.get("zombie-job").state, "running");
+  assert.equal(byKey.get("zombie-job").meta?.stale, true);
+  assert.notEqual(byKey.get("stale-pending-job").state, "running");
+  assert.equal(byKey.get("stale-pending-job").meta?.stale, true);
+
+  assert.equal(byKey.get("active-job").state, "running");
+  assert.equal(byKey.get("live-job").state, "running");
+  assert.equal(byKey.get("settled-job").state, "delivered");
+  assert.equal(byKey.get("consumed-flow").state, "delivered");
+  assert.equal(byKey.get("consumed-flow").submit.state, "consumed");
+  assert.equal(byKey.get("real-failed-job").state, "failed");
+  assert.equal(byKey.get("trc_unresolved_scout").state, "failed");
+
+  // zombieTtlMs is configurable: with a tiny TTL the fresh dispatch expires.
+  const tinyTtl = buildFlowSnapshot({
+    jobs: [],
+    leases: [],
+    inbox: [],
+    traces: [
+      {
+        id: "trc_recent_dispatch",
+        ts: at(0),
+        kind: "dispatch",
+        from: "commander",
+        to: "deepseek",
+        jobKey: "recent-job",
+        status: "running",
+        summary: "recent",
+      },
+    ],
+    now,
+    zombieTtlMs: 1,
+  });
+  assert.equal(tinyTtl.counts.running, 0);
+  assert.equal(tinyTtl.flows[0].state, "stale");
+});
+
+test("buildFlowSnapshot ignores previous-round complete/inbox when a reused jobKey starts a new round", () => {
+  const now = Date.now();
+  const oldBase = now - 120_000;
+  const oldAt = (offset) => new Date(oldBase + offset).toISOString();
+  const key = "opencode_2#2";
+  const historicalTraces = [
+    {
+      id: "trc_prev_dispatch",
+      ts: oldAt(0),
+      kind: "dispatch",
+      from: "commander",
+      to: "opencode",
+      jobKey: key,
+      status: "running",
+      summary: "historical dispatch",
+    },
+    {
+      id: "trc_prev_complete",
+      ts: oldAt(1000),
+      kind: "complete",
+      from: "opencode",
+      to: "commander",
+      jobKey: key,
+      status: "ok",
+      summary: "historical complete",
+    },
+  ];
+  const historicalInbox = [
+    {
+      id: "inb_prev_delivered",
+      jobKey: key,
+      worker: "opencode",
+      conversationId: "conv-prev",
+      status: "delivered",
+      createdAt: oldAt(2000),
+      deliveredAt: oldAt(2500),
+      deliveredVia: "agentapi-wake",
+    },
+  ];
+
+  const newJobCreatedAt = new Date(now - 10_000).toISOString();
+  const newDispatchTs = new Date(now - 9_000).toISOString();
+  const newCompleteTs = new Date(now - 2_000).toISOString();
+  const newJob = {
+    key,
+    worker: "opencode",
+    conversationId: "conv-new",
+    state: "pending",
+    createdAt: newJobCreatedAt,
+    updatedAt: newJobCreatedAt,
+  };
+  const newDispatch = {
+    id: "trc_new_dispatch",
+    ts: newDispatchTs,
+    kind: "dispatch",
+    from: "commander",
+    to: "opencode",
+    jobKey: key,
+    status: "running",
+    summary: "new dispatch",
+  };
+
+  // New round in flight: old complete + old delivered inbox must not settle it.
+  const runningSnap = buildFlowSnapshot({
+    jobs: [newJob],
+    leases: [],
+    inbox: historicalInbox,
+    traces: [...historicalTraces, newDispatch],
+    now,
+  });
+  const runningFlow = runningSnap.flows.find((flow) => flow.key === key);
+  assert.ok(runningFlow);
+  assert.equal(runningFlow.state, "running");
+  assert.equal(runningSnap.counts.running, 1);
+  assert.equal(runningSnap.counts.delivered, 0);
+
+  // New round completes: a newer complete unblocks it and moves toward delivery.
+  const newComplete = {
+    id: "trc_new_complete",
+    ts: newCompleteTs,
+    kind: "complete",
+    from: "opencode",
+    to: "commander",
+    jobKey: key,
+    status: "ok",
+    summary: "new complete",
+  };
+  const completedSnap = buildFlowSnapshot({
+    jobs: [newJob],
+    leases: [],
+    inbox: historicalInbox,
+    traces: [...historicalTraces, newDispatch, newComplete],
+    now,
+  });
+  const completedFlow = completedSnap.flows.find((flow) => flow.key === key);
+  assert.equal(completedFlow.state, "delivered");
+  assert.equal(completedSnap.counts.running, 0);
+  assert.equal(completedSnap.counts.delivered, 1);
+
+  // A fresh pending-submit inbox for the new round is pendingSubmit until delivered.
+  const newInboxPending = {
+    id: "inb_new_pending",
+    jobKey: key,
+    worker: "opencode",
+    conversationId: "conv-new",
+    status: "pending_submit",
+    createdAt: new Date(now - 1_500).toISOString(),
+  };
+  const pendingSnap = buildFlowSnapshot({
+    jobs: [newJob],
+    leases: [],
+    inbox: [...historicalInbox, newInboxPending],
+    traces: [...historicalTraces, newDispatch, newComplete],
+    now,
+  });
+  assert.equal(pendingSnap.flows.find((flow) => flow.key === key).state, "pendingSubmit");
+
+  const newInboxDelivered = {
+    ...newInboxPending,
+    status: "delivered",
+    deliveredAt: new Date(now - 500).toISOString(),
+    deliveredVia: "agentapi-wake",
+  };
+  const deliveredSnap = buildFlowSnapshot({
+    jobs: [newJob],
+    leases: [],
+    inbox: [...historicalInbox, newInboxDelivered],
+    traces: [...historicalTraces, newDispatch, newComplete],
+    now,
+  });
+  const deliveredFlow = deliveredSnap.flows.find((flow) => flow.key === key);
+  assert.equal(deliveredFlow.state, "delivered");
+  assert.equal(deliveredFlow.submit.state, "delivered");
+});

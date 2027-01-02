@@ -73,11 +73,11 @@ const RAW_DEFAULT_CONFIG = {
       autoContinueOnToolLimit: false,
       maxToolLimitContinues: 3,
       judgeBeforeContinue: true,
-      autoAuthorizeBridge: true,
       accounts: [],
       candidateAccounts: [],
       minQuotaPercent: 5,
       autoSwitchAccount: true,
+      autoSelectBestModel: true,
       bridgeCliPath: "D:\\Gemini work\\gemini-bridge-rs\\target\\release\\gemini-bridge.exe",
       dedicatedChrome: {
         enabled: true,
@@ -95,7 +95,9 @@ const RAW_DEFAULT_CONFIG = {
       variant: "",
       reasoningEffort: "",
       format: "json",
-      timeoutMs: 600000,
+      timeoutMs: 1800000,
+      idleTimeoutMs: 300000,
+      maxTimeoutMs: 3600000,
       role: "",
       extraArgs: [],
       env: {},
@@ -543,13 +545,6 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         "workers.geminiWeb.judgeBeforeContinue",
         strict
       );
-      dst.autoAuthorizeBridge = readBool(
-        src,
-        "autoAuthorizeBridge",
-        dst.autoAuthorizeBridge,
-        "workers.geminiWeb.autoAuthorizeBridge",
-        strict
-      );
       dst.accounts = readGeminiAccounts(
         src,
         "accounts",
@@ -578,6 +573,13 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         "autoSwitchAccount",
         dst.autoSwitchAccount,
         "workers.geminiWeb.autoSwitchAccount",
+        strict
+      );
+      dst.autoSelectBestModel = readBool(
+        src,
+        "autoSelectBestModel",
+        dst.autoSelectBestModel,
+        "workers.geminiWeb.autoSelectBestModel",
         strict
       );
       dst.bridgeCliPath = readString(
@@ -761,6 +763,22 @@ function normalizeConfig(input, base = RAW_DEFAULT_CONFIG, options = {}) {
         dst.timeoutMs,
         "workers.opencode.timeoutMs",
         { min: 1000, max: 3600000 },
+        strict
+      );
+      dst.idleTimeoutMs = readInt(
+        src,
+        "idleTimeoutMs",
+        dst.idleTimeoutMs,
+        "workers.opencode.idleTimeoutMs",
+        { min: 1000, max: 3600000 },
+        strict
+      );
+      dst.maxTimeoutMs = readInt(
+        src,
+        "maxTimeoutMs",
+        dst.maxTimeoutMs,
+        "workers.opencode.maxTimeoutMs",
+        { min: 1000, max: 86400000 },
         strict
       );
 

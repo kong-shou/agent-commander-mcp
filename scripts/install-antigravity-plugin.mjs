@@ -21,6 +21,7 @@ const srcPlugin = path.join(root, "plugin");
 const libDir = path.join(srcPlugin, "lib");
 const sourceMcpConfig = path.join(srcPlugin, "mcp_config.json");
 const sharedModules = [
+  "gemini-chrome.mjs",
   "commander-inbox.mjs",
   "commander-config.mjs",
   "commander-jobs.mjs",

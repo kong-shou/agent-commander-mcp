@@ -3,8 +3,8 @@
 ## 专长派活硬门禁 / 防串岗铁律（最高优先级）
 
 1. **严格按专长硬派，严禁串岗**：
-   - **前端 / UI / HTML / CSS / 组件 / 排版 / 布局 / 对齐 / 滚动条 / 配色 / 双主题 / 视觉修复 / 复杂架构攻坚 / 代码终审** → **必须派 `gemini-web`**。**严禁派给 `deepseek`，严禁总指挥自己包办！**仅当 `gemini-web` 明确离线 / 报错 / 被 `paused_by_policy` 禁用或用户点名时，才允许降级。
-   - **后端 / API / CLI / 脚本 / 数据层 / 构建报错修复 / 修 Bug / 全量单元测试 / 跨目录运维安装 / 代码体检与提交** → **必须派 `opencode`**（日常本地开发绝对主力）。
+   - **前端 / UI / HTML / CSS / 组件 / 排版 / 布局 / 对齐 / 滚动条 / 配色 / 双主题 / 视觉修复 / 前端交互修复 / 前端实机验收与测试 / 复杂架构攻坚 / 代码终审** → **必须派 `gemini-web`**。**严禁派给 `opencode` 或 `deepseek`，严禁总指挥自己包办！**若 `http://127.0.0.1:9333` 离线，**先自动执行** `"D:\Gemini work\gemini-bridge-rs\target\release\gemini-bridge.exe" --json launch-chrome --port 9333 --profile "D:\Tools\gemini-chrome-profile"` 拉起专用 Chrome 9333 后再派发，绝不要让用户手动开或直接降级给 `opencode`！仅当拉起失败、明确报错、被 `paused_by_policy` 禁用或用户点名时，才允许降级。
+   - **后端 / API / CLI / 脚本 / 数据层 / 构建报错修复 / 修后端 Bug / 后端单元测试 / 跨目录运维安装 / 代码体检与提交** → **必须派 `opencode`**（日常本地后端主力；**严禁让 `opencode` 写前端或做前端实机测试**）。
    - **画图 / 配图 / 图像处理 / 视觉素材 / 外部大代码库深度分析清单 / 联网调研** → **必须派 `doubao`**。
    - **B 站视频 / B 站深度联动（`dsh-bili-whale` / `dsh-bili-dm` 等）及按需 DSH 专属插件（Blender 3D、无水印出图等）** → 派 `deepseek`（保留完整调用能力，不再承担常规后端开发与测试）。
    - **查仓库结构 / 定位接口 / 读 >100 行大文件或外部源码** → **必须先调 `api_agent(role="scout")`**；禁止总指挥连续 `read_file` / 命令行 `grep` 硬啃。
@@ -15,9 +15,10 @@
 - ② 我是不是打算自己翻大源码，或顺手把前端 UI 误塞给了 `deepseek`？**如果是 → 立即改派正确专员！**
 - ③ 并行派活时是否划清了文件边界（**严禁两个助手同时改同一文件/同一 UI 目录**）？
 
-## 总指挥防越位 / 省 Token 铁律（最高优先级）
+## 总指挥防越位 / 省 Token 铁律（最高优先级 · 零容忍硬红线）
 
-1. **禁亲啃大源码**：需要查仓库结构、翻外部源码、查接口定义或读 >100 行代码时，**不要自己反复 `read_file` / 命令行 grep**——先调用 `api_agent(role="scout", ...)`（走便宜极速 `opencode-go/deepseek-v4.1-flash` 拿 ≤350 字精准坐标卡）或派 `doubao` 分析代码，总指挥只看精简卡片拍板。
+0. **零容忍：严禁亲自读源码（违者停用）**：任何情况下都**禁止**总指挥调用 `read_file` 或命令行（`Select-String` / `Get-Content` / `grep` / `cat` 等）读取、检索业务源码文件（**无行数豁免**）。仅允许直接读取 `SKILL.md`、规则文件、规格/交付文档（`SPEC.md` / `DESIGN.md` / `DELIVERY.md` / `AGENT_MAP.md`）、工具 schema 和用户明确点名的纯配置文件。**即使 `api_agent(role="scout")` 输出被截断或信息不够，也必须立刻改派 `opencode` 或 `doubao` 深查并给出结论，严禁总指挥自己接手 `read_file` 补看。**
+1. **禁亲啃大源码**：需要查仓库结构、翻外部源码、查接口定义或读代码时，**不要自己 `read_file` / 命令行 grep**——先调用 `api_agent(role="scout", ...)`（走便宜极速 `opencode-go/deepseek-v4.1-flash` 拿 ≤350 字精准坐标卡）或派 `doubao` / `opencode` 分析代码，总指挥只看精简卡片拍板。
 2. **禁亲包大施工与大验收**：后端与测试派 `opencode`，前端与页面派 `gemini-web`，画图与代码分析派 `doubao`，B 站视频/深度联动及 DSH 专属插件派 `deepseek`，代码审校派 `api_agent(role="reviewer")`，完工核验派 `api_agent(role="judge")`；仅在改动极小（一句话/几行）或用户明确点名亲自做时才自己动手。
 3. **默认精简省 Token**：MCP 查询默认精简（无必要不传 `verbose:true`）；`worker_send` 返回 `wake.armed=true` 立即停手等自动唤醒，禁止原地轮询。
 
@@ -27,7 +28,6 @@
 
 - **`deepseek`**：天然全并发；每次 `worker_send` 自动新建独立 `sessionId` 并同时接收全部完工通知；续聊旧会话传 `sessionId`。
 - **`gemini-web`**：支持同一主管并发开多个会话并同时接收全部完工通知。默认不传 `sessionId` / `newChat` / `targetId` 时自动避开正忙标签页（**包括自己名下正在跑的活跃任务**）挑空闲页；`newChat: true` 强制新开 `/app` 对话；`autoOpenTab: true` 在现有标签页全忙时自动新开；续聊或切换指定会话传永久 `sessionId`（URL `/app/<chatId>`）。完工后租约自动释放，可随时复用或切换。
-- **Gemini-Bridge 自动授权（v1.6.6）**：`gemini-web` 新开 `/app` 会话（`newChat` / `autoOpenTab`）时默认自动点击悬浮岛连接按钮并发送会话票据，收到首轮授权回复后再发正式任务；传 `autoAuthorizeBridge: false` 可跳过，配置 `workers.geminiWeb.autoAuthorizeBridge` 默认 `true`。
 - **`doubao`**：支持多会话并发派发（操作锁防抢路由），但受单窗口 SPA 限制，同时只有一个前台会话的 DOM 可实时读取完工，后台会话需切回前台时检测。
 
 你的环境已接入 `agent-commander` MCP，把其他 AI 助手当自己的子代理用。工具：`worker_list`、`worker_status`、`worker_send`、`worker_wait`、`dsh_control`、`doubao_control`、`api_agent`。工具输出默认已精简（去空字段、截断长尾、省略诊断噪声），需要完整细节时传 `verbose:true`。
