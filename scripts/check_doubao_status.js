@@ -82,12 +82,40 @@
   // while the most recent text-bearing message is still an older response.
   const bodyText = String((document.body && document.body.innerText) || "");
   const bodyTail = bodyText.slice(-4000);
-  const bodyBusy = /继续处理任务中|正在思考|正在生成/.test(bodyTail);
+
+  // In-progress placeholder replies: while a task runs in the background Doubao
+  // fills the response bubble with a bare status line ("正在工作中",
+  // "正在联网搜索", ...). Only a standalone placeholder counts — a complete
+  // report that merely contains these words is still idle.
+  const PLACEHOLDER_MAX_CHARS = 60;
+  const placeholderLineRe =
+    /^(?:正在工作中|正在思考|思考中|正在联网搜索|联网搜索中|正在搜索|搜索中|正在生成|生成中|正在处理中|处理中|继续处理任务中|正在执行工具|执行工具中|正在调用工具|调用工具中|Working(?:\s+on\s+it)?|Thinking|Searching|Generating|Processing|Loading)(?:\s*(?:\.|。|…|·)+)?$/i;
+  const normalizePlaceholderLine = (line) =>
+    String(line || "")
+      .replace(/^[\s\-•*·]+/, "")
+      .replace(/[\s\-•*·]+$/, "");
+  const isPlaceholderLine = (line) => placeholderLineRe.test(normalizePlaceholderLine(line));
+  const textLines = (text) =>
+    String(text || "")
+      .split(/\r?\n/)
+      .map(normalizePlaceholderLine)
+      .filter(Boolean);
+  const isPlaceholderReply = (text) => {
+    const raw = String(text || "").trim();
+    if (!raw || raw.length > PLACEHOLDER_MAX_CHARS) return false;
+    const lines = textLines(raw);
+    return lines.length > 0 && lines.every(isPlaceholderLine);
+  };
+  const tailLines = textLines(bodyTail).slice(-4);
+  const bodyHasSharedTime = /共用时/.test(bodyTail);
+  const replyPlaceholder = isPlaceholderReply(lastNonEmpty);
+  const bodyPlaceholder =
+    !bodyHasSharedTime && !isPlaceholderReply(lastNonEmpty) && tailLines.some(isPlaceholderLine);
+  const bodyBusy = replyPlaceholder || bodyPlaceholder;
   // Match seconds, minutes (分/分钟), and hours (小时) — e.g. "已处理 2 分 59 秒" —
   // so Doubao Work tasks running longer than 60s are not mistaken for idle.
   const progressRe = /已处理\s*(?:\d+\s*(?:小时|分钟|分|秒)\s*)+/;
   const bodyHasProgress = progressRe.test(bodyTail);
-  const bodyHasSharedTime = /共用时/.test(bodyTail);
   const legacyProgress =
     progressRe.test(tail) && !/共用时/.test(tail);
   const progressBusy =

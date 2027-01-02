@@ -1666,6 +1666,59 @@ test("P1-8: stale non-empty receive_message with live body progress is running",
   assert.equal(completed.state, "idle");
 });
 
+test("placeholder reply text (正在工作中 / 正在联网搜索) is running, not idle", () => {
+  const makeDoc = ({ bodyText = "", messages = [] }) => ({
+    title: "豆包",
+    body: { innerText: bodyText },
+    querySelector(sel) {
+      if (/ProseMirror|chat_input_input|textarea/.test(sel)) {
+        return { innerText: "", value: undefined };
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "button") return [];
+      if (sel.includes("receive_message")) return messages.map((t) => ({ innerText: t }));
+      return [];
+    },
+  });
+  const location = {
+    href: "chrome://doubao-chat/chat/workspace/777",
+    pathname: "/chat/workspace/777",
+    origin: "",
+  };
+
+  // Forward: bare in-progress placeholder replies must be running.
+  for (const placeholder of [
+    "正在工作中",
+    "正在联网搜索",
+    "正在思考",
+    "思考中",
+    "正在生成",
+    "Working...",
+    "Searching...",
+  ]) {
+    assert.equal(
+      runStatusScript(makeDoc({ bodyText: placeholder, messages: [placeholder] }), location).state,
+      "running",
+      `placeholder=${placeholder}`
+    );
+    assert.equal(
+      runStatusScript(makeDoc({ bodyText: placeholder, messages: [] }), location).state,
+      "running",
+      `bodyOnly placeholder=${placeholder}`
+    );
+  }
+
+  // Reverse: a complete research report mentioning the words stays idle.
+  const report =
+    "调研报告：\n1. 系统状态提示正在工作中，这是前端占位文案。\n2. 搜索服务返回正常。\n结论：一切正常，已完成调研。";
+  assert.equal(
+    runStatusScript(makeDoc({ bodyText: report, messages: [report] }), location).state,
+    "idle"
+  );
+});
+
 test("P1-8 send refuses when body progress is running even without a stop button", async () => {
   const progressEnv = makePromptSendEnv();
   progressEnv.editor.innerText = "old draft";
