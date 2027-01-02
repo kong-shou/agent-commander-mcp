@@ -2125,7 +2125,7 @@
         </marker>
       </defs>
 
-      <!-- 1) Center vertical spine: 我 -> 你(总指挥) -> mcp -> 4 路子代理 -->
+      <!-- 1) Center vertical spine: 用户 -> 总指挥（Commander） -> mcp -> 4 路子代理 -->
       <path class="topo-edge ${eSpine1.cls}" d="M 420 64 L 420 92" marker-end="${eSpine1.marker}" />
       <path class="topo-edge ${eSpine2.cls}" d="M 420 154 L 420 184" marker-end="${eSpine2.marker}" />
       <path class="topo-edge ${eSpine3.cls}" d="M 420 248 L 420 284" marker-end="${eSpine3.marker}" />
@@ -2149,7 +2149,7 @@
       <!-- 7) 判断微代理底部 -> 左下绕行虚线回流 -> 4 路子代理左侧 -->
       <path class="topo-edge ${eLoopRetry.cls}" d="${dLoopRetry}" marker-end="${eLoopRetry.marker}" />
 
-      <!-- 8) 待投递信箱底部 -> 最外侧右侧轨道一路向上绕过微代理 -> 左折进入你(总指挥)右侧 -->
+      <!-- 8) 待投递信箱底部 -> 最外侧右侧轨道一路向上绕过微代理 -> 左折进入总指挥（Commander）右侧 -->
       <path class="topo-edge-halo" d="M 240 652 L 240 680" />
       <path class="topo-edge-wake-bg${wakeLive ? "" : " is-idle"}" d="${dWakeReturn}" />
       <path class="topo-edge-wake${wakeLive ? " is-live" : ""}" d="${dWakeReturn}" marker-end="url(#topoArrAccent)" />
@@ -2160,20 +2160,20 @@
       ${drawPillLabel(420, 666, "打回重修 / 工具上限续跑", 142, judgeRejects > 0 ? "warn" : "")}
       ${drawPillLabel(714, 125, "自动唤醒 / 注入", 98, "accent")}
 
-      <!-- ROW 1: 我（主人） -->
+      <!-- ROW 1: 用户 -->
       <g class="topo-node st-${ownerStatus}">
         <rect class="topo-box" x="310" y="20" width="220" height="44" rx="11"></rect>
         <circle class="topo-dot" cx="330" cy="42" r="4.5"></circle>
-        <text class="topo-node-text" x="342" y="46">我（主人）</text>
+        <text class="topo-node-text" x="342" y="46">用户</text>
         <text class="topo-node-pill" x="516" y="46" text-anchor="end">${esc(scoped.isScoped ? "单主控" : "全局视角")}</text>
       </g>
 
-      <!-- ROW 2: 你（总指挥） -->
+      <!-- ROW 2: 总指挥（Commander） -->
       <g class="topo-node clickable st-${cmdStatus}${cmdSelected ? " is-selected" : ""}" data-topo-filter="delivered" role="button" tabindex="0">
         <title>点击筛选已送达给总指挥的任务流</title>
         <rect class="topo-box" x="280" y="96" width="280" height="58" rx="12"></rect>
         <circle class="topo-dot" cx="300" cy="117" r="4.5"></circle>
-        <text class="topo-node-text" x="312" y="121">你（总指挥）</text>
+        <text class="topo-node-text" x="312" y="121">总指挥（Commander）</text>
         <text class="topo-node-pill" x="546" y="121" text-anchor="end">${esc(totalRunning > 0 ? totalRunning + " 运行中" : totalPending > 0 ? totalPending + " 待投递" : totalDelivered > 0 ? "已送达 " + totalDelivered : "待命")}</text>
         <text class="topo-node-sub" x="300" y="140">拆任务 · 派专员 · 收结果</text>
       </g>
