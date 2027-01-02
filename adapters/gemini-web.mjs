@@ -2540,10 +2540,30 @@ export function createGeminiWebAdapter(scriptsDir, deps = {}) {
         if (autoSelectBestModel) {
           try {
             const modelFnSrc = read(modelScriptPath);
+            const targetModelRaw =
+              typeof args.model === "string" && args.model.trim()
+                ? args.model.trim()
+                : typeof geminiCfg.model === "string" && geminiCfg.model.trim()
+                  ? geminiCfg.model.trim()
+                  : "";
+            const targetThinkingRaw =
+              typeof args.thinkingLevel === "string" && args.thinkingLevel.trim()
+                ? args.thinkingLevel.trim()
+                : typeof args.reasoningEffort === "string" && args.reasoningEffort.trim()
+                  ? args.reasoningEffort.trim()
+                  : typeof args.thinking === "string" && args.thinking.trim()
+                    ? args.thinking.trim()
+                    : typeof geminiCfg.thinkingLevel === "string" &&
+                        geminiCfg.thinkingLevel.trim()
+                      ? geminiCfg.thinkingLevel.trim()
+                      : "";
+            const modelOptions = {};
+            if (targetModelRaw) modelOptions.model = targetModelRaw;
+            if (targetThinkingRaw) modelOptions.thinkingLevel = targetThinkingRaw;
             const selection = await evaluate(
               cdp,
               targetId,
-              `(${modelFnSrc})(${JSON.stringify({})})`,
+              `(${modelFnSrc})(${JSON.stringify(modelOptions)})`,
               8000
             );
             modelSelection =

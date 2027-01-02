@@ -160,6 +160,46 @@ async (options = {}) => {
     }
     return null;
   };
+  const modelDefByKey = (key) => MODEL_DEFS.find((m) => m.key === key) || null;
+  const thinkingDefByKey = (key) => THINKING_DEFS.find((t) => t.key === key) || null;
+
+  // --- Target parsing -------------------------------------------------------
+  const parseTargetModel = (value) => {
+    const raw = normalize(value).toLowerCase();
+    if (!raw || raw === "best" || raw === "auto" || raw === "default" || raw === "自动") {
+      return { mode: "best", key: null, label: "best" };
+    }
+    if (raw === "he" || raw === "helium" || raw === "氦" || /helium|氦/.test(raw)) {
+      return { mode: "specific", key: "helium", label: "Helium" };
+    }
+    if (raw === "ne" || raw === "neon" || raw === "氖" || /neon|氖/.test(raw)) {
+      return { mode: "specific", key: "neon", label: "Neon" };
+    }
+    if (raw === "carbon" || raw === "碳" || /carbon|碳/.test(raw)) {
+      return { mode: "specific", key: "carbon", label: "Carbon" };
+    }
+    return { mode: "best", key: null, label: "best" };
+  };
+  const parseTargetThinking = (value) => {
+    const raw = normalize(value).toLowerCase();
+    if (!raw) return "high";
+    if (/^(high|高)$/.test(raw) || /high|高/.test(raw)) return "high";
+    if (/^(medium|med|中)$/.test(raw) || /medium|\bmed\b|中/.test(raw)) return "medium";
+    if (/^(low|低)$/.test(raw) || /low|低/.test(raw)) return "low";
+    return "high";
+  };
+  const rawTargetModel = opts.model;
+  const rawTargetThinking =
+    opts.thinkingLevel !== undefined
+      ? opts.thinkingLevel
+      : opts.reasoningEffort !== undefined
+        ? opts.reasoningEffort
+        : typeof opts.thinking === "string"
+          ? opts.thinking
+          : "";
+  const targetModel = parseTargetModel(rawTargetModel);
+  const targetThinkingKey = parseTargetThinking(rawTargetThinking);
+  const targetThinkingDef = thinkingDefByKey(targetThinkingKey);
 
   const MENU_ROOT_SELECTOR = [
     '[role="menu"]',
@@ -219,7 +259,18 @@ async (options = {}) => {
       text,
     };
   };
+  const snapshot = (state) => ({
+    model: state && (state.modelLabel || state.modelKey) ? state.modelLabel || state.modelKey : null,
+    thinking:
+      state && (state.thinkingLabel || state.thinkingKey)
+        ? state.thinkingLabel || state.thinkingKey
+        : null,
+  });
 
+  // Discovery cache: ONLY remembers which model was last confirmed as the
+  // strongest *available* model. It is never trusted on its own — every send
+  // re-reads the real button text first and requires BOTH model AND thinking
+  // to match the target before taking a zero-click fast path.
   const cacheHost =
     typeof window !== "undefined" && window && typeof window === "object" ? window : null;
   const CACHE_KEY = "__commanderGeminiModelBest";
@@ -231,6 +282,7 @@ async (options = {}) => {
       const at = Number(value.at);
       if (!Number.isFinite(at)) return null;
       if (cacheTtlMs >= 0 && Date.now() - at > cacheTtlMs) return null;
+      if (!value.modelKey) return null;
       return value;
     } catch {
       return null;
@@ -241,12 +293,6 @@ async (options = {}) => {
     try {
       cacheHost[CACHE_KEY] = { ...value, at: Date.now() };
     } catch {}
-  };
-  const cacheMatches = (cache, current) => {
-    if (!cache || !current) return false;
-    if (String(cache.modelKey || "") !== String(current.modelKey || "")) return false;
-    if (String(cache.thinkingKey || "") !== String(current.thinkingKey || "")) return false;
-    return true;
   };
 
   // --- Lock / disabled detection -------------------------------------------
@@ -379,13 +425,12 @@ async (options = {}) => {
         disabled: isDisabled(item.el),
       };
     }
-    // Unknown non-Auto choices (future stronger tiers) outrank known ones.
     const looksLikeModel = item.text.length <= 80;
     if (!looksLikeModel) return null;
     return {
       key: `unknown:${normalize(item.text).toLowerCase()}`,
       label: normalize(item.text),
-      rank: 10 + index,
+      rank: -1,
       order: index,
       el: item.el,
       available: isAvailableOption(item.el),
@@ -407,6 +452,7 @@ async (options = {}) => {
   let switchedModel = false;
   let switchedThinking = false;
   let menuOpened = false;
+  let modelBtn = null;
 
   const closeMenus = () => {
     const active = (() => {
@@ -439,7 +485,31 @@ async (options = {}) => {
     });
   };
 
-  let modelBtn = null;
+  function collectThinkingOptions(triggerEl) {
+    const items = collectOptions();
+    const out = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || item.el === modelBtn || item.el === triggerEl) continue;
+      if (isThinkingTriggerText(item.text)) continue;
+      const def = thinkingKeyFromText(item.text);
+      if (!def) continue;
+      if (modelKeyFromText(item.text) && !/^\s*(high|medium|low|高|中|低)\b/i.test(item.text)) {
+        continue;
+      }
+      out.push({
+        key: def.key,
+        label: def.label,
+        rank: def.rank,
+        el: item.el,
+        available: isAvailableOption(item.el),
+        locked: !!hasLockIcon(item.el),
+        disabled: isDisabled(item.el),
+      });
+    }
+    return out;
+  }
+
   try {
     modelBtn = findModelButton();
     if (!modelBtn) {
@@ -451,56 +521,69 @@ async (options = {}) => {
       };
     }
     current = parseCurrent(modelBtn);
-    const currentSnapshot = {
-      model: current.modelLabel || current.modelKey || null,
-      thinking: current.thinkingLabel || current.thinkingKey || null,
-    };
+    const before = snapshot(current);
 
-    // Fast path 1: cached "best available" matches the button right now.
+    // --- Fast path: ONLY when the REAL button text explicitly matches BOTH
+    // the target model and the target thinking level. Any mismatch (including
+    // a button that does not display the thinking level) forces a menu check.
     const cache = readCache();
-    if (cache && cacheMatches(cache, current)) {
-      return {
-        ok: true,
-        switched: false,
-        cached: true,
-        model: current.modelLabel || cache.modelLabel || null,
-        thinking: current.thinkingLabel || cache.thinkingLabel || null,
-        current: currentSnapshot,
-      };
+    let expectedModelKey = targetModel.key;
+    let usedCacheForModel = false;
+    if (!expectedModelKey) {
+      if (current.modelKey === "carbon") {
+        expectedModelKey = "carbon";
+      } else if (cache && cache.modelKey) {
+        expectedModelKey = String(cache.modelKey);
+        usedCacheForModel = true;
+      }
     }
-    // Fast path 2: Carbon + High is the strongest known combination and no
-    // cache contradicts it (e.g. a newer discovered tier).
     if (
-      current.modelKey === "carbon" &&
-      current.thinkingKey === "high" &&
-      (!cache || cache.modelKey === "carbon")
+      expectedModelKey &&
+      current.modelKey &&
+      current.thinkingKey &&
+      current.modelKey === expectedModelKey &&
+      current.thinkingKey === targetThinkingKey
     ) {
       return {
         ok: true,
         switched: false,
-        model: "Carbon",
-        thinking: "High",
-        current: currentSnapshot,
+        cached: usedCacheForModel,
+        model: current.modelLabel || expectedModelKey,
+        thinking: current.thinkingLabel || targetThinkingKey,
+        targetModel: expectedModelKey,
+        targetThinking: targetThinkingKey,
+        before,
+        after: before,
+        previous: before,
+        current: before,
       };
     }
 
-    // --- Open menu & pick strongest available model ------------------------
+    // --- Open menu & pick the requested (or strongest available) model -----
     const initialItems = await openMainMenu();
     if (!initialItems || !initialItems.length) {
       return {
         ok: false,
         switched: false,
         reason: "model_menu_not_found",
-        current: currentSnapshot,
+        targetModel: expectedModelKey || targetModel.label,
+        targetThinking: targetThinkingKey,
+        before,
+        after: before,
+        current: before,
       };
     }
-    let modelOptions = collectModelOptions();
+    const modelOptions = collectModelOptions();
     if (!modelOptions.length) {
       return {
         ok: false,
         switched: false,
         reason: "no_model_options",
-        current: currentSnapshot,
+        targetModel: expectedModelKey || targetModel.label,
+        targetThinking: targetThinkingKey,
+        before,
+        after: before,
+        current: before,
       };
     }
     const availableModels = modelOptions.filter((opt) => opt.available);
@@ -509,11 +592,26 @@ async (options = {}) => {
         ok: false,
         switched: false,
         reason: "no_available_model",
-        current: currentSnapshot,
+        targetModel: expectedModelKey || targetModel.label,
+        targetThinking: targetThinkingKey,
+        before,
+        after: before,
+        current: before,
       };
     }
-    availableModels.sort((a, b) => b.rank - a.rank || b.order - a.order);
-    const bestModel = availableModels[0];
+    availableModels.sort((a, b) => b.rank - a.rank || a.order - b.order);
+
+    let bestModel = null;
+    let modelFallback = false;
+    if (targetModel.mode === "specific") {
+      bestModel = availableModels.find((opt) => opt.key === targetModel.key) || null;
+      if (!bestModel) {
+        bestModel = availableModels[0];
+        modelFallback = true;
+      }
+    } else {
+      bestModel = availableModels[0];
+    }
     const modelAlreadyCurrent =
       bestModel.key === current.modelKey ||
       normalize(bestModel.label).toLowerCase() === normalize(current.modelLabel).toLowerCase();
@@ -523,7 +621,11 @@ async (options = {}) => {
           ok: false,
           switched: false,
           reason: "model_click_failed",
-          current: currentSnapshot,
+          targetModel: bestModel.key,
+          targetThinking: targetThinkingKey,
+          before,
+          after: before,
+          current: before,
         };
       }
       switchedModel = true;
@@ -536,37 +638,37 @@ async (options = {}) => {
     }
 
     // --- Open Thinking level submenu ---------------------------------------
-    let menuItems = await openMainMenu();
+    const menuItems = await openMainMenu();
     if (!menuItems || !menuItems.length) {
       return {
         ok: false,
         switched: switchedModel,
         reason: "model_menu_closed_unexpectedly",
-        current: {
-          model: current.modelLabel || null,
-          thinking: current.thinkingLabel || null,
-        },
+        targetModel: bestModel.key,
+        targetThinking: targetThinkingKey,
+        before,
+        after: snapshot(current),
+        current: snapshot(current),
       };
     }
     const findThinkingTrigger = (items) =>
       items.find((item) => isThinkingTriggerText(item.text) && item.el !== modelBtn) || null;
-    let trigger = findThinkingTrigger(menuItems);
+    const trigger = findThinkingTrigger(menuItems);
     if (!trigger) {
-      // Some layouts may render thinking options directly in the main menu.
       const directThinking = collectThinkingOptions(null);
       if (!directThinking.length) {
         return {
           ok: false,
           switched: switchedModel,
           reason: "thinking_menu_trigger_not_found",
-          current: {
-            model: current.modelLabel || null,
-            thinking: current.thinkingLabel || null,
-          },
+          targetModel: bestModel.key,
+          targetThinking: targetThinkingKey,
+          before,
+          after: snapshot(current),
+          current: snapshot(current),
         };
       }
     } else {
-      // Hover first, then click if the submenu did not render.
       hoverElement(trigger.el);
       let thinkingOptions = collectThinkingOptions(trigger.el);
       if (!thinkingOptions.length) {
@@ -589,39 +691,13 @@ async (options = {}) => {
           ok: false,
           switched: switchedModel,
           reason: "thinking_menu_not_found",
-          current: {
-            model: current.modelLabel || null,
-            thinking: current.thinkingLabel || null,
-          },
+          targetModel: bestModel.key,
+          targetThinking: targetThinkingKey,
+          before,
+          after: snapshot(current),
+          current: snapshot(current),
         };
       }
-    }
-
-    function collectThinkingOptions(triggerEl) {
-      const items = collectOptions();
-      const out = [];
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        if (!item || item.el === modelBtn || item.el === triggerEl) continue;
-        if (isThinkingTriggerText(item.text)) continue;
-        const def = thinkingKeyFromText(item.text);
-        if (!def) continue;
-        // Avoid misclassifying a model option whose text happens to include a
-        // thinking char; known model names win.
-        if (modelKeyFromText(item.text) && !/^\s*(high|medium|low|高|中|低)\b/i.test(item.text)) {
-          continue;
-        }
-        out.push({
-          key: def.key,
-          label: def.label,
-          rank: def.rank,
-          el: item.el,
-          available: isAvailableOption(item.el),
-          locked: !!hasLockIcon(item.el),
-          disabled: isDisabled(item.el),
-        });
-      }
-      return out;
     }
 
     const thinkingOptions = collectThinkingOptions(trigger ? trigger.el : null);
@@ -631,55 +707,109 @@ async (options = {}) => {
         ok: false,
         switched: switchedModel,
         reason: "no_available_thinking_level",
-        current: {
-          model: current.modelLabel || null,
-          thinking: current.thinkingLabel || null,
-        },
+        targetModel: bestModel.key,
+        targetThinking: targetThinkingKey,
+        before,
+        after: snapshot(current),
+        current: snapshot(current),
       };
     }
     availableThinking.sort((a, b) => b.rank - a.rank);
-    const bestThinking = availableThinking[0];
-    const thinkingAlreadyCurrent = bestThinking.key === current.thinkingKey;
+    let chosenThinking = availableThinking.find((opt) => opt.key === targetThinkingKey) || null;
+    let thinkingFallback = false;
+    if (!chosenThinking) {
+      chosenThinking = availableThinking[0];
+      thinkingFallback = true;
+    }
+    const thinkingAlreadyCurrent = chosenThinking.key === current.thinkingKey;
     if (!thinkingAlreadyCurrent) {
-      if (!clickElement(bestThinking.el)) {
+      if (!clickElement(chosenThinking.el)) {
         return {
           ok: false,
           switched: switchedModel,
           reason: "thinking_click_failed",
-          current: {
-            model: current.modelLabel || null,
-            thinking: current.thinkingLabel || null,
-          },
+          targetModel: bestModel.key,
+          targetThinking: targetThinkingKey,
+          before,
+          after: snapshot(current),
+          current: snapshot(current),
         };
       }
       switchedThinking = true;
       await sleep(selectionWaitMs);
       current = {
         ...current,
-        thinkingKey: bestThinking.key,
-        thinkingLabel: bestThinking.label,
+        thinkingKey: chosenThinking.key,
+        thinkingLabel: chosenThinking.label,
       };
     }
 
+    // --- Close menus & re-read the REAL button text to confirm --------------
+    closeMenus();
+    menuOpened = false;
+    const confirmed = await waitFor(
+      () => {
+        const btn = findModelButton();
+        if (!btn) return null;
+        const parsed = parseCurrent(btn);
+        return parsed.modelKey === bestModel.key && parsed.thinkingKey === chosenThinking.key
+          ? parsed
+          : null;
+      },
+      Math.max(200, Math.min(menuWaitMs, 1500))
+    );
+    let afterState = confirmed;
+    if (!afterState) {
+      const btn = findModelButton();
+      afterState = btn
+        ? parseCurrent(btn)
+        : {
+            ...current,
+            modelKey: current.modelKey,
+            modelLabel: current.modelLabel,
+            thinkingKey: current.thinkingKey,
+            thinkingLabel: current.thinkingLabel,
+          };
+    }
+    const after = snapshot(afterState);
+    const verified =
+      afterState.modelKey === bestModel.key && afterState.thinkingKey === chosenThinking.key;
+
+    if (targetModel.mode !== "specific") {
+      writeCache({
+        modelKey: bestModel.key,
+        modelLabel: bestModel.label,
+      });
+    } else if (cache && !modelFallback && bestModel.key === targetModel.key) {
+      // Explicit successful selection also refreshes the discovered best tier.
+      writeCache({
+        modelKey: bestModel.key,
+        modelLabel: bestModel.label,
+      });
+    }
+
     const switched = switchedModel || switchedThinking;
-    writeCache({
-      modelKey: bestModel.key,
-      modelLabel: bestModel.label,
-      thinkingKey: bestThinking.key,
-      thinkingLabel: bestThinking.label,
-    });
+    const fallback = modelFallback || thinkingFallback;
     return {
-      ok: true,
+      ok: verified,
+      ...(verified ? {} : { reason: "selection_not_applied" }),
       switched,
+      verified,
+      ...(fallback ? { fallback: true } : {}),
+      ...(modelFallback ? { modelFallback: true } : {}),
+      ...(thinkingFallback ? { thinkingFallback: true } : {}),
       model: bestModel.label,
-      thinking: bestThinking.label,
+      thinking: chosenThinking.label,
+      targetModel: bestModel.key,
+      targetThinking: chosenThinking.key,
+      requestedModel: targetModel.mode === "specific" ? targetModel.key : "best",
+      requestedThinking: targetThinkingKey,
       switchedModel,
       switchedThinking,
-      previous: currentSnapshot,
-      current: {
-        model: bestModel.label,
-        thinking: bestThinking.label,
-      },
+      before,
+      after,
+      previous: before,
+      current: after,
     };
   } catch (err) {
     return {
@@ -687,10 +817,11 @@ async (options = {}) => {
       switched: switchedModel || switchedThinking,
       reason: "model_selection_error",
       error: String((err && err.message) || err || "model selection failed"),
-      current: {
-        model: current && (current.modelLabel || current.modelKey) ? current.modelLabel || current.modelKey : null,
-        thinking: current && (current.thinkingLabel || current.thinkingKey) ? current.thinkingLabel || current.thinkingKey : null,
-      },
+      targetModel: targetModel.mode === "specific" ? targetModel.key : "best",
+      targetThinking: targetThinkingKey,
+      before: snapshot(current),
+      after: snapshot(current),
+      current: snapshot(current),
     };
   } finally {
     if (menuOpened) {

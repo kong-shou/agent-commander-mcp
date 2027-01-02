@@ -305,6 +305,83 @@ test("ensure_gemini_model: already Neon High takes the fast path without opening
   assert.equal(env.state.optionClickLog.length, 0);
 });
 
+test("ensure_gemini_model: user sneaking thinking down to Low after Neon High is detected and fixed", async () => {
+  const env = makeModelEnv({ model: "auto", thinking: "low" });
+  const first = await runModel(env);
+  assert.equal(first.model, "Neon");
+  assert.equal(first.thinking, "High");
+  assert.equal(env.state.model, "neon");
+  assert.equal(env.state.thinking, "high");
+
+  // Simulate the user manually lowering thinking in the page UI.
+  env.state.menuOpenClicks = 0;
+  env.state.thinkingClicks = {};
+  env.state.optionClickLog = [];
+  env.state.thinking = "low";
+  env.state.menuOpen = false;
+  env.state.thinkingOpen = false;
+
+  const second = await runModel(env);
+  assert.equal(second.ok, true);
+  assert.equal(second.switched, true, "thinking mismatch must NOT be hidden by the stale cache");
+  assert.equal(second.before.thinking, "Low");
+  assert.equal(second.after.thinking, "High");
+  assert.equal(second.model, "Neon");
+  assert.equal(second.thinking, "High");
+  assert.equal(env.state.model, "neon");
+  assert.equal(env.state.thinking, "high");
+  assert.ok(env.state.menuOpenClicks >= 1, "must open the menu to re-check the real state");
+  assert.equal(env.state.thinkingClicks.high, 1);
+});
+
+test("ensure_gemini_model: explicit model='he' + thinkingLevel='low' switches to Helium Low", async () => {
+  const env = makeModelEnv({ model: "auto", thinking: "low" });
+  const first = await runModel(env);
+  assert.equal(first.model, "Neon");
+  assert.equal(first.thinking, "High");
+
+  const second = await runModel(env, { model: "he", thinkingLevel: "low" });
+  assert.equal(second.ok, true);
+  assert.equal(second.switched, true);
+  assert.equal(second.model, "Helium");
+  assert.equal(second.thinking, "Low");
+  assert.equal(second.targetModel, "helium");
+  assert.equal(second.targetThinking, "low");
+  assert.equal(second.switchedModel, true);
+  assert.equal(second.switchedThinking, true);
+  assert.equal(env.state.model, "helium");
+  assert.equal(env.state.thinking, "low");
+  assert.equal(env.state.modelOptionClicks.helium, 1);
+  assert.equal(env.state.thinkingClicks.low, 1);
+});
+
+test("ensure_gemini_model: Chinese button text (氖 低 → 氖 高) is parsed and fixed", async () => {
+  const env = makeModelEnv({ model: "neon", thinking: "low" });
+  const res = await runModel(env);
+  assert.equal(res.ok, true);
+  assert.equal(res.switched, true);
+  assert.equal(res.before.model, "Neon");
+  assert.equal(res.before.thinking, "Low");
+  assert.equal(res.after.model, "Neon");
+  assert.equal(res.after.thinking, "High");
+  assert.equal(env.state.model, "neon");
+  assert.equal(env.state.thinking, "high");
+  assert.equal(env.state.thinkingClicks.high, 1);
+  assert.equal(env.state.modelOptionClicks.carbon || 0, 0);
+});
+
+test("ensure_gemini_model: explicit locked model falls back with fallback:true", async () => {
+  const env = makeModelEnv({ model: "helium", thinking: "low" });
+  const res = await runModel(env, { model: "carbon", thinkingLevel: "medium" });
+  assert.equal(res.ok, true);
+  assert.equal(res.fallback, true);
+  assert.equal(res.modelFallback, true);
+  assert.equal(res.model, "Neon");
+  assert.equal(res.thinking, "Medium");
+  assert.equal(env.state.model, "neon");
+  assert.equal(env.state.thinking, "medium");
+});
+
 test("ensure_gemini_model: Carbon High fast-paths even without cache", async () => {
   const env = makeModelEnv({ model: "carbon", thinking: "high" });
   const res = await runModel(env);
@@ -476,6 +553,32 @@ test("gemini-web adapter: model selection runs before send by default and report
     assert.equal(res.modelSelection.model, "Neon");
     assert.equal(res.modelSelection.thinking, "High");
     assert.deepEqual(fake.calls.order, ["status", "model", "send"]);
+  } finally {
+    adapter.close();
+  }
+});
+
+test("gemini-web adapter: passes explicit model and thinkingLevel to ensure_gemini_model", async () => {
+  let seenExpr = "";
+  const fake = makeAdapterFake({
+    modelHandler: async (expr) => {
+      seenExpr = expr;
+      return { ok: true, switched: true, model: "Helium", thinking: "Low" };
+    },
+  });
+  const adapter = makeAdapter(fake, {});
+  try {
+    const res = await adapter.send({
+      prompt: "hello",
+      targetId: "t0",
+      autoSwitchAccount: false,
+      model: "he",
+      thinkingLevel: "low",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.modelSelection.model, "Helium");
+    assert.match(seenExpr, /"model":"he"/);
+    assert.match(seenExpr, /"thinkingLevel":"low"/);
   } finally {
     adapter.close();
   }
